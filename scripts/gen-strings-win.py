@@ -50,7 +50,50 @@ def parse(text: str) -> list[tuple[str, str, str, str]]:
     missing = [k for k in order if k not in arms["tr"] or k not in arms["en"]]
     if missing:
         raise SystemExit(f"eksik çeviri kolu: {', '.join(missing[:8])}")
-    return [(k, literal[k], arms["tr"][k], arms["en"][k]) for k in order]
+    rows = [(k, literal[k], arms["tr"][k], arms["en"][k]) for k in order]
+    return [win_wording(r) for r in rows]
+
+
+# Mac metinleri Apple'e özgü sözcükler taşıyor ("BU MAC'İN KARTI", "bu Mac'ten silindi").
+# Windows yayıncısı PC'de koşuyor; aynı metni göstermek kullanıcıya yalan olur. Kaynak
+# (Strings.swift) Mac için doğru olduğundan burada dokunulmaz — Windows üretimi sırasında
+# anahtar bazında, tam ve denetlenebilir biçimde yeniden yazılır. Değerler Swift kaynak
+# biçiminde yazılır (tırnaklı), böylece kaçış kuralları iki tarafta da aynı kalır.
+WIN_WORDING: dict[str, tuple[str, str]] = {
+    "netCellMac": ("BU BİLGİSAYARIN KARTI", "THIS PC'S NIC"),
+    "evtForgetUnreachable": (
+        "TV'ye ulaşılamadı (kapalı, adres değişmiş ya da kanal meşgul) — kayıt yalnız bu "
+        "bilgisayardan siliniyor: %1$@",
+        "Couldn't reach the TV (offline, address changed, or the channel is busy) — the "
+        "record is deleted from this computer only: %1$@"),
+    "evtForgetLocalOnly": (
+        "Eşleşme bu bilgisayardan silindi: %1$@ — TV tarafı hâlâ hatırlıyor olabilir: "
+        "TV'de uygulamayı açıp eşleşmeyi oradan da unut",
+        "Pairing deleted from this computer: %1$@ — the TV may still remember it: open "
+        "the app on the TV and forget the pairing there too"),
+    "evtOrphanPairing": (
+        "%1$@ TV'de eşleşmiş görünüyor ama bu bilgisayarda anahtarı yok — satıra çift "
+        "tıkla, PIN'i yeniden gir",
+        "%1$@ looks paired on the TV, but this computer has no key for it — double-click "
+        "the row and enter the PIN again"),
+    "cellTvThinksPaired": (
+        "%1$@:%2$@ · TV eşleşmiş sayıyor, bu bilgisayarda anahtar yok · çift tıkla: PIN",
+        "%1$@:%2$@ · the TV counts itself paired, this computer has no key · "
+        "double-click: PIN"),
+    # Mac'te olan, Windows'ta OLMAYAN mod: destekleniyormuş gibi metin taşınamaz.
+    "tvPanelBody": (
+        "Windows sürümünde TV ekranı modu yok; yalnız seçili pencere yayınlanır.",
+        "The TV-screen mode is not in the Windows sender; only the selected window "
+        "is broadcast."),
+}
+
+
+def win_wording(row: tuple[str, str, str, str]) -> tuple[str, str, str, str]:
+    key, lit, tr, en = row
+    if key not in WIN_WORDING:
+        return row
+    new_tr, new_en = WIN_WORDING[key]
+    return key, lit, f'"{new_tr}"', f'"{new_en}"'
 
 
 def render(rows: list[tuple[str, str, str, str]]) -> str:

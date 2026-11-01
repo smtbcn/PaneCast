@@ -20,6 +20,7 @@
 #include "../src/H264Encoder.h"
 #include "../src/KeyStore.h"
 #include "../src/MirrorSession.h"
+#include "../src/ModemLoad.h"
 #include "../src/Net.h"
 #include "../src/Pairing.h"
 #include "../src/Presence.h"
@@ -261,6 +262,33 @@ int CaptureSelfTest(double secs, bool otherWindow) {
     return got > 0 ? 0 : 1;
 }
 
+/// Modem (UPnP IGD) yoklamasının tek tur ölçümü: arayüz olmadan da "modem yanıtlıyor mu,
+/// hangi kapasiteyi bildiriyor" sorusunun cevabı. Salt-okunur Get* eylemleri.
+int ModemProbe(double secs) {
+    ModemLoad m;
+    m.SetEnabled(true);
+    const auto stop = std::chrono::steady_clock::now() + std::chrono::milliseconds(
+                          static_cast<int>(secs * 1000));
+    ModemLoad::Snapshot s;
+    while (std::chrono::steady_clock::now() < stop) {
+        s = m.snapshot();
+        if (s.rounds >= 2) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    const char* st = s.state == ModemLoad::State::Ready ? "ready"
+                 : s.state == ModemLoad::State::Searching ? "searching"
+                 : s.state == ModemLoad::State::Unreachable ? "unreachable" : "off";
+    printf("MODEM state=%s turlar=%d keşif=%d ssdp-kare=%d konum=%d", st, s.rounds,
+           s.discoveryAttempts, s.ssdpDatagrams, s.ssdpLocations);
+    if (s.hasCapacity)
+        printf(" kapasite=↓%.1f↑%.1f tür=%s", s.capDownMbps, s.capUpMbps, s.accessType.c_str());
+    if (s.hasRates)
+        printf(" wan=↓%.2f↑%.2f", s.wanDownMbps, s.wanUpMbps);
+    printf("\n");
+    m.SetEnabled(false);
+    return s.state == ModemLoad::State::Ready ? 0 : 1;
+}
+
 int ListWindows() {
     const std::vector<WinItem> wins = ShareableWindows(nullptr);
     printf("WIN_COUNT=%zu\n", wins.size());
@@ -383,7 +411,7 @@ int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
     setvbuf(stdout, nullptr, _IONBF, 0);      // uzak kabukta satır beklemesin: kayıt anı görünsün
     if (argc < 2) {
-        printf("usage: winCore <id|keys|presence|probe|list-windows|reg|regtest|serve> [args]\n");
+        printf("usage: winCore <id|keys|presence|probe|modem|list-windows|reg|regtest|serve> [args]\n");
         printf("       winCore serve [seconds] [--window hwnd] [--source window|synthetic] [--fps n] [--bitrate bps]\n");
         return 2;
     }
@@ -391,6 +419,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "regtest") return RegisterProbe("ATVM-" + HostName());
     if (cmd == "list-windows") return ListWindows();
+    if (cmd == "modem") return ModemProbe(argc > 2 ? atof(argv[2]) : 8.0);
     if (cmd == "capself") return CaptureSelfTest(argc > 2 ? atof(argv[2]) : 2.0, false);
     if (cmd == "capother") return CaptureSelfTest(argc > 2 ? atof(argv[2]) : 2.0, true);
 

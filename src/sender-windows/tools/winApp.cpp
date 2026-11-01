@@ -6,9 +6,10 @@
 // Metinler elle yazılmadı: Strings.swift'den scripts/gen-strings-win.py üretiyor (StringsGen.h),
 // yani iki dilli katalog Mac ile aynı anahtar ve aynı değer.
 //
-// Windows'ta OLMAYAN şey sahte gösterilmez: TV-ekranı modu (sanal ekran) ve modem yoklaması
-// bu sürümde yok — düğme solda/pasif, modem kartı "yoklama kapalı" durumunda. Yayın bugün
-// TV'nin bu bilgisayarı seçmesiyle başlıyor; Başlat düğmesi o dinleyiciyi kurar/kapatır.
+// Windows'ta OLMAYAN şey sahte gösterilmez: TV-ekranı modu (sanal ekran) bu sürümde yok —
+// düğme solda/pasif. Modem yoklaması (UPnP IGD) ModemLoad ile burada, Mac'teki aynı ritimde
+// ve varsayılan açık. Yayın bugün TV'nin bu bilgisayarı seçmesiyle başlıyor; Başlat düğmesi
+// o dinleyiciyi kurar/kapatır.
 #include "../src/SenderServer.h"   // winsock2 → windows sırası bu başlıkla korunuyor
 #include "../src/ControlClient.h"
 #include "../src/Capture.h"
@@ -16,10 +17,12 @@
 #include "../src/Host.h"
 #include "../src/KeyStore.h"
 #include "../src/MirrorSession.h"
+#include "../src/ModemLoad.h"
 #include "../src/Presence.h"
 #include "../src/StringsGen.h"
 #include "../src/Text.h"
 #include "../src/WindowList.h"
+#include "../res/appRes.h"          // IDI_PANECAST — res/winApp.rc ile aynı numara
 
 #include <windows.h>
 #include <windowsx.h>
@@ -154,6 +157,7 @@ struct UiState {
 
 UiState g;
 std::mutex g_mu;
+ModemLoad g_modem;                 // WAN kartı: UPnP IGD sayıları (varsayılan açık)
 HWND g_hwnd = nullptr;
 std::atomic<bool> g_quit { false };
 std::thread g_worker;
@@ -180,6 +184,9 @@ int g_autofitW = 0, g_autofitH = 0;
 std::string g_autotitle;
 constexpr UINT_PTR kAutoTimer = 0xC0DE;
 std::wstring g_shotPath;
+/// `--shotlive`: görünüş kaydı öncesinde modem yoklamasına iki tur okutur; kartta
+/// uydurma değil gerçek sayı görünsün (ölçüm kanıtı ekran görüntüsü olarak alınabiliyor).
+bool g_shotLive = false;
 float g_scroll = 0.f, g_contentH = 0.f;
 int g_openPopup = 0;              // 0 yok, 1 profil, 2 tema, 3 dil
 int g_focus = 0;                  // 0 yok, 1 arama, 2 elle adres
@@ -706,7 +713,8 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
         const float ny = ty + kTileH + 16.f;
         const float nw = (L.usable - 2 * kGap) / 3.f;
         auto netCard = [&](int i, const std::wstring& title, const std::wstring& val,
-                           const std::wstring& unit, const std::wstring& sub) {
+                           const std::wstring& unit, const std::wstring& sub,
+                           const std::wstring& pct = L"—") {
             const D2D1_RECT_F r {L.inset + i * (nw + kGap), ny,
                                  L.inset + i * (nw + kGap) + nw, ny + 74.f};
             Panel(r, true);
@@ -738,16 +746,41 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
                                                    chk.bottom}, fSmall, P().dim);
                 g_hits.push_back({chk, H_MODEM, 0});
             }
-            Line(L"—", {r.right - 52, r.top + 37, r.right - 10, r.top + 51}, fUnit, P().faint);
+            Line(pct, {r.right - 52, r.top + 37, r.right - 10, r.top + 51}, fUnit, P().faint);
         };
         snprintf(b, sizeof(b), "%.1f", t.mbps);
         netCard(0, TT(TextKey::netCellCast), live ? W(b) : L"—", live ? L"Mbps" : L"",
                 TT(TextKey::netCastWifiUnknown));
-        snprintf(b, sizeof(b), "%.1f", (t.nicDl + t.nicUl) / 2.0);
+        snprintf(b, sizeof(b), "%.1f", t.nicDl + t.nicUl);
         char b2[96];
         snprintf(b2, sizeof(b2), "↓%.1f ↑%.1f", t.nicDl, t.nicUl);
         netCard(1, TT(TextKey::netCellMac), W(b), L"Mbps", W(b2));
-        netCard(2, TT(TextKey::netCellWan), L"—", L"", TT(TextKey::netWanProbeOff));
+        // Modem kartı: UPnP IGD yoklamasının gerçek okuması. Yanıt yoksa sayı uydurulmaz,
+        // durum yazısı gösterilir (Mac'in NetStrip davranışı).
+        const ModemLoad::Snapshot m = g_modem.snapshot();
+        const double wanTotal = m.hasRates ? m.wanDownMbps + m.wanUpMbps : 0.0;
+        const double capTotal = m.hasCapacity ? m.capDownMbps + m.capUpMbps : 0.0;
+        const bool inconsistent = m.hasRates && m.hasCapacity && wanTotal > capTotal * 1.25;
+        std::wstring wanVal = L"—", wanUnit = L"", wanSub = TT(TextKey::netWanProbeOff), wanPct = L"—";
+        if (m.state == ModemLoad::State::Searching) {
+            wanSub = TT(TextKey::netWanSearching);
+        } else if (m.state == ModemLoad::State::Unreachable) {
+            wanSub = TT(TextKey::netWanNoAnswer);
+        } else if (m.state == ModemLoad::State::Ready) {
+            char n1[32], n2[32], n3[32];
+            snprintf(n1, sizeof(n1), "%.1f", m.capDownMbps);
+            snprintf(n2, sizeof(n2), "%.1f", m.capUpMbps);
+            snprintf(n3, sizeof(n3), "%.1f", wanTotal);
+            wanVal = W(n3);
+            wanUnit = L"Mbps";
+            wanSub = W(Fmt(inconsistent ? TextKey::netWanInconsistent : TextKey::netWanCapacity,
+                           g_themeEn(), {n1, n2, m.accessType}));
+            if (!inconsistent && capTotal > 0) {
+                snprintf(n1, sizeof(n1), "%%%d", static_cast<int>(wanTotal / capTotal * 100 + 0.5));
+                wanPct = W(n1);
+            }
+        }
+        netCard(2, TT(TextKey::netCellWan), wanVal, wanUnit, wanSub, wanPct);
         // ---- özet + olaylar düğmesi
         const float sy2 = ny + 74.f + 12.f;
         const D2D1_RECT_F sum {L.inset, sy2, wd - kPad - 232, sy2 + 40.f};
@@ -1270,8 +1303,12 @@ void OnClick(LPARAM lp) {
                 break;
             }
             case H_MODEM: {
-                std::lock_guard<std::mutex> lk(g_mu);
-                g.modemProbe = !g.modemProbe;
+                bool on = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    g.modemProbe = on = !g.modemProbe;
+                }
+                g_modem.SetEnabled(on);
                 break;
             }
             case H_MODE_TV:
@@ -1510,6 +1547,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
             }
             if (_wcsicmp(av[i], L"--autocast") == 0) g_autocast = true;
             if (i + 1 < argc && _wcsicmp(av[i], L"--shot") == 0) g_shotPath = av[i + 1];
+            if (_wcsicmp(av[i], L"--shotlive") == 0) g_shotLive = true;
         }
         LocalFree(av);
     }
@@ -1562,7 +1600,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     fUnit = mk(L"Segoe UI", 11.f, DWRITE_FONT_WEIGHT_MEDIUM, 1);
     fMono = mk(L"Consolas", 10.5f, DWRITE_FONT_WEIGHT_NORMAL, 1);
     fWrap = mk(L"Segoe UI", 11.f, DWRITE_FONT_WEIGHT_NORMAL, 2);
-    if (shotMode) return Shot();
+    if (shotMode) {
+        if (g_shotLive) {
+            g.modemProbe = true;
+            g_modem.SetEnabled(true);
+            for (int i = 0; i < 60; ++i) {
+                if (g_modem.snapshot().rounds >= 2) break;
+                Sleep(200);
+            }
+        }
+        const int rc = Shot();
+        g_modem.SetEnabled(false);
+        return rc;
+    }
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
@@ -1570,6 +1620,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     wc.lpfnWndProc = &WndProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    // İkon sınıf kaydında olmalı: yoksa başlık ve görev çubuğu jenerik simge gösteriyor
+    // (ölçüldü 01.11.2026 — res/de PaneCast.ico derlenip bağlanıyordu ama hiç yüklenmiyordu).
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(IDI_PANECAST));
+    wc.hIconSm = LoadIconW(inst, MAKEINTRESOURCEW(IDI_PANECAST));
+    Log(std::string("ikon ") + (wc.hIcon ? "yüklendi" : "YÜKLENEMEDİ") + "\n");
     wc.lpszClassName = L"PaneCastSenderWindow";
     RegisterClassExW(&wc);
     // Mac penceresinde alt başlık sürüm taşıyor ("Pane Cast – v0.2.11"); Win32'de başlığa yazılır.
@@ -1585,6 +1640,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     ShowWindow(g_hwnd, SW_SHOWDEFAULT);
     UpdateWindow(g_hwnd);
     StartListener();                       // Mac açılışta kendini duyurur
+    // Modem yoklaması Mac'te varsayılan açık (kullanıcı isteği): burada da öyle.
+    g.modemProbe = true;
+    g_modem.SetEnabled(true);
     g_worker = std::thread(Worker);
     if (g_autocast) SetTimer(g_hwnd, kAutoTimer, 4000, nullptr);
 
