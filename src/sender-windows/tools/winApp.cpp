@@ -10,6 +10,7 @@
 // bu sürümde yok — düğme solda/pasif, modem kartı "yoklama kapalı" durumunda. Yayın bugün
 // TV'nin bu bilgisayarı seçmesiyle başlıyor; Başlat düğmesi o dinleyiciyi kurar/kapatır.
 #include "../src/SenderServer.h"   // winsock2 → windows sırası bu başlıkla korunuyor
+#include "../src/ControlClient.h"
 #include "../src/Capture.h"
 #include "../src/Discover.h"
 #include "../src/Host.h"
@@ -33,6 +34,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -155,6 +157,11 @@ std::thread g_worker;
 SenderServer* g_srv = nullptr;
 MirrorSession g_mirror;
 ID3D11Device* g_dev = nullptr;
+/// PC → TV ileri yön kontrol kanalı (Başlat): `started` sonrası açık kalır, IDR ve
+/// durdurma oradan gelir.
+std::unique_ptr<ControlClient> g_fwd;
+std::thread g_fwdReader;
+std::atomic<bool> g_fwdRun { false };
 bool g_synthetic = false;
 std::wstring g_shotPath;
 float g_scroll = 0.f, g_contentH = 0.f;
@@ -882,14 +889,31 @@ void StopListener();
 void StartCast() {
     HWND target = nullptr;
     int profile = 0;
+    TvReply tv {};
+    bool haveTv = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size()))
             target = g.wins[g.selWin].hwnd;
         profile = g.profile;
+        if (g.selTv >= 0 && g.selTv < static_cast<int>(g.tvs.size())) {
+            tv = g.tvs[g.selTv];
+            haveTv = true;
+        }
     }
     if (!target && !g_synthetic) {
-        AddEvent(S(T(TextKey::evtStartRefusedNoWindow, g.en ? true : false)), 1);
+        AddEvent(S(T(TextKey::evtStartRefusedNoWindow, g.en)), 1);
+        return;
+    }
+    if (!haveTv) {
+        // TV seçilmedi: ileri yön yayın kurulamaz; dinleyici açık kalır, TV seçerse o başlatır.
+        StartListener();
+        AddEvent(S(T(TextKey::evtStartRefusedNoTv, g.en)), 1);
+        return;
+    }
+    Bytes key;
+    if (!KeyStore::KeyFor(tv.host, key)) {
+        AddEvent("eşleşme yok: " + tv.host + " — önce TV'den bu bilgisayarı seçin", 2);
         return;
     }
     if (!g_dev) g_dev = OpenVideoDevice([](const std::string& m) { AddEvent(m, 1); });
@@ -900,35 +924,101 @@ void StartCast() {
     MirrorSettings m;
     m.hwnd = target;
     m.synthetic = g_synthetic;
+    m.mediaHost = tv.host;
+    m.mediaPort = static_cast<uint16_t>(tv.mediaPort);
     m.fps = kProfileFps[profile];
     m.bitrate = kProfileBps[profile];
     m.boxWidth = kProfileW[profile];
     m.boxHeight = kProfileH[profile];
     m.onLog = [](const std::string& x) { AddEvent(x); };
-    // Hedef TV: seçili satır varsa ona, yoksa dinleyici TV'nin seçimini bekler.
+    std::string err;
+    if (!g_mirror.Start(g_dev, m, &err)) {
+        AddEvent("yayın hattı açılamadı: " + err, 2);
+        return;
+    }
+    // İleri yön: TV'nin 7601 kanalına hello → kanıt → `start`; `started` gelmeden akış
+    // "yayında" sayılmaz (ölçülen kusur: bu el sıkışma yapılmadan kodlama başlatılıp
+    // arayüzde yayın açık gösteriliyordu).
+    auto cli = std::make_unique<ControlClient>();
+    if (!cli->connect(tv.host, static_cast<uint16_t>(tv.controlPort))) {
+        AddEvent("TV'ye bağlanılamadı: " + tv.host + ":" + std::to_string(tv.controlPort), 2);
+        g_mirror.Stop();
+        return;
+    }
+    FlatJson reply;
+    std::string e2;
+    const auto greet = cli->hello(HostName(), KeyStore::DeviceId(), &reply, &e2);
+    if (greet != ControlClient::Greet::Challenged) {
+        AddEvent("selamlama kabul edilmedi: " + (e2.empty() ? std::string("PIN gerekiyor") : e2), 2);
+        g_mirror.Stop();
+        return;
+    }
+    if (!cli->authenticate(key, reply, &e2)) {
+        AddEvent("kanıt doğrulanamadı: " + e2, 2);
+        g_mirror.Stop();
+        return;
+    }
+    JsonObject o;
+    o.set("t", std::string("start"));
+    o.set("width", static_cast<long long>(g_mirror.profile().width));
+    o.set("height", static_cast<long long>(g_mirror.profile().height));
+    o.set("fps", static_cast<long long>(m.fps));
+    o.set("bitrate", m.bitrate);
+    o.set("ssrc", static_cast<long long>(g_mirror.videoSsrc()));
+    o.set("media_port", static_cast<long long>(tv.mediaPort));
+    o.set("payload_type", static_cast<long long>(RtpVideoSender::kVideoPayloadType));
+    o.set("audio_ssrc", 0LL);
+    o.set("audio_payload_type", -1LL);
+    o.set("audio_sample_rate", 48000LL);
+    o.set("audio_channels", 2LL);
+    o.set("sync", 1LL);
+    o.set("video_rtp_base", static_cast<long long>(g_mirror.videoRtpBase()));
+    o.set("audio_rtp_base", 0LL);
+    if (!cli->sendLine(o.dump())) {
+        AddEvent("start gönderilemedi", 2);
+        g_mirror.Stop();
+        return;
+    }
+    const auto ack = cli->readLine(8000);
+    if (!ack || ack->str("t") != "started") {
+        const std::string why = ack ? ack->str("reason") : "yanıt yok";
+        AddEvent("TV yayını açmadı: " + (why.empty() ? std::string("reddedildi") : why), 2);
+        g_mirror.Stop();
+        return;
+    }
+    const std::string info = std::to_string(m.boxWidth) + "x" + std::to_string(m.boxHeight) +
+                             " · " + std::to_string(m.fps) + " fps · " + g_mirror.codecName();
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (g.selTv >= 0 && g.selTv < static_cast<int>(g.tvs.size())) {
-            m.mediaHost = g.tvs[g.selTv].host;
-            m.mediaPort = g.tvs[g.selTv].mediaPort;
+        g.casting = true;
+        g.castInfo = info;
+        g.codec = g_mirror.codecName();
+    }
+    AddEvent(S(T(TextKey::evtStarted, g.en)) + ": " + tv.name + " · " + info, 3);
+    // TV'nin kontrol kanalı açık kalır: idr_request / oradan gelen durdurma burada okunur.
+    g_fwdRun.store(true);
+    g_fwd = std::move(cli);
+    if (g_fwdReader.joinable()) g_fwdReader.join();
+    g_fwdReader = std::thread([] {
+        while (g_fwdRun.load()) {
+            const auto r = g_fwd->readLine(1000);
+            if (!r) break;
+            const std::string t = r->str("t");
+            if (t == "idr_request") g_mirror.RequestKeyframe();
+            else if (t == "stopped") { AddEvent(S(T(TextKey::evtStoppedByTv, false)), 1); break; }
         }
-    }
-    std::string err;
-    if (m.mediaHost.empty()) {
-        StartListener();
-        AddEvent(S(T(TextKey::evtTvWantsNoWindow, false)) + " — TV'nin seçmesi bekleniyor", 1);
-        return;
-    }
-    if (!g_mirror.Start(g_dev, m, &err)) {
-        AddEvent("yayın açılamadı: " + err, 2);
-        return;
-    }
-    std::lock_guard<std::mutex> lk(g_mu);
-    g.casting = true;
-    g.codec = g_mirror.codecName();
+        g_fwdRun.store(false);
+        std::lock_guard<std::mutex> lk(g_mu);
+        g.casting = false;
+        if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
+    });
 }
 
 void StopCast() {
+    g_fwdRun.store(false);
+    if (g_fwd) g_fwd->close();
+    if (g_fwdReader.joinable()) g_fwdReader.join();
+    g_fwd.reset();
     g_mirror.Stop();
     std::lock_guard<std::mutex> lk(g_mu);
     g.casting = false;
