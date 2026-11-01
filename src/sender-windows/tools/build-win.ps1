@@ -31,7 +31,16 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 Set-Location $out
 
 # Bayat exe testi yanıltır: derleme başarısızsa eski haliyle koşabilir (ölçüldü).
-Remove-Item (Join-Path $out "$Name.exe") -ErrorAction SilentlyContinue
+# Daha sinsi olanı: exe KOŞUYORKEN Remove-Item sessizce başarısız olur, `cl` de yazamaz,
+# ama dosya hâlâ var olduğu için Test-Path yeşil veriyordu (ölçüldü 01.11.2026: eski
+# winCore.exe ile uçtan uca test koşuldu). Bu yüzden silme artık yüksek sesle hata verir.
+$exe = Join-Path $out "$Name.exe"
+try { Remove-Item $exe -Force -ErrorAction Stop } catch {
+    if (Test-Path $exe) {
+        Write-Output "SONUC=exe_kilitli_calisiyor: $exe"
+        exit 3
+    }
+}
 
 # Kitap listesi `-Libs` ile gelir; `-File` konumsal bağlamada ikinci parametre ilk kaynağı
 # yutuyordu (ölçüldü) — bu yüzden çağıran adlandırılmış parametre kullanmak zorunda.
