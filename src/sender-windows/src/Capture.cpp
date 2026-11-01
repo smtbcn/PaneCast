@@ -99,6 +99,7 @@ struct ScreenCapture::Impl {
 
     std::mutex mu;
     uint64_t seq = 0;      // mu altında artan kare no
+    uint64_t servedSeq = 0;  // Latest'e verilen son kare no: dönüş ancak yeniyse
     bool stopReq = false;
     std::string firstErr;  // FrameArrived'daki ilk istisna: "kare gelmiyor" sessiz kalmasın
     std::string diag;      // item/rect/iconic/cloaked — kare gelmeme sebeplerini ayırır
@@ -380,10 +381,15 @@ bool ScreenCapture::Latest(CapturedFrame* out, std::string* err) {
             if (err) *err = self->firstErr.empty() ? "henüz çerçeve gelmedi" : self->firstErr;
             return false;
         }
-        // Rol döndürüşü: kodla ← hazır, hazır ← eski kodla (yazma slotuna dokunulmaz).
-        const int tmp = self->iEncode;
-        self->iEncode = self->iReady;
-        self->iReady = tmp;
+        // Halka YALNIZ yeni kare geldiğinde döner. Her çağrıda döndürmek, sabit pencerede
+        // (WGC tek kare verdi) hiç doldurulmamış slota bakmaya yol açıyordu — ölçüldü:
+        // "çerçeve yüzeyi yok" kısırdöngüsü.
+        if (self->seq != self->servedSeq) {
+            const int tmp = self->iEncode;
+            self->iEncode = self->iReady;
+            self->iReady = tmp;
+            self->servedSeq = self->seq;
+        }
         eIdx = self->iEncode;
         w = self->slotW[eIdx];
         h = self->slotH[eIdx];

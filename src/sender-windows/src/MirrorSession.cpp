@@ -127,6 +127,9 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
     auto onOut = [this](const uint8_t* au, size_t len, int idx, bool key) {
         OnEncodedAccessUnit(au, len, idx, key);
     };
+    // Kodlayıcının kendi tanısı (ProcessOutput hr'sı vb.) arayüz günlüğüne düşsün:
+    // GUI'de `produced=0` ama `evHave=1` görüldü — hata kodu olmadan neden olduğu bulunamıyordu.
+    encoder_.SetLog(settings_.onLog);
     if (!encoder_.Open(dev, profile_, std::move(onOut), &encErr)) {
         if (settings_.onLog) settings_.onLog("kodlayıcı açılmadı: " + encErr);
         error_ = encErr;
@@ -165,6 +168,8 @@ void MirrorSession::PaceLoop() {
     int frameIndex = 0;
     uint64_t lastSeq = 0;
     int idleTicks = 0;
+    int errStreak = 0;
+    int capMiss = 0;       // art arda kare alınamayan tik sayısı (log seyreltme için)
     CapturedFrame last;      // son bilinen kare: WGC/SCK yalnız DEĞİŞİMDE kare verir,
                              // sabit pencerede kare gelmez → kodlayıcıya eski kareyi
                              // tekrar beslemek zorunlu (ölçüldü: sabit cmd penceresinde
@@ -178,16 +183,26 @@ void MirrorSession::PaceLoop() {
                 lastSeq = cf.seq;
                 last = std::move(cf);
             }
-        } else if (!loopErr.empty() && running_.load() && settings_.onLog) {
-            settings_.onLog("yakalama yok: " + loopErr);
+        } else if (!loopErr.empty() && running_.load() && settings_.onLog && ++capMiss % 60 == 1) {
+            settings_.onLog("yakalama yok: " + loopErr +
+                            (capMiss > 1 ? " (tekrar " + std::to_string(capMiss) + ")" : ""));
             loopErr.clear();
         }
         if (last.bgra) {
             if (!encoder_.Encode(last.bgra, last.width, last.height, frameIndex, &loopErr)) {
-                if (running_.load() && settings_.onLog)
-                    settings_.onLog("kare kodlanamadı: " + loopErr);
+                // Hata log'u tik başına değil, ~1 sn'de bir: kısırdöngüde log ve arayüz
+                // şişiyordu (ölçüldü: yüzlerce "çerçeve yüzeyi yok" satırı).
+                if (running_.load() && settings_.onLog && ++errStreak % 60 == 1)
+                    settings_.onLog("kare kodlanamadı: " + loopErr +
+                                    (errStreak > 1 ? " (tekrar " + std::to_string(errStreak) + ")"
+                                                  : "") +
+                                    " | fed=" + std::to_string(encoder_.fedCount()) +
+                                    " produced=" + std::to_string(encoder_.produced()) +
+                                    " evNeed=" + std::to_string(encoder_.eventsNeed()) +
+                                    " evHave=" + std::to_string(encoder_.eventsHave()));
             } else {
                 ++frameIndex;
+                errStreak = 0;
             }
         }
         // WGC hiç kare vermezse bu tek satır ayrımı verir: "arrived=0" → havuz geri

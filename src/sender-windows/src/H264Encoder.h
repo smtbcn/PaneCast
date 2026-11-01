@@ -64,6 +64,8 @@ public:
     double encodeP50Ms() const;
     double encodeP95Ms() const;
     int produced() const;
+    /// Beslenen kare sayısı (kuyruktakiler dahil): üretimle kıyaslanıp tıkanma yeri bulunur.
+    int fedCount() const;
     /// Olay pompasının tanısı: geri çağrıya kaç METransformNeedInput/HaveOutput düştü.
     /// Sıfır kalıyorsa sorun kredi mantığında değil, olay tesliminde.
     int eventsNeed() const;

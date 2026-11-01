@@ -246,20 +246,24 @@ struct H264Encoder::Impl {
         if (dev) { dev->Release(); dev = nullptr; }
     }
 
-    /// Kredi varsa bekleyen örneği hemen kodlayıcıya verir. mu TUTULURKEN çağrılır:
-    /// beslemenin olay geri çağrısında yapılması mftAsyncProbe'un ölçülmüş sözleşmesi —
-    /// Encode ayrı iş parçacığında kredi beklerken 1080p60 hedefi 32 fps'e düşüyordu.
+    /// Bekleyen örnekleri kodlayıcıya vermeye çalışır. KREDİ BEKLEMEZ: kodlayıcı
+    /// MF_E_NOTACCEPTING derse örnek kuyrukta kalır ve sonraki olayda yeniden denenir.
+    /// (Kredi-token modeli Intel QSV'de kilitleniyordu — ölçüldü: evNeed=1, fed=15,
+    /// produced=0, ProcessOutput MF_E_TRANSFORM_NEED_MORE_INPUT; NVIDIA baştan ~12
+    /// kredi verdiği için aynı kod mediaProbe'ta çalışıyordu.)
+    /// mu TUTULURKEN çağrılır.
     void PumpPending() {
-        while (needCredits > 0 && !pending.empty() && running.load()) {
+        while (!pending.empty() && running.load()) {
             IMFSample* s = pending.front();
-            pending.erase(pending.begin());
             const HRESULT hr = mft->ProcessInput(0, s, 0);
+            if (hr == MF_E_NOTACCEPTING) break;          // örnek kuyrukta kalır
+            pending.erase(pending.begin());
             s->Release();
             if (FAILED(hr)) {
-                --fed;                      // slot boş kaldı: bir sonraki kare onu kullanabilir
+                --fed;                                   // slot boş kaldı
                 if (log) log(HrOf("ProcessInput(kuyruk)", hr));
             } else {
-                --needCredits;
+                if (needCredits > 0) --needCredits;
             }
         }
         cv.notify_all();
@@ -476,6 +480,8 @@ public:
             // (64'e dek) tekrar aramak E_UNEXPECTED üretiyor ve async sarmalayıcının durum
             // makinesini kilitliyor — ölçüldü: 12 kareden sonra kredi akışı kesildi.
             impl->ProcessOutputOnce();
+            std::lock_guard<std::mutex> lk(impl->mu);
+            impl->PumpPending();   // çıktı alındı: boşalan yere hemen yeni girdi dene
         }
         return S_OK;
     }
@@ -822,6 +828,12 @@ int H264Encoder::produced() const {
     if (!impl_) return 0;
     std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->produced;
+}
+
+int H264Encoder::fedCount() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->fed;
 }
 
 int H264Encoder::eventsNeed() const { return impl_ ? impl_->evNeed.load() : 0; }
