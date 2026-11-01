@@ -536,6 +536,16 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "keys") {
+        // `keys drop <adres>`: eşleştirme akışını yeniden deneyebilmek için yerel anahtarı
+        // siler (A1/A3 testlerinin çıkış noktası; TV kendi ucundaki kaydı korur).
+        if (argc > 2 && std::string(argv[2]) == "drop") {
+            const std::string host = argc > 3 ? argv[3] : "";
+            if (host.empty()) { printf("kullanım: winCore keys drop <adres>\n"); return 2; }
+            KeyStore::Remove(host);
+            KeyStore::DropName(host);
+            printf("SILINDI=%s\n", host.c_str());
+            return 0;
+        }
         const auto hosts = KeyStore::PairedHosts();
         const auto names = KeyStore::Names();
         printf("COUNT=%zu\n", hosts.size());

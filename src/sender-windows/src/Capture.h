@@ -70,6 +70,9 @@ public:
     /// gelmemiştir — MirrorSession aynı seq'i yeniden kodlar veya atlar).
     bool Latest(CapturedFrame* out, std::string* err);
 
+    /// Kaynak pencere kapandı mı (WGC `Closed` olayı)? Yayın kendi kendine durmalı:
+    /// aksi hâlde sonsuz "yakalama yok" denemesine dönüyordu (ölçüldü: tekrar 9181).
+    bool sourceClosed() const;
     /// FrameArrived kaç kez koştu: 0 ise havuz hiç tetiklenmedi (oturum/izin farkı),
     /// >0 ama Latest başarısızsa kare alınırken sorun var demektir.
     uint64_t framesArrived() const;

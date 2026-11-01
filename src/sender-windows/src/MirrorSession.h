@@ -66,6 +66,9 @@ public:
     void Stop();
 
     bool running() const { return running_; }
+    /// Pacer kendi kendine durduysa (kaynak pencere kapandı) arayüz de yayını
+    /// sonlandırıp TV'ye bildirmeli: bu ayrım yoksa UI "yayında" görünmeye devam eder.
+    bool selfStopped() const { return selfStopped_.load(); }
     uint32_t videoRtpBase() const { return epoch_.videoBase(); }
     /// `start.ssrc`: alıcı bu değerle RTP akışını kilitler (0 = alıcı test moduna düşer).
     uint32_t videoSsrc() const { return ssrc_; }
@@ -111,6 +114,7 @@ private:
     AppAudioTap audio_;
     uint32_t audioSsrc_ = 0;
     std::atomic<bool> audioOn_ { false };
+    std::atomic<bool> selfStopped_ { false };
     std::atomic<int> rtpPackets_{0};
     std::atomic<size_t> rtpBytes_{0};
 };

@@ -64,11 +64,16 @@ constexpr float kPad = 16.f, kGap = 16.f, kMaxContent = 1240.f;
 constexpr float kHeaderH = 46.f, kToolbarH = 28.f, kSectionH = 16.f;
 constexpr float kListMinH = 170.f, kBand1H = 30.f, kBand2H = 34.f, kHintH = 34.f;
 constexpr float kTileH = 104.f, kChipH = 24.f, kRowWin = 40.f, kRowTv = 44.f;
-constexpr int kWinW = 1180, kWinH = 760;
+/// kWinW/kWinH İÇERİK alanıdır (D2D hedefi bu boyutta kuruluyor). Mac'in penceresi
+/// 1180×816 ve alt şerit sığırıyordu; bizde içerik 760'ta kesiliyordu (ölçülen görsel
+/// fark) → içerik yüksekliği Mac'in içeriğine eşitlendi, kabartı AdjustWindowRect ile.
+constexpr int kWinW = 1180, kWinH = 820;
 constexpr UINT kRefresh = WM_APP + 1;
 /// TV kanalı kapandığında arayüz ipliğinden yayını durdurmak için (okuyucu iş parçacığı
 /// StopCast'i doğrudan çağıramaz: kendini join'lemeye çalışır ve kilitlenir).
 constexpr UINT kStopCast = WM_APP + 3;
+constexpr UINT kPairAskPin = WM_APP + 4;   // TV PIN istedi: diyalog açılsın
+constexpr UINT kPairDone = WM_APP + 5;     // eşleştirme yolu bitti: listeyi tazele
 
 // ---------- palet (koyu = referans ekran görüntüsünden) ----------
 struct Palette {
@@ -132,6 +137,8 @@ struct Spark {
 struct Telemetry {
     double fps = 0, mbps = 0, latency = 0, packets = 0, nicDl = 0, nicUl = 0;
     double p95 = 0, capture = 0;
+    std::string nicName;
+    double nicLinkMbps = 0;
     long long frames = 0, bytes = 0, pkts = 0;
     int issues = 0;
 };
@@ -156,7 +163,7 @@ struct UiState {
     bool casting = false;
     bool en = false;
     bool showEvents = false;
-    bool modemProbe = false;
+    bool modemProbe = true;      // Mac'te "modemi yokla" açık başlar (ölçülen fark)
     std::string castInfo, codec, hint;
     /// Ana ekranın altındaki kısa uyarı şeridi: reddedilen Başlat gibi tek satırlık
     /// nedenler olaylar sayfasına gömülmesin (ölçülen kullanıcı hatası: "hiçbir hareket
@@ -200,14 +207,39 @@ std::wstring g_shotPath;
 /// `--shotlive`: görünüş kaydı öncesinde modem yoklamasına iki tur okutur; kartta
 /// uydurma değil gerçek sayı görünsün (ölçüm kanıtı ekran görüntüsü olarak alınabiliyor).
 bool g_shotLive = false;
+/// `--shotnow <yol> <ms>`: arayüz GERÇEĞEN koşarken, istenen anda pencere görüntüsü
+/// alır. Açılır liste/tema/dil gibi durumları ancak böyle yan yana kıyaslayabiliriz;
+/// `--shot` yalnız açılışta çizim yaptığı için o durumları hiç gösteremiyordu.
+std::wstring g_shotNowPath;
+UINT g_shotNowMs = 0;
+constexpr UINT_PTR kShotNowTimer = 0x5C07;
 /// `--hits`: ilk çizimden sonra tüm tıklanabilir alanların dikdörtgenlerini günlüğe yazar.
 /// Dışarıdan gerçek fare olayı gönderen test aracı (winClick) koordinatları buradan okur —
 /// ölçüm kullanıcının tıkladığı yoldan geçsin diye.
 bool g_dumpHits = false;
 size_t g_hitsDumped = 0;   // son döküm imzası (sayı + 2 sn kesiti)
 float g_scroll = 0.f, g_contentH = 0.f;
-int g_openPopup = 0;              // 0 yok, 1 profil, 2 tema, 3 dil
-int g_focus = 0;                  // 0 yok, 1 arama, 2 elle adres
+int g_openPopup = 0;
+/// Açılır listenin bağlandığı düğme karesi. Sabit konum çiziliyordu: tema/dil sağ üstte,
+/// profil solda — liste hep solda açılıyor ve düğmesiyle ilgisi kalmıyordu (kullanıcı
+/// itirazı, 02.11.2026: "basıyorsun açılan liste solda açılıyor").
+D2D1_RECT_F g_popupAnchor {0, 0, 0, 0};              // 0 yok, 1 profil, 2 tema, 3 dil
+int g_focus = 0;                  // 0 yok, 1 arama, 2 elle adres (H_* türü saklanır)
+/// PIN diyaloği ve eşleştirme kanalı (Mac: tableDoubleClicked → pairDevice → askPin).
+/// Kanal, hello'da `pair_required` alınsa saklanır; kullanıcı kodu yazıp Eşleştir'e
+/// basınca aynı bağlantı üzerinden pair_init → pair_confirm koşar.
+bool g_pinOpen = false;
+std::string g_pinText;
+std::mutex g_pairMu;
+std::unique_ptr<ControlClient> g_pairCli;
+std::string g_pairHost, g_pairName;
+std::atomic<bool> g_pairBusy { false };
+/// Elle eklenen hedefler (Mac `addManualDevice`): yoklama listesi her turda yeniden
+/// kurulduğu için ayrı tutulur ve listeye birleştirilir.
+std::vector<TvReply> g_manual;
+ULONGLONG g_lastTvClick = 0;
+int g_lastTvIndex = -1;
+std::string g_lastTvHost;
 ULONGLONG g_focusTick = 0;
 
 // zincirleme ölçüm için önceki sayaçlar (işçi iş parçacığı yazar)
@@ -233,7 +265,8 @@ std::vector<Hit> g_hitsPrev;
 enum {
     H_NONE, H_MODE_WIN, H_MODE_TV, H_THEME, H_LANG, H_SEARCH, H_IP, H_REFRESH, H_ADD,
     H_WINROW, H_TVROW, H_PROFILE, H_START, H_FIND, H_FORGET, H_EVENTS, H_EBACK, H_ECLEAR,
-    H_EOPEN, H_MODEM, H_POPUP_ITEM, H_SCROLLBAR
+    H_EOPEN, H_MODEM, H_POPUP_ITEM, H_SCROLLBAR,
+    H_PIN_FIELD, H_PIN_OK, H_PIN_CANCEL
 };
 std::vector<Hit> g_hits;
 
@@ -267,6 +300,24 @@ std::string Tstr(TextKey k) {
 }
 
 std::wstring TT(TextKey k) { return W(T(k, g_themeEn())); }
+
+/// Sayı biçimi dile bağlı (Mac L10n.number): Türkçe ondalık virgül, İngilizce nokta.
+/// Ölçülen kusur: Türkçe arayüzde "0.0 Mbps" çiziliyordu.
+std::string Num(double v, int digits = 1) {
+    char b[48];
+    snprintf(b, sizeof(b), "%.*f", digits, v);
+    std::string s(b);
+    if (!g_themeEn()) {
+        for (char& ch : s)
+            if (ch == '.') ch = ',';
+    }
+    return s;
+}
+
+/// Yüzde: Türkçe "%27,6", İngilizce "27.6%" (Mac'in ölçü birimi düzeni).
+std::string Pct(double v) {
+    return g_themeEn() ? Num(v) + "%" : ("%" + Num(v));
+}
 
 /// Mac'in numaralı yer tutucuları (%1$@ …) aynı sırada doldurulur — ham anahtarı
 /// bastım ve arayüzde "%1$@ …" görünmüştü (ölçüldü).
@@ -454,7 +505,12 @@ void Tile(D2D1_RECT_F r, const std::wstring& title, const std::wstring& value,
         SetBrush(P().stroke);
         g_rt->DrawLine({gr.left, (gr.top + gr.bottom) / 2.f}, {gr.right, (gr.top + gr.bottom) / 2.f},
                        g_brush, 1.f);
-        if (sp.v.size() > 1) {
+        bool flat = true;
+        for (double x : sp.v)
+            if (x > 1e-9) flat = false;
+        if (sp.v.size() > 1 && !flat) {
+            // Hep sıfır seri: Mac boş durumda yalnız soluk taban çizgisi gösteriyor;
+            // biz kutu renginde düz bir çizgi basıyorduk (ölçülen görsel fark).
             double lo = sp.v.front(), hi = lo;
             for (double x : sp.v) { lo = std::min(lo, x); hi = std::max(hi, x); }
             const double span = hi - lo < 1e-6 ? 1.0 : hi - lo;
@@ -471,13 +527,26 @@ void Tile(D2D1_RECT_F r, const std::wstring& title, const std::wstring& value,
     }
 }
 
-/// Alan (arama / elle adres): çerçeve + yer tutucu + imleç.
-void Field(D2D1_RECT_F r, const std::wstring& text, const std::wstring& placeholder, int kind) {
+/// Alan (arama / elle adres / PIN): çerçeve + yer tutucu + imleç. Odaktaysa çift
+/// çizgiyle işaretlenir; Mac'te alan seçiliyken tek mavi çerçeve görünüyor — yoksa
+/// PIN yazarken nereye yazıldığı belli değildi (ölçülen arayüz kusuru).
+void Field(D2D1_RECT_F r, const std::wstring& text, const std::wstring& placeholder, int kind,
+           const wchar_t* glyph = nullptr) {
+    float inset = 0.f;
+    if (glyph) {
+        const float gw = MeasureW(glyph, fBody);
+        Line(glyph, {r.left + 8, r.top + 4, r.left + 10 + gw, r.bottom}, fBody, P().faint);
+        inset = gw + 6.f;
+    }
+    if (g_focus == kind) {
+        SetBrush(P().led);
+        StrokeRR({r.left - 2, r.top - 2, r.right + 2, r.bottom + 2}, 8.f);
+    }
     SetBrush(P().light ? D2D1_COLOR_F {1, 1, 1, 1} : D2D1_COLOR_F {0, 0, 0, 0.22f});
     FillRR(r, 6.f);
     SetBrush(P().stroke);
     StrokeRR(r, 6.f);
-    D2D1_RECT_F t {r.left + 8, r.top + 5, r.right - 8, r.bottom - 3};
+    D2D1_RECT_F t {r.left + 8 + inset, r.top + 5, r.right - 8, r.bottom - 3};
     if (text.empty()) Line(placeholder, t, fBody, P().faint);
     else {
         std::wstring shown = text;
@@ -573,8 +642,10 @@ void PaintHeader(float wd) {
     }
     const D2D1_RECT_F lang {pill.left - 158, 10, pill.left - 8, 36};
     const D2D1_RECT_F theme {lang.left - 158, 10, lang.left - 8, 36};
-    Button(theme, ThemeLabel(), H_THEME, P().cardAlt);
-    Button(lang, LangLabel(), H_LANG, P().cardAlt);
+    // Mac'te bunlar NSPopUpButton: ⌄ işareti menü olduklarını söylüyor (ölçülen fark:
+    // Windows sürümünde düz düğme gibi görünüyor, liste nereye bağlanıyor belli değildi).
+    Button(theme, ThemeLabel() + L"  ⌄", H_THEME, P().cardAlt);
+    Button(lang, LangLabel() + L"  ⌄", H_LANG, P().cardAlt);
 }
 
 void PaintWindowList(const Layout& L, float dy, const UiState& snap) {
@@ -649,7 +720,7 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
     // ---- araç satırı: arama + yenile | elle adres + ekle
     {
         const D2D1_RECT_F search {L.inset, dy, L.inset + L.leftW - 96, dy + kToolbarH};
-        Field(search, W(snap.search), TT(TextKey::uiSearchPlaceholder), H_SEARCH);
+        Field(search, W(snap.search), TT(TextKey::uiSearchPlaceholder), H_SEARCH, L"⌕");
         Button({search.right + 8, dy, L.inset + L.leftW, dy + kToolbarH}, TT(TextKey::uiBtnRefresh),
                H_REFRESH, P().cardAlt);
         const float x0 = L.inset + L.leftW + kGap;
@@ -674,7 +745,8 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
     {
         const D2D1_RECT_F prof {L.inset, bandY, L.inset + std::min(220.f, L.leftW),
                                 bandY + kBand1H};
-        Button(prof, W(kProfileNames[snap.profile]), H_PROFILE, P().cardAlt);
+        Button(prof, W(std::string(kProfileNames[snap.profile]) + "  ⌄"), H_PROFILE,
+               P().cardAlt);
         const float x0 = L.inset + L.leftW + kGap;
         Button({x0, bandY, x0 + L.rightW, bandY + kBand1H}, TT(TextKey::uiBtnFindTv), H_FIND,
                P().cardAlt);
@@ -738,7 +810,7 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
         char b[64];
         snprintf(b, sizeof(b), "%.0f", t.fps);
         tile(0, TT(TextKey::tileFps), W(b), L"fps", TT(TextKey::tileFpsHint), P().accent);
-        snprintf(b, sizeof(b), "%.1f", t.mbps);
+
         tile(1, TT(TextKey::tileBitrate), W(b), L"Mbps", TT(TextKey::tileBitrateHint), P().ok);
         snprintf(b, sizeof(b), "%.1f", t.latency);
         tile(2, TT(TextKey::tileLatency), W(b), L"ms", TT(TextKey::tileLatencyHint), P().warn);
@@ -786,13 +858,15 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
             }
             Line(pct, {r.right - 52, r.top + 37, r.right - 10, r.top + 51}, fUnit, P().faint);
         };
-        snprintf(b, sizeof(b), "%.1f", t.mbps);
-        netCard(0, TT(TextKey::netCellCast), live ? W(b) : L"—", live ? L"Mbps" : L"",
-                TT(TextKey::netCastWifiUnknown));
-        snprintf(b, sizeof(b), "%.1f", t.nicDl + t.nicUl);
-        char b2[96];
-        snprintf(b2, sizeof(b2), "↓%.1f ↑%.1f", t.nicDl, t.nicUl);
-        netCard(1, TT(TextKey::netCellMac), W(b), L"Mbps", W(b2));
+        netCard(0, TT(TextKey::netCellCast),
+                live ? W(Num(t.mbps)) : L"—", live ? L"Mbps" : L"",
+                t.nicLinkMbps > 0
+                    ? W((g_themeEn() ? "802.11/sabit " : "bağlantı hızı ") +
+                        Num(t.nicLinkMbps, 0) + " Mbps")
+                    : TT(TextKey::netCastWifiUnknown));
+        netCard(1, TT(TextKey::netCellMac), W(Num(t.nicDl + t.nicUl)), L"Mbps",
+                W("↓" + Num(t.nicDl) + " ↑" + Num(t.nicUl) +
+                  (t.nicName.empty() ? "" : " · " + t.nicName)));
         // Modem kartı: UPnP IGD yoklamasının gerçek okuması. Yanıt yoksa sayı uydurulmaz,
         // durum yazısı gösterilir (Mac'in NetStrip davranışı).
         const ModemLoad::Snapshot m = g_modem.snapshot();
@@ -805,17 +879,14 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
         } else if (m.state == ModemLoad::State::Unreachable) {
             wanSub = TT(TextKey::netWanNoAnswer);
         } else if (m.state == ModemLoad::State::Ready) {
-            char n1[32], n2[32], n3[32];
-            snprintf(n1, sizeof(n1), "%.1f", m.capDownMbps);
-            snprintf(n2, sizeof(n2), "%.1f", m.capUpMbps);
-            snprintf(n3, sizeof(n3), "%.1f", wanTotal);
+            const std::string n1 = Num(m.capDownMbps), n2 = Num(m.capUpMbps), n3 = Num(wanTotal);
             wanVal = W(n3);
             wanUnit = L"Mbps";
             wanSub = W(Fmt(inconsistent ? TextKey::netWanInconsistent : TextKey::netWanCapacity,
                            g_themeEn(), {n1, n2, m.accessType}));
             if (!inconsistent && capTotal > 0) {
-                snprintf(n1, sizeof(n1), "%%%d", static_cast<int>(wanTotal / capTotal * 100 + 0.5));
-                wanPct = W(n1);
+                // Mac ondalıklı yüzde gösteriyor ("%27,6"); biz tam sayıya yuvarlıyorduk.
+                wanPct = W(Pct(wanTotal / capTotal * 100.0));
             }
         }
         netCard(2, TT(TextKey::netCellWan), wanVal, wanUnit, wanSub, wanPct);
@@ -879,11 +950,15 @@ void PaintEvents(float wd, float hd, const UiState& snap) {
     }
 }
 
-void PaintPopup(const UiState& snap) {
+void PaintPopup(const UiState& snap, float winW) {
     if (!g_openPopup) return;
-    const int n = g_openPopup == 1 ? 3 : 3;
-    const float w = 240.f, h = 26.f * n + 8.f;
-    const D2D1_RECT_F box {kPad + 8, kHeaderH + 40, kPad + 8 + w, kHeaderH + 40 + h};
+    const int n = 3;
+    const float w = std::max(240.f, g_popupAnchor.right - g_popupAnchor.left), h = 26.f * n + 8.f;
+    // Çapa: açan düğmenin altına, sağa/ sola taşmadan.
+    float left = g_popupAnchor.left;
+    if (left + w > winW - 8) left = std::max(8.f, winW - 8 - w);
+    const D2D1_RECT_F box {left, g_popupAnchor.bottom + 4, left + w,
+                           g_popupAnchor.bottom + 4 + h};
     Panel(box);
     for (int i = 0; i < n; ++i) {
         const D2D1_RECT_F it {box.left + 4, box.top + 4 + 26.f * i, box.right - 4,
@@ -898,6 +973,89 @@ void PaintPopup(const UiState& snap) {
         Line(label, {it.left + 8, it.top + 4, it.right - 8, it.bottom}, fBody, P().text);
         g_hits.push_back({it, H_POPUP_ITEM, g_openPopup * 10 + i});
     }
+}
+
+/// Mac'teki NSAlert'un (başlık + bilgi + tek alan + iki düğme) D2D karşılığı.
+/// Uzun bilgi metni tek satıra sığmıyor: boşluktan iki satıra bölünür.
+void PaintPinDialog(float wd, float hd) {
+    if (!g_pinOpen) return;
+    const float w = 392.f, h = 186.f;
+    const D2D1_RECT_F box {(wd - w) / 2.f, (hd - h) / 2.f, (wd + w) / 2.f, (hd + h) / 2.f};
+    SetBrush(D2D1_COLOR_F {0.f, 0.f, 0.f, 0.45f});
+    g_rt->FillRectangle({0, 0, wd, hd}, g_brush);
+    Panel(box);
+    Line(TT(TextKey::dlgPinTitle), {box.left + 16, box.top + 10, box.right - 16, box.top + 32},
+         fMed, P().accent);
+    const std::wstring info = TT(TextKey::dlgPinInfo);
+    size_t cut = info.size() / 2;
+    while (cut < info.size() && info[cut] != L' ') ++cut;
+    if (cut < info.size()) {
+        Line(info.substr(0, cut), {box.left + 16, box.top + 34, box.right - 16, box.top + 54},
+             fSmall, P().dim);
+        Line(info.substr(cut + 1), {box.left + 16, box.top + 52, box.right - 16, box.top + 72},
+             fSmall, P().dim);
+    } else {
+        Line(info, {box.left + 16, box.top + 34, box.right - 16, box.top + 72}, fSmall, P().dim);
+    }
+    const std::wstring digits = W(g_pinText);
+    Field({box.left + 16, box.top + 84, box.left + 176, box.top + 112}, digits, L"123456",
+          H_PIN_FIELD);
+    const D2D1_RECT_F ok {box.right - 200, box.bottom - 40, box.right - 104, box.bottom - 14};
+    const D2D1_RECT_F no {box.right - 98, box.bottom - 40, box.right - 16, box.bottom - 14};
+    SetBrush(P().accent);
+    FillRR(ok, 6.f);
+    Line(TT(TextKey::dlgPair), {ok.left + 8, ok.top + 8, ok.right - 8, ok.bottom}, fBody,
+         P().light ? D2D1_COLOR_F {0.f, 0.f, 0.f, 1.f} : D2D1_COLOR_F {1.f, 1.f, 1.f, 1.f});
+    g_hits.push_back({ok, H_PIN_OK, 0});
+    SetBrush(P().stroke);
+    StrokeRR(no, 6.f);
+    Line(TT(TextKey::dlgCancel), {no.left + 8, no.top + 8, no.right - 8, no.bottom}, fBody,
+         P().text);
+    g_hits.push_back({no, H_PIN_CANCEL, 0});
+}
+
+/// Canlı pencere görüntüsü: PrintWindow(PW_RENDERFULLCONTENT) D2D/swap-chain içeriğini
+/// de yakalar (ölçülerek doğrlandı: bayraksız PrintWindow siyah veriyordu).
+void GrabShot(const wchar_t* path) {
+    if (!g_hwnd || !path || !*path) return;
+    RECT rc {};
+    GetWindowRect(g_hwnd, &rc);
+    const int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+    HDC screen = GetDC(nullptr);
+    HDC dc = CreateCompatibleDC(screen);
+    BITMAPINFO bi {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;                 // üstten alta sıralı
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (bmp) {
+        HGDIOBJ old = SelectObject(dc, bmp);
+        PrintWindow(g_hwnd, dc, 2 /*PW_RENDERFULLCONTENT*/);
+        BITMAPFILEHEADER fh = {};
+        fh.bfType = 0x4D42;
+        fh.bfOffBits = static_cast<DWORD>(sizeof(fh) + sizeof(bi.bmiHeader));
+        fh.bfSize = fh.bfOffBits + static_cast<DWORD>(w) * h * 4u;
+        const HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD wrote = 0;
+            WriteFile(f, &fh, sizeof(fh), &wrote, nullptr);
+            WriteFile(f, &bi.bmiHeader, sizeof(bi.bmiHeader), &wrote, nullptr);
+            WriteFile(f, bits, static_cast<DWORD>(w) * h * 4u, &wrote, nullptr);
+            CloseHandle(f);
+            Log(std::string("çekim yazıldı: ") + std::to_string(w) + "x" + std::to_string(h) +
+                "\n");
+        }
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+    }
+    DeleteDC(dc);
+    ReleaseDC(nullptr, screen);
 }
 
 void Paint(float wd, float hd) {
@@ -917,7 +1075,8 @@ void Paint(float wd, float hd) {
     PaintHeader(wd);
     if (snap.showEvents) PaintEvents(wd, hd, snap);
     else PaintBody(L, wd, hd, snap);
-    PaintPopup(snap);
+    PaintPopup(snap, wd);
+    PaintPinDialog(wd, hd);
     g_rt->EndDraw();
     // Liste/TV satırları işçi iş parçacığı doldukça artıyor: tek seferlik döküm ilk
     // çizimde boş liste veriyordu. İmza değişince (en az 2 sn arayla) yeniden basılıyor.
@@ -941,11 +1100,16 @@ void Paint(float wd, float hd) {
 }
 
 // ---------- arka plan işi: yoklama + ölçüm ----------
-void NicCounters(unsigned long long& in, unsigned long long& out) {
+void NicCounters(unsigned long long& in, unsigned long long& out, std::string* name,
+                 double* linkMbps) {
     in = out = 0;
+    if (name) name->clear();
+    if (linkMbps) *linkMbps = 0.0;
     MIB_IF_TABLE2* tbl = nullptr;
     if (GetIfTable2(&tbl) != NO_ERROR || !tbl) return;
     unsigned long long bestIn = 0, bestOut = 0;
+    NET_LUID bestLuid {};
+    bool haveLuid = false;
     for (ULONG i = 0; i < tbl->NumEntries; ++i) {
         const MIB_IF_ROW2& r = tbl->Table[i];
         if (r.Type != IF_TYPE_ETHERNET_CSMACD && r.Type != IF_TYPE_IEEE80211) continue;
@@ -953,11 +1117,40 @@ void NicCounters(unsigned long long& in, unsigned long long& out) {
         if (r.InOctets + r.OutOctets > bestIn + bestOut) {
             bestIn = r.InOctets;
             bestOut = r.OutOctets;
+            bestLuid = r.InterfaceLuid;
+            haveLuid = true;
+            bestLuid = r.InterfaceLuid;
         }
     }
     in = bestIn;
     out = bestOut;
     FreeMibTable(tbl);
+    // Ad ve bağlantı hızı MIB'de değil GetAdaptersAddresses'ta (LUID ile eşleşir):
+    // Mac kart kartında "↓0,2 ↑0,0 · en0" ve "Wi-Fi 300 Mbps" paydasını gösteriyor.
+    if (!haveLuid) return;
+    // İki geçiş: önce gereken boy sorulur. Tek geçişli çağrı tampon yetmeyince
+    // ERROR_BUFFER_OVERFLOW dönüyor ve ad/hız sessizce kayboluyordu (ölçüldü:
+    // "kart: ad=(boş) bağlantıMbps=0").
+    unsigned long size = 0;
+    const ULONG want = GetAdaptersAddresses(AF_UNSPEC,
+                                            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+                                            nullptr, nullptr, &size);
+    if (want != ERROR_SUCCESS && want != ERROR_BUFFER_OVERFLOW) return;
+    if (size == 0) size = 16384;
+    std::vector<char> buf(size);
+    if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+                             nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()),
+                             &size) != ERROR_SUCCESS)
+        return;
+    for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()); a; a = a->Next) {
+        if (a->Luid.Value != bestLuid.Value) continue;
+        if (name) name->assign(Narrow(a->FriendlyName));
+        if (linkMbps) {
+            const unsigned long long rx = a->ReceiveLinkSpeed, tx = a->TransmitLinkSpeed;
+            *linkMbps = static_cast<double>(std::max(rx, tx)) / 1e6;
+        }
+        break;
+    }
 }
 
 /// İşçi iş parçacığının gövdesi. Dışındaki sarmalayıcı istisnayı adıyla yazar:
@@ -1005,16 +1198,34 @@ void WorkerBody() {
             g_prevBytes = static_cast<long long>(bytes);
             g_prevPkts = pkts;
             unsigned long long in = 0, out = 0;
-            NicCounters(in, out);
+            NicCounters(in, out, &t.nicName, &t.nicLinkMbps);
             t.nicDl = std::max(0.0, (in - g_prevIn) * 8.0 / dt / 1e6);
             t.nicUl = std::max(0.0, (out - g_prevOut) * 8.0 / dt / 1e6);
             g_prevIn = in;
             g_prevOut = out;
+            // Kart kimliği değiştiğinde tek satır: arayüz adı ve bağlantı paydası
+            // yanlışsa ağ şeridindeki yüzde de yanlış olur (teşhis).
+            static std::string seenNic;
+            const std::string sig = t.nicName + "|" + std::to_string(
+                static_cast<long long>(t.nicLinkMbps));
+            if (sig != seenNic) {
+                seenNic = sig;
+                Log("kart: ad=" + (t.nicName.empty() ? "(boş)" : t.nicName) +
+                    " bağlantıMbps=" + Num(t.nicLinkMbps, 0) + "\n");
+            }
             g_sp[0].push(t.fps);
             g_sp[1].push(t.mbps);
             g_sp[2].push(t.latency);
             g_sp[3].push(static_cast<double>(pkts));
             g_sp[4].push(t.issues);
+        }
+        // Kaynak pencere kapandıysa pacer kendi kendine durdu: arayüz de yayını
+        // sonlandırsın (TV'ye "stopped" gider, rozet "Yayında"da takılı kalmaz).
+        {
+            bool casting = false;
+            { std::lock_guard<std::mutex> lk(g_mu); casting = g.casting; }
+            if (casting && g_mirror.selfStopped() && !g_mirror.running() && g_hwnd)
+                PostMessageW(g_hwnd, kStopCast, 0, 0);
         }
         // Ses teşhisi: ÜRETİM hızı (blok/s) ile GÖNDERİM hızı (paket/s) ayrımı. Alıcı
         // "geç paket gizlendi" diyorsa bunun ağ kaybından mı yoksa kaynaktan az
@@ -1040,6 +1251,16 @@ void WorkerBody() {
                 since = 0.0;
             }
         }
+        // Elle eklenen hedefler yoklama listesine birleştirilir: aksi hâlde bir sonraki
+        // turda (1 sn) uçuyorlardı (ölçüldü: "Ekle" sonrası satır kayboluyordu).
+        std::vector<TvReply> manual;
+        { std::lock_guard<std::mutex> lk(g_mu); manual = g_manual; }
+        for (const TvReply& m : manual) {
+            bool dup = false;
+            for (const TvReply& t : tvs)
+                if (t.host == m.host) dup = true;
+            if (!dup) tvs.push_back(m);
+        }
         {
             std::lock_guard<std::mutex> lk(g_mu);
             g.tvs = std::move(tvs);
@@ -1061,13 +1282,17 @@ void WorkerBody() {
                 g.selWin = -1;
             }
             if (!g.tvs.empty()) {
-                g.selTv = -1;
-                for (size_t i = 0; i < g.tvs.size(); ++i)
-                    if (!g.selTvHost.empty() && g.tvs[i].host == g.selTvHost) {
-                        g.selTv = static_cast<int>(i);
-                        break;
-                    }
-                if (g.selTv < 0) g.selTvHost.clear();    // TV listeden tamamen düştü
+                if (!g.selTvHost.empty()) {
+                    g.selTv = -1;
+                    for (size_t i = 0; i < g.tvs.size(); ++i)
+                        if (g.tvs[i].host == g.selTvHost) {
+                            g.selTv = static_cast<int>(i);
+                            break;
+                        }
+                    if (g.selTv < 0) g.selTvHost.clear();   // TV listeden tamamen düştü
+                } else if (g.selTv >= static_cast<int>(g.tvs.size())) {
+                    g.selTv = -1;      // adresi bilinmeyen satır: sıra kayınca sınırla
+                }
             } else {
                 g.selTv = -1;
             }
@@ -1406,6 +1631,158 @@ void ForgetPairing() {
     AddEvent("eşleşme silindi: " + host, 1);
 }
 
+// ---------- eşleştirme (Mac: çift tık → pairDevice → askPin → submitPin) ----------
+
+/// Aşama 2: kullanıcının yazdığı PIN ile pair_init → 20 tur → pair_confirm.
+/// Ağ işi arayüz iş parçacığını kilitlemesin diye kendi iş parçacığında koşar.
+void PairSubmit(std::string pin) {
+    std::unique_ptr<ControlClient> cli;
+    std::string host, name;
+    bool en = false;
+    {
+        std::lock_guard<std::mutex> lk(g_pairMu);
+        cli = std::move(g_pairCli);
+        host = g_pairHost;
+        name = g_pairName;
+    }
+    { std::lock_guard<std::mutex> lk(g_mu); en = g.en; }
+    if (!cli) {
+        g_pairBusy.store(false);
+        Toast(S(T(TextKey::statusPairFailed, en)));
+        return;
+    }
+    std::thread([cli = std::move(cli), host, name, pin, en]() mutable {
+        std::string err;
+        const auto key = cli->pairWithPin(pin, &err);
+        cli->close();
+        g_pairBusy.store(false);
+        if (key) {
+            KeyStore::StoreKey(host, *key);
+            KeyStore::StoreName(name, host);
+            AddEvent(Fmt(TextKey::evtPairDone, en, {name, host}));
+            Toast(S(T(TextKey::statusPaired, en)));
+        } else {
+            AddEvent(S(T(TextKey::statusPairFailed, en)) + ": " + err, 2);
+            Toast(S(T(TextKey::statusPairFailed, en)) + " — " + err);
+        }
+        if (g_hwnd) PostMessageW(g_hwnd, kPairDone, 0, 0);
+    }).detach();
+}
+
+/// Aşama 1: kontrol kanalını aç ve selamla. Zaten eşleşmişse PIN sorulmaz;
+/// TV `pair_required` derse kanal açık tutulup PIN diyaloğu gösterilir.
+void PairStart(int tvIndex) {
+    if (g_pairBusy.exchange(true)) return;
+    TvReply tv;
+    bool en = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        en = g.en;
+        if (tvIndex < 0 || tvIndex >= static_cast<int>(g.tvs.size())) {
+            g_pairBusy.store(false);
+            return;
+        }
+        tv = g.tvs[tvIndex];
+    }
+    if (tv.host.empty()) {
+        g_pairBusy.store(false);
+        AddEvent(Fmt(TextKey::evtPairRefusedNoAddress, en,
+                     {tv.name, S(T(TextKey::wordYes, en))}), 1);
+        Toast(S(T(TextKey::statusTvAddressUnknown, en)));
+        std::lock_guard<std::mutex> lk(g_mu);
+        g.hint = S(T(TextKey::hintTvNoAddress, en));
+        return;
+    }
+    const std::string host = tv.host, name = tv.name;
+    const uint16_t port = static_cast<uint16_t>(tv.controlPort);
+    std::thread([host, name, port, en]() {
+        auto cli = std::make_unique<ControlClient>();
+        std::string err;
+        if (!cli->connect(host, port)) {
+            g_pairBusy.store(false);
+            Toast(S(T(TextKey::statusPairFailed, en)) + " — " + host);
+            if (g_hwnd) PostMessageW(g_hwnd, kPairDone, 0, 0);
+            return;
+        }
+        FlatJson reply;
+        const auto greet = cli->hello(HostName(), KeyStore::DeviceId(), &reply, &err);
+        if (greet == ControlClient::Greet::Challenged) {
+            // Anahtar zaten geçerli: TV yeniden PIN istemedi.
+            cli->close();
+            g_pairBusy.store(false);
+            KeyStore::StoreName(name, host);
+            AddEvent(Fmt(TextKey::evtPairedAlready, en, {name}));
+            Toast(S(T(TextKey::statusAlreadyPaired, en)));
+            if (g_hwnd) PostMessageW(g_hwnd, kPairDone, 0, 0);
+            return;
+        }
+        if (greet == ControlClient::Greet::NeedPin) {
+            {
+                std::lock_guard<std::mutex> lk(g_pairMu);
+                g_pairCli = std::move(cli);
+                g_pairHost = host;
+                g_pairName = name;
+            }
+            if (g_hwnd) PostMessageW(g_hwnd, kPairAskPin, 0, 0);   // diyalogda bekler
+            return;
+        }
+        cli->close();
+        g_pairBusy.store(false);
+        Toast(S(T(TextKey::statusPairFailed, en)) + (err.empty() ? std::string() : (" — " + err)));
+        if (g_hwnd) PostMessageW(g_hwnd, kPairDone, 0, 0);
+    }).detach();
+}
+
+void PairCancel() {
+    std::lock_guard<std::mutex> lk(g_pairMu);
+    if (g_pairCli) {
+        g_pairCli->close();
+        g_pairCli.reset();
+    }
+    g_pairBusy.store(false);
+}
+
+/// Elle girilen adresi hedef yap (Mac'in karşılığı): satır yoksa ekler, alanı boşaltır,
+/// satırı seçer. Yayın/port varsayılanları da Mac ile aynı (7601/7602).
+void AddManualDevice() {
+    std::string host;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        host = g.manualIp;
+    }
+    while (!host.empty() && (host.back() == ' ' || host.front() == ' ')) {
+        if (host.back() == ' ') host.pop_back();
+        else host.erase(host.begin());
+    }
+    if (host.empty()) return;
+    in_addr probe {};
+    if (inet_pton(AF_INET, host.c_str(), &probe) != 1) {
+        Toast("geçersiz adres: " + host);
+        return;
+    }
+    TvReply tv;
+    tv.name = KeyStore::Names()[host].empty() ? S(T(TextKey::statusUnknownTv, g.en))
+                                              : KeyStore::Names()[host];
+    tv.host = host;
+    tv.controlPort = 7601;
+    tv.mediaPort = 7602;
+    tv.paired = KeyStore::IsPaired(host);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        bool known = false;
+        for (const TvReply& m : g_manual)
+            if (m.host == host) known = true;
+        if (!known) g_manual.push_back(tv);
+        for (const TvReply& m : g_manual)
+            if (m.host == host) tv.name = m.name;
+        g.manualIp.clear();
+        g.selTvHost = host;
+        g.selTv = -1;                      // sıra bir sonraki tazelemede kimlikten bulunur
+    }
+    AddEvent("elle TV eklendi: " + host);
+    if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
+}
+
 void OnClick(LPARAM lp) {
     const float x = static_cast<float>(GET_X_LPARAM(lp));
     const float y = static_cast<float>(GET_Y_LPARAM(lp));
@@ -1417,6 +1794,7 @@ void OnClick(LPARAM lp) {
         switch (h.kind) {
             case H_SEARCH: g_focus = H_SEARCH; break;
             case H_IP: g_focus = H_IP; break;
+            case H_ADD: AddManualDevice(); break;
             case H_REFRESH: g_scroll = g_scroll; break;
             case H_WINROW: {
                 std::lock_guard<std::mutex> lk(g_mu);
@@ -1425,14 +1803,54 @@ void OnClick(LPARAM lp) {
                 break;
             }
             case H_TVROW: {
+                // Çift tık (450 ms, aynı adres) eşleştirme penceresini açar; tek tık
+                // yalnız seçer. Mac'te de çift tık yayını değil eşleştirmenin yoludur,
+                // ve yayın sürüyorsa eşleştirme kabul edilmez.
+                // Çift tık ayrımı adrese değil satıra bağlandı: eşleşmesi silinmiş
+                // TV'nin adresi boş olabiliyor ve çift tık tam da o durumda gerekiyor.
+                const ULONGLONG now = GetTickCount64();
+                const bool dbl = g_lastTvIndex == h.index && now - g_lastTvClick < 450;
+                g_lastTvClick = now;
+                g_lastTvIndex = h.index;
+                g_lastTvHost = h.key;
+                if (dbl) {
+                    if (casting)
+                        AddEvent(S(T(TextKey::evtPairRefusedOffline, g.en)) + " — yayın sürüyor", 1);
+                    else {
+                        // Tanı: çift tık gerçekten eşleştirme denedi mi? Deneme ağda
+                        // takılırsa arayüzde hiçbir iz kalmıyordu (ölçüldü).
+                        AddEvent(S(T(TextKey::dlgPinTitle, g.en)) + " · deneme " + h.key, 0);
+                        PairStart(h.index);
+                    }
+                    break;
+                }
                 std::lock_guard<std::mutex> lk(g_mu);
-                if (!h.key.empty() && g.selTvHost == h.key) { g.selTvHost.clear(); g.selTv = -1; }
-                else if (!h.key.empty()) { g.selTvHost = h.key; g.selTv = h.index; }
+                if (h.key.empty()) {
+                    // Adresi bilinmeyen satır DA seçilebilir olmalı: kimlik-patlak
+                    // düzeltmesi bunu da engelliyordu ve "hedef TV yok"la dönüyordu
+                    // (ölçüldü: eşleşme silindikten sonra satır seçilemez hale gelmişti).
+                    g.selTv = h.index;
+                    g.selTvHost.clear();
+                } else if (g.selTvHost == h.key) {
+                    g.selTvHost.clear();
+                    g.selTv = -1;
+                } else {
+                    g.selTvHost = h.key;
+                    g.selTv = h.index;
+                }
                 break;
             }
-            case H_PROFILE: g_openPopup = g_openPopup == 1 ? 0 : 1; break;
-            case H_THEME: g_openPopup = g_openPopup == 2 ? 0 : 2; break;
-            case H_LANG: g_openPopup = g_openPopup == 3 ? 0 : 3; break;
+            case H_PROFILE:
+            case H_THEME:
+            case H_LANG: {
+                const int want = h.kind == H_PROFILE ? 1 : h.kind == H_THEME ? 2 : 3;
+                if (g_openPopup == want) g_openPopup = 0;
+                else {
+                    g_openPopup = want;
+                    g_popupAnchor = h.r;
+                }
+                break;
+            }
             case H_POPUP_ITEM: {
                 const int which = h.index / 10, item = h.index % 10;
                 if (which == 1) {
@@ -1504,6 +1922,31 @@ void OnClick(LPARAM lp) {
 }
 
 void OnChar(WPARAM wp) {
+    if (g_pinOpen) {
+        // Alan odaktaysa yazılır; Enter eşleştirir, Esc vazgeçer (Mac NSAlert'ın düğmeleri).
+        if (wp >= '0' && wp <= '9') {
+            if (g_pinText.size() < 6) {
+                g_pinText.push_back(static_cast<char>(wp));
+                g_focus = H_PIN_FIELD;
+            }
+        } else if (wp == VK_BACK) {
+            if (!g_pinText.empty()) g_pinText.pop_back();
+        } else if (wp == VK_RETURN) {
+            // Kısalı kendi başına reddetmiyoruz (Mac de TV'nin yanıtına bakıyor):
+            // yanlış uzunluktaki kod oradan dönen sebeple düşer, uydurma metin gösterilmez.
+            const std::string pin = g_pinText;
+            g_pinOpen = false;
+            g_focus = 0;
+            g_pinText.clear();
+            PairSubmit(pin);
+        } else if (wp == 27) {
+            g_pinOpen = false;
+            g_focus = 0;
+            g_pinText.clear();
+            PairCancel();
+        }
+        return;
+    }
     if (!g_focus) return;
     std::lock_guard<std::mutex> lk(g_mu);
     std::string* dst = g_focus == H_SEARCH ? &g.search : &g.manualIp;
@@ -1512,7 +1955,7 @@ void OnChar(WPARAM wp) {
         return;
     }
     if (wp == VK_RETURN) {
-        if (g_focus == H_IP && !g.manualIp.empty()) AddEvent("elle hedef: " + g.manualIp);
+        if (g_focus == H_IP && !g.manualIp.empty()) AddManualDevice();   // Mac: Enter = Ekle
         return;
     }
     if (wp >= 32 && wp < 127 && dst->size() < 64) dst->push_back(static_cast<char>(wp));
@@ -1608,6 +2051,22 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             g_scroll = std::max(0.f, g_scroll - GET_WHEEL_DELTA_WPARAM(wp) / 2.f);
             InvalidateRect(h, nullptr, FALSE);
             return 0;
+        case kPairAskPin: {
+            g_pinOpen = true;
+            g_pinText.clear();
+            g_focus = H_PIN_FIELD;
+            {
+                std::lock_guard<std::mutex> lk(g_pairMu);
+                AddEvent(S(T(TextKey::dlgPinTitle, g.en)) + " — " + g_pairHost, 1);
+            }
+            { std::lock_guard<std::mutex> lk(g_mu); g.hint = S(T(TextKey::dlgPinInfo, g.en)); }
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        case kPairDone:
+            InvalidateRect(h, nullptr, FALSE);
+            PostMessageW(h, kRefresh, 0, 0);
+            return 0;
         case kRefresh:
             InvalidateRect(h, nullptr, FALSE);
             return 0;
@@ -1627,6 +2086,32 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             // Açık liste/popup ya da olaylar sayfası varsa ilk tık onu kapatır (Mac
             // davranışı); kapatan tık eylem üretmez — yoksa liste kapanırken altındaki
             // düğmeye basılmış olur.
+            if (g_pinOpen) {
+                // Modal: dışarıdaki tıklamalar eylem üretmez (NSAlert'ın davranışı).
+                for (const Hit& h : g_hitsPrev) {
+                    if (h.kind != H_PIN_FIELD && h.kind != H_PIN_OK && h.kind != H_PIN_CANCEL)
+                        continue;
+                    if (p.x < h.r.left || p.x > h.r.right || p.y < h.r.top || p.y > h.r.bottom)
+                        continue;
+                    if (h.kind == H_PIN_FIELD) {
+                        g_focus = H_PIN_FIELD;
+                    } else if (h.kind == H_PIN_CANCEL) {
+                        g_pinOpen = false;
+                        g_focus = 0;
+                        g_pinText.clear();
+                        PairCancel();
+                    } else {
+                        const std::string pin = g_pinText;
+                        g_pinOpen = false;
+                        g_focus = 0;
+                        g_pinText.clear();
+                        PairSubmit(pin);
+                    }
+                    break;
+                }
+                InvalidateRect(h, nullptr, FALSE);
+                return 0;
+            }
             bool dismissed = false;
             {
                 std::lock_guard<std::mutex> lk(g_mu);
@@ -1651,6 +2136,11 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             g_focusTick = GetTickCount64();
             return 0;
         case WM_TIMER:
+            if (wp == kShotNowTimer) {
+                KillTimer(h, kShotNowTimer);
+                GrabShot(g_shotNowPath.c_str());
+                return 0;
+            }
             if (wp == kAutoTimer && g_autocast) {
                 KillTimer(h, kAutoTimer);
                 // Aşama 1: pencere + TV seç, hedefi monitörün tam çözünürlüğüne taşı.
@@ -1770,6 +2260,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
             if (_wcsicmp(av[i], L"--autocast") == 0) g_autocast = true;
             if (_wcsicmp(av[i], L"--nomutelocal") == 0) g_muteLocal = false;
             if (i + 1 < argc && _wcsicmp(av[i], L"--shot") == 0) g_shotPath = av[i + 1];
+            if (i + 2 < argc && _wcsicmp(av[i], L"--shotnow") == 0) {
+                g_shotNowPath = av[++i];
+                g_shotNowMs = static_cast<UINT>(_wtoi(av[++i]));
+            }
             if (_wcsicmp(av[i], L"--shotlive") == 0) g_shotLive = true;
             if (_wcsicmp(av[i], L"--hits") == 0) g_dumpHits = true;
         }
@@ -1851,10 +2345,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     Log(std::string("ikon ") + (wc.hIcon ? "yüklendi" : "YÜKLENEMEDİ") + "\n");
     wc.lpszClassName = L"PaneCastSenderWindow";
     RegisterClassExW(&wc);
+    // Kabartı payı: kWinW/kWinH İÇERİK alanı, pencere boyu değil (alt şerit kesilmesin).
+    RECT frame {0, 0, kWinW, kWinH};
+    AdjustWindowRect(&frame, WS_OVERLAPPEDWINDOW, FALSE);
     // Mac penceresinde alt başlık sürüm taşıyor ("Pane Cast – v0.2.11"); Win32'de başlığa yazılır.
     g_hwnd = CreateWindowW(wc.lpszClassName,
                            (std::wstring(L"Pane Cast – v") + W(kVersion)).c_str(),
-                           WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, kWinW, kWinH,
+                           WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                           frame.right - frame.left, frame.bottom - frame.top,
                            nullptr, nullptr, inst, nullptr);
     if (!g_hwnd) Fail("CreateWindowW", HRESULT_FROM_WIN32(GetLastError()));
 
@@ -1869,6 +2367,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     g_modem.SetEnabled(true);
     g_worker = std::thread(Worker);
     if (g_autocast) SetTimer(g_hwnd, kAutoTimer, 4000, nullptr);
+    if (!g_shotNowPath.empty() && g_shotNowMs > 0) SetTimer(g_hwnd, kShotNowTimer, g_shotNowMs, nullptr);
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {

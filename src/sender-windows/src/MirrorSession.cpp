@@ -178,6 +178,7 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
         return false;
     }
     running_.store(true);
+    selfStopped_.store(false);
     pace_ = std::thread([this] { PaceLoop(); });
     if (settings_.onLog) {
         settings_.onLog("yayın hattı hazır: " + settings_.mediaHost + ":" +
@@ -219,6 +220,13 @@ void MirrorSession::PaceBody() {
     std::string loopErr;
     auto nextTick = std::chrono::steady_clock::now();
     while (running_.load()) {
+        // Kaynak pencere kapandı: boşuna denemeyi bırak (Mac de kapalı kaynakta yayını
+        // sonlandırıyor; burada sonsuz döngü arayüzü de kilitleyip testi engelliyordu).
+        if (capture_.sourceClosed()) {
+            if (settings_.onLog) settings_.onLog("yakalama kaynağı kapandı — yayın durduruluyor");
+            selfStopped_.store(true);
+            break;
+        }
         CapturedFrame cf;
         if (capture_.Latest(&cf, &loopErr)) {
             if (cf.seq != lastSeq) {

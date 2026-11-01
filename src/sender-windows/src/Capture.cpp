@@ -392,6 +392,12 @@ std::string ScreenCapture::diagnostics() const {
     return impl_->diag;
 }
 
+bool ScreenCapture::sourceClosed() const {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->stopReq;
+}
+
 bool ScreenCapture::Latest(CapturedFrame* out, std::string* err) {
     if (!impl_ || !out) {
         if (err && !out) *err = "out yok";
