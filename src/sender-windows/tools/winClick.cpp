@@ -11,6 +11,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 
 namespace {
 
@@ -43,10 +44,70 @@ void ClickAt(HWND hwnd, int cx, int cy, bool usePost) {
     printf("GIRDI_CIKTI=%u hedef=%d,%d ekran=%d,%d\n", sent, cx, cy, pt.x, pt.y);
 }
 
+/// Arayüzün SONS ISABET dökümünden bir satır merkezi: tur=<kind> (nokta=<wantIndex> ve
+/// ad=<titleSub> süzgeçleriyle). Döküm %TEMP%\PaneCast-ui.log'da ~2 sn'de bir tazelenir;
+/// tıklamadan HEMEN önce okumak, kendi konsolumuzun listeyi kaydırmasını da etkisiz kılar.
+bool RowCenter(int kind, const char* titleSub, int* cx, int* cy) {
+    char path[MAX_PATH];
+    if (!GetTempPathA(MAX_PATH, path)) return false;
+    std::string log = std::string(path) + "PaneCast-ui.log";
+    FILE* f = fopen(log.c_str(), "rb");
+    if (!f) return false;
+    std::string all;
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) all.append(buf, n);
+    fclose(f);
+    const std::string needle = "tur=" + std::to_string(kind) + " ";
+    size_t at = all.rfind(needle);
+    if (at == std::string::npos) return false;
+    const std::string tail = all.substr(at, 600);
+    int idx = -1, mx = 0, my = 0;
+    if (sscanf(tail.c_str(), "tur=%d nokta=%d merkez=%d,%d", &idx, &idx, &mx, &my) != 4)
+        return false;
+    if (titleSub && *titleSub && tail.find(titleSub) == std::string::npos) return false;
+    *cx = mx;
+    *cy = my;
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Kendi konsol penceresi EnumWindows listesine girip arayüzdeki satırları kaydırıyordu:
+    // ölçümde "Chrome satırına tık" bir sonraki turda başka bir pencereye denk geliyordu
+    // (ölçüldü: cmd.exe yayını). Tıklamadan önce konsoldan ayrış.
+    FreeConsole();
     bool usePost = false;
+    std::string titleSub;
+    bool pickRow = false, pickStart = false, pickTv = false;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--post") == 0) usePost = true;
+        if (strcmp(argv[i], "--row") == 0) pickRow = true;
+        if (strcmp(argv[i], "--start") == 0) pickStart = true;
+        if (strcmp(argv[i], "--tv") == 0) pickTv = true;
+        if (i + 1 < argc && strcmp(argv[i], "--title") == 0) titleSub = argv[++i];
+    }
+    if (pickRow || pickStart || pickTv) {
+        Sleep(900);                       // konsolun liste etkisi geçsin, döküm tazelensin
+        HWND w = FindWindowW(L"PaneCastSenderWindow", nullptr);
+        if (!w) { printf("TIK=0 pencere_bulunamadi\n"); return 1; }
+        int cx = 0, cy = 0;
+        if (pickTv && RowCenter(10, nullptr, &cx, &cy)) {
+            SetForegroundWindow(w); Sleep(120); ClickAt(w, cx, cy, usePost);
+            printf("TV_SATIR %d,%d\n", cx, cy); Sleep(500);
+        }
+        if (pickRow && RowCenter(9, titleSub.c_str(), &cx, &cy)) {
+            SetForegroundWindow(w); Sleep(120); ClickAt(w, cx, cy, usePost);
+            printf("PENCERE_SATIR %d,%d\n", cx, cy); Sleep(500);
+        }
+        if (pickStart && RowCenter(12, nullptr, &cx, &cy)) {
+            SetForegroundWindow(w); Sleep(120); ClickAt(w, cx, cy, usePost);
+            printf("BASLAT %d,%d\n", cx, cy);
+        }
+        printf("BITT=1\n");
+        return 0;
+    }
     for (int i = 1; i < argc; ++i)
         if (strcmp(argv[i], "--post") == 0) usePost = true;
 

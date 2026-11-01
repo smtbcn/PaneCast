@@ -18,9 +18,16 @@ HOST="${WIN_HOST:-}"
 
 NAME="$1"
 shift
+# "cmd:<komut>" biçiminde çağrılırsa exe değil verilen komut koşar (medya açmak gibi).
+CMDLINE=""
+if [[ "$NAME" == cmd:* ]]; then CMDLINE="${NAME#cmd:}"; fi
 ARGS="${1:-''}"
 if [[ $# -gt 0 ]]; then shift; fi
 TIMEOUT="${TIMEOUT:-150}"
 
 scp -q "$ROOT/src/sender-windows/tools/run-session1.ps1" "$HOST:run-session1.ps1"
-ssh "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File \$env:USERPROFILE\\run-session1.ps1 -Exe \"\$env:USERPROFILE\\panecast-build\\$NAME.exe\" -CmdArgs \"$ARGS\" -TimeoutSec $TIMEOUT"
+if [[ -n "$CMDLINE" ]]; then
+  ssh "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File \$env:USERPROFILE\\run-session1.ps1 -Exe C:\\Users\\default.exe -CmdLine \"$CMDLINE\" -TimeoutSec $TIMEOUT"
+else
+  ssh "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File \$env:USERPROFILE\\run-session1.ps1 -Exe \"\$env:USERPROFILE\\panecast-build\\$NAME.exe\" -CmdArgs \"$ARGS\" -TimeoutSec $TIMEOUT"
+fi
