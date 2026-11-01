@@ -28,6 +28,9 @@ struct WinItem {
 inline BOOL CALLBACK CollectWindowCb(HWND h, LPARAM lp) {
     auto* out = reinterpret_cast<std::vector<WinItem>*>(lp);
     if (!IsWindowVisible(h)) return TRUE;
+    // Küçültülmüş pencere yayına verilmez: WGC onlar için kare üretmiyor (ölçüldü:
+    // `arrived=0` ve DWM çerçevesi 1920x360 gibi bozuk ölçüler).
+    if (IsIconic(h)) return TRUE;
     if (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
     int cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&

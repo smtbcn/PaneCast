@@ -107,7 +107,9 @@ std::optional<FlatJson> ControlClient::readLine(int timeoutMs) {
         FD_ZERO(&rfds);
         FD_SET(static_cast<SOCKET>(sock_), &rfds);
         timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
-        if (select(0, &rfds, nullptr, nullptr, &tv) <= 0) { close(); return std::nullopt; }
+        const int ready = select(0, &rfds, nullptr, nullptr, &tv);
+        if (ready == 0) return std::nullopt;   // zaman aşımı: bağlantı açık kalır
+        if (ready < 0) { close(); return std::nullopt; }
         const int n = ::recv(static_cast<SOCKET>(sock_), buf, sizeof(buf), 0);
         if (n <= 0) { close(); return std::nullopt; }
         recv_.append(buf, static_cast<size_t>(n));

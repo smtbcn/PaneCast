@@ -63,6 +63,9 @@ constexpr float kListMinH = 170.f, kBand1H = 30.f, kBand2H = 34.f, kHintH = 34.f
 constexpr float kTileH = 104.f, kChipH = 24.f, kRowWin = 40.f, kRowTv = 44.f;
 constexpr int kWinW = 1180, kWinH = 760;
 constexpr UINT kRefresh = WM_APP + 1;
+/// TV kanalı kapandığında arayüz ipliğinden yayını durdurmak için (okuyucu iş parçacığı
+/// StopCast'i doğrudan çağıramaz: kendini join'lemeye çalışır ve kilitlenir).
+constexpr UINT kStopCast = WM_APP + 3;
 
 // ---------- palet (koyu = referans ekran görüntüsünden) ----------
 struct Palette {
@@ -163,6 +166,13 @@ std::unique_ptr<ControlClient> g_fwd;
 std::thread g_fwdReader;
 std::atomic<bool> g_fwdRun { false };
 bool g_synthetic = false;
+/// Donanım kodlayıcı adayı (-1 otomatik). A/B ölçümü: `--codec 0` / `--codec 1`.
+int g_codec = -1;
+/// `--autocast`: açılıştan ~4 sn sonra ilk pencere + ilk TV satırını seçip Başlat'ı kendi
+/// basar. Uzak ölçüm için: SSH Session 0'da oturumun ekranına dokunulamıyor (ölçüldü),
+/// böylece tek tıkla uçtan uca sonuç günlüğe düşüyor.
+bool g_autocast = false;
+constexpr UINT_PTR kAutoTimer = 0xC0DE;
 std::wstring g_shotPath;
 float g_scroll = 0.f, g_contentH = 0.f;
 int g_openPopup = 0;              // 0 yok, 1 profil, 2 tema, 3 dil
@@ -948,6 +958,7 @@ void StartCast() {
     MirrorSettings m;
     m.hwnd = target;
     m.synthetic = g_synthetic;
+    m.codecCandidate = g_codec;
     m.mediaHost = tv.host;
     m.mediaPort = static_cast<uint16_t>(tv.mediaPort);
     m.fps = kProfileFps[profile];
@@ -1012,6 +1023,11 @@ void StartCast() {
     }
     const std::string info = std::to_string(m.boxWidth) + "x" + std::to_string(m.boxHeight) +
                              " · " + std::to_string(m.fps) + " fps · " + g_mirror.codecName();
+    // TV UDP dinleyicisini `started`'ı göndermeden hemen önce açıyor; kodlayıcının İLK
+    // anahtar karesi el sıkışma sürerken yola çıkmış ve kaybolmuş olabiliyor — ölçüldü
+    // 01.11.2026: alıcı art arda 4 NAL'li ~419 baytlık P-kareleri besledi, hiç IDR
+    // görmedi, rendered=0 ile oturumu 1,0 sn sonra kapattı. Taze IDR bunu çözer.
+    g_mirror.RequestKeyframe();
     {
         std::lock_guard<std::mutex> lk(g_mu);
         g.casting = true;
@@ -1030,15 +1046,27 @@ void StartCast() {
     g_fwdReader = std::thread([] {
         while (g_fwdRun.load()) {
             const auto r = g_fwd->readLine(1000);
-            if (!r) break;
+            if (!r) {
+                // Sessizlik kopma değildir: TV yalnız idr_request/durdurma yollar.
+                // (Ölçüldü: zaman aşımı soketi kapatınca alıcı "istemci koptu" ile
+                // oturumu 1 sn'de sonlandırıyordu.)
+                if (g_fwd->connected()) continue;
+                break;
+            }
             const std::string t = r->str("t");
             if (t == "idr_request") g_mirror.RequestKeyframe();
             else if (t == "stopped") { AddEvent(S(T(TextKey::evtStoppedByTv, false)), 1); break; }
         }
-        g_fwdRun.store(false);
-        std::lock_guard<std::mutex> lk(g_mu);
-        g.casting = false;
-        if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
+        // Döngü kendi çıktıysa (TV koptu ya da `stopped`) hattı arayüz ipliği kapatsın;
+        // kullanıcı Durdur'a bastıysa StopCast zaten işi yapıyor, ikinci kez çağırmayız.
+        const bool kendiKoptu = g_fwdRun.exchange(false);
+        if (kendiKoptu) {
+            if (g_hwnd) PostMessageW(g_hwnd, kStopCast, 0, 0);
+        } else {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g.casting = false;
+            if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
+        }
     });
 }
 
@@ -1084,6 +1112,7 @@ void StartListener() {
             MirrorSettings m;
             m.hwnd = target;
             m.synthetic = g_synthetic;
+            m.codecCandidate = g_codec;
             m.mediaHost = s->mediaHost();
             m.mediaPort = s->mediaPort();
             m.fps = kProfileFps[profile];
@@ -1364,6 +1393,10 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case kRefresh:
             InvalidateRect(h, nullptr, FALSE);
             return 0;
+        case kStopCast:
+            StopCast();
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
         case WM_LBUTTONDOWN:
             OnClick(lp);
             return 0;
@@ -1373,6 +1406,35 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_SETFOCUS:
             g_focusTick = GetTickCount64();
+            return 0;
+        case WM_TIMER:
+            if (wp == kAutoTimer && g_autocast) {
+                KillTimer(h, kAutoTimer);
+                bool ready = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    if (!g.wins.empty() && !g.tvs.empty()) {
+                        int best = 0;
+                        long long bestArea = -1;
+                        for (size_t i = 0; i < g.wins.size(); ++i) {
+                            RECT r {};
+                            GetWindowRect(g.wins[i].hwnd, &r);
+                            const long long a = 1LL * (r.right - r.left) * (r.bottom - r.top);
+                            if (a > bestArea) { bestArea = a; best = static_cast<int>(i); }
+                        }
+                        g.selWin = best;
+                        g.selTv = 0;
+                        ready = true;
+                    }
+                }
+                if (!ready) {
+                    AddEvent("otomatik deneme: liste henüz boş", 1);
+                    SetTimer(h, kAutoTimer, 2000, nullptr);   // bir tur daha dene
+                } else {
+                    AddEvent("otomatik deneme: " + S(W(g.wins[0].title)) + " → " + g.tvs[0].name);
+                    StartCast();
+                }
+            }
             return 0;
         case WM_ERASEBKGND:
             return 1;
@@ -1397,6 +1459,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     if (LPWSTR* av = CommandLineToArgvW(GetCommandLineW(), &argc)) {
         for (int i = 1; i < argc; ++i) {
             if (_wcsicmp(av[i], L"--synthetic") == 0) g_synthetic = true;
+            if (i + 1 < argc && _wcsicmp(av[i], L"--codec") == 0) g_codec = _wtoi(av[++i]);
+            if (_wcsicmp(av[i], L"--autocast") == 0) g_autocast = true;
             if (i + 1 < argc && _wcsicmp(av[i], L"--shot") == 0) g_shotPath = av[i + 1];
         }
         LocalFree(av);
@@ -1474,6 +1538,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     UpdateWindow(g_hwnd);
     StartListener();                       // Mac açılışta kendini duyurur
     g_worker = std::thread(Worker);
+    if (g_autocast) SetTimer(g_hwnd, kAutoTimer, 4000, nullptr);
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0)) {

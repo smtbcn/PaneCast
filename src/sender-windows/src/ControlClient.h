@@ -27,7 +27,10 @@ public:
     void close();
 
     bool sendLine(const std::string& json);
-    /// Bir satır okur; 8192 baytı aşarsa veya akış kapanırsa nullopt.
+    /// Bir satır okur; akış kapanır ya da satır tavanı aşılırsa nullopt ve bağlantı kapalı.
+    /// Zaman aşımında nullopt ama BAĞLANTI AÇIK kalır (ölçülen kusur: zaman aşımı kapatınca
+    /// TV'ye açık kanalı 1 sn'de düşürüp "istemci koptu" ile oturumu sonlandırıyordu).
+    /// Ayrım için `connected()` sorgulanır.
     std::optional<FlatJson> readLine(int timeoutMs = 8000);
 
     /// hello → challenge (eşleşmiş) | pair_required (PIN gerekir) | denied/sürüm hatası.
