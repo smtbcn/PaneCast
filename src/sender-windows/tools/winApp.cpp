@@ -11,6 +11,8 @@
 #include "../src/Discover.h"
 #include "../src/Host.h"
 #include "../src/KeyStore.h"
+#include "../src/MirrorSession.h"
+#include "../src/Capture.h"
 #include "../src/Presence.h"
 #include "../src/Text.h"
 #include "../src/WindowList.h"
@@ -83,6 +85,8 @@ struct UiState {
     int selTv = -1;
     bool listening = false;
     bool advertised = false;
+    bool casting = false;
+    std::string castInfo;
     bool en = false;
     std::string lastError;
 };
@@ -93,6 +97,8 @@ HWND g_hwnd = nullptr;
 std::atomic<bool> g_quit { false };
 std::thread g_worker;
 SenderServer* g_srv = nullptr;
+MirrorSession g_mirror;
+ID3D11Device* g_dev = nullptr;
 
 // Boyama geçirdinde doldurulan tıklanabilir bölgeler: yerleşim hesabı bir kez yazılır,
 // vuruş denetimi aynı dikdörtgenleri kullanır (iki kopya sapmasın).
@@ -320,6 +326,11 @@ void Paint(float wd, float hd) {
                                     : std::string(en ? "none selected" : "seçilmedi");
     Chip(en ? L"Source" : L"Kaynak", W(srcName), snap.selWin >= 0,
          { stArea.left + half + 4, stArea.top + 28, stArea.right, stArea.top + 52 });
+    Chip(en ? L"Casting" : L"Yayın", snap.casting ? W(snap.castInfo) : L"kapalı", snap.casting,
+         { stArea.left, stArea.top + 56, stArea.left + half - 4, stArea.top + 80 });
+    Chip(en ? L"Frames" : L"Kare", std::to_wstring(g_mirror.encodedFrames()),
+         snap.casting && g_mirror.encodedFrames() > 0,
+         { stArea.left + half + 4, stArea.top + 56, stArea.right, stArea.top + 80 });
 
     Button(en ? L"Start listener" : L"Dinleyiciyi başlat",
            D2D1_RECT_F { stArea.left, stArea.bottom - 44, stArea.left + 164,
@@ -423,12 +434,72 @@ void StartListener() {
         g_srv = new SenderServer();
         g_srv->onLog = [](const std::string& s) { AddEvent(s); };
         g_srv->onResume = [](const std::shared_ptr<TvSession>& s) {
-            AddEvent("yayın isteği: " + s->name() + " → " + s->mediaHost() + ":" +
-                     std::to_string(s->mediaPort()));
-            s->Reject("cap_error: arayüzde yayın henüz bağlı değil");
+            HWND target = nullptr;
+            std::string title;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size())) {
+                    target = g.wins[g.selWin].hwnd;
+                    title = g.wins[g.selWin].title;
+                }
+            }
+            if (!target) {
+                AddEvent("yayın reddedildi: önce bir pencere seç");
+                s->Reject("cap_error: pencere seçilmedi");
+                return;
+            }
+            if (!g_dev) g_dev = OpenVideoDevice([](const std::string& m) { AddEvent(m); });
+            if (!g_dev) {
+                s->Reject("cap_error: D3D11 aygıtı yok");
+                return;
+            }
+            AddEvent("yayın istendi: " + s->name() + " → " + title);
+            MirrorSettings m;
+            m.hwnd = target;
+            m.mediaHost = s->mediaHost();
+            m.mediaPort = s->mediaPort();
+            m.fps = 60;
+            m.bitrate = 12000000;
+            m.onLog = [](const std::string& x) { AddEvent(x); };
+            std::string err;
+            if (!g_mirror.Start(g_dev, m, &err)) {
+                AddEvent("yayın hattı açılamadı: " + err);
+                s->Reject("cap_error: " + err);
+                return;
+            }
+            StartInfo si;
+            si.width = g_mirror.profile().width;
+            si.height = g_mirror.profile().height;
+            si.fps = m.fps;
+            si.bitrate = m.bitrate;
+            si.ssrc = g_mirror.videoSsrc();
+            si.mediaPort = s->mediaPort();
+            si.payloadType = RtpVideoSender::kVideoPayloadType;
+            si.sync = true;
+            si.videoRtpBase = g_mirror.videoRtpBase();
+            si.audioPayloadType = -1;          // ses yolu henüz Windows'ta yok (ADR-007 izi)
+            const bool ok = s->AnnounceStart(si);
+            const std::string info = std::to_string(si.width) + "x" + std::to_string(si.height) +
+                                     " · " + std::to_string(m.fps) + " fps";
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g.casting = ok;
+                g.castInfo = info;
+            }
+            AddEvent(ok ? ("yayın açık: " + info) : "TV yayını onaylamadı ya da süre doldu");
+            if (!ok) g_mirror.Stop();
+            if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
         };
-        g_srv->onIdrRequest = [](const std::string& h) { AddEvent("IDR isteği: " + h); };
-        g_srv->onTvStop = [](const std::string& h) { AddEvent("TV durdurdu: " + h); };
+        g_srv->onIdrRequest = [](const std::string& h) {
+            AddEvent("IDR isteği: " + h);
+            g_mirror.RequestKeyframe();
+        };
+        g_srv->onTvStop = [](const std::string& h) {
+            AddEvent("TV yayını durdurdu: " + h);
+            g_mirror.Stop();
+            std::lock_guard<std::mutex> lk(g_mu);
+            g.casting = false;
+        };
     }
     const bool ok = g_srv->Start(7610, true);
     std::lock_guard<std::mutex> lk(g_mu);
@@ -438,10 +509,12 @@ void StartListener() {
 }
 
 void StopListener() {
+    g_mirror.Stop();       // kaynak bırakma sırası: yayın hattı dinleyiciden önce
     if (g_srv) g_srv->Stop();
     std::lock_guard<std::mutex> lk(g_mu);
     g.listening = false;
     g.advertised = false;
+    g.casting = false;
 }
 
 void OnClick(LPARAM lp) {
@@ -617,6 +690,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     StopListener();
     delete g_srv;
     g_srv = nullptr;
+    if (g_dev) { g_dev->Release(); g_dev = nullptr; }
     if (g_brush) g_brush->Release();
     if (g_rt) g_rt->Release();
     if (g_d2d) g_d2d->Release();

@@ -269,7 +269,11 @@ bool TvSession::Route(const FlatJson& m) {
                     for (const auto& sp : owner_->sessions_)
                         if (sp.get() == this) { self = sp; break; }
                 }
-                if (self) owner_->onResume(self);
+                if (self) {
+                    std::lock_guard<std::mutex> lk(owner_->rMu_);
+                    owner_->rQueue_.push_back(self);
+                    owner_->rCv_.notify_one();
+                }
             }
             return true;
         }
@@ -363,6 +367,7 @@ bool SenderServer::Start(uint16_t port, bool advertise) {
     port_ = port;
     running_ = true;
     acceptThread_ = std::thread([this] { AcceptLoop(); });
+    resumeThread_ = std::thread([this] { ResumeLoop(); });
 
     if (advertise) {
         if (registrar_.Publish("ATVM-" + HostName(), port)) {
@@ -442,6 +447,28 @@ void SenderServer::Stop() {
     {
         std::unique_lock<std::mutex> lk(mu_);
         drained_.wait_for(lk, std::chrono::milliseconds(3000), [&] { return sessions_.empty(); });
+    }
+    // Yayın işçisi kapalı oturumda AnnounceStart'tan hemen döner (closed_ bekleyiciyi
+    // uyandırır); yine de sınırsız bırakmıyoruz.
+    rCv_.notify_all();
+    if (resumeThread_.joinable()) resumeThread_.join();
+}
+
+void SenderServer::ResumeLoop() {
+    for (;;) {
+        std::shared_ptr<TvSession> s;
+        {
+            std::unique_lock<std::mutex> lk(rMu_);
+            rCv_.wait_for(lk, std::chrono::milliseconds(200),
+                          [&] { return !rQueue_.empty() || !running_.load(); });
+            if (!rQueue_.empty()) {
+                s = rQueue_.front();
+                rQueue_.erase(rQueue_.begin());
+            } else if (!running_.load()) {
+                return;
+            }
+        }
+        if (s && onResume) onResume(s);
     }
 }
 

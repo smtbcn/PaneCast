@@ -168,23 +168,8 @@ struct LiveState {
     std::function<void(const std::string&)> log;
 };
 
-ID3D11Device* OpenD3DCaptureDevice(const std::function<void(const std::string&)>& log) {
-    const D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
-                                       D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
-    ID3D11Device* dev = nullptr;
-    const HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, want, 4,
-                                         D3D11_SDK_VERSION, &dev, nullptr, nullptr);
-    if (FAILED(hr) || !dev) {
-        log("D3D11 aygıtı açılamadı hr=" + [&] {
-            char b[32];
-            snprintf(b, sizeof(b), "0x%08X", static_cast<unsigned>(hr));
-            return std::string(b);
-        }());
-        return nullptr;
-    }
-    return dev;
-}
+/// Ortak D3D11 aygıt yardımcısı Capture.cpp'de (OpenVideoDevice): arayüzle aynı aygıt
+/// kuralları, iki kopya sapmasın.
 
 int ServeWindows(double secs, HWND hwnd, int fps, long long bitrate, bool synthetic) {
     LiveState st;
@@ -204,7 +189,7 @@ int ServeWindows(double secs, HWND hwnd, int fps, long long bitrate, bool synthe
             return;
         }
         if (st.dev == nullptr) {
-            st.dev = OpenD3DCaptureDevice(st.log);
+            st.dev = OpenVideoDevice(st.log);
             if (st.dev == nullptr) {
                 s->Reject("cap_error: D3D11 aygıtı yok");
                 return;

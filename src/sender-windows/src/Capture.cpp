@@ -22,6 +22,7 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 
+#include <cstdio>
 #include <mutex>
 #include <vector>
 
@@ -149,8 +150,23 @@ struct ScreenCapture::Impl {
     }
 };
 
-ScreenCapture::ScreenCapture() = default;
-ScreenCapture::~ScreenCapture() = default;
+ID3D11Device* OpenVideoDevice(const std::function<void(const std::string&)>& log) {
+    const D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+                                       D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
+    ID3D11Device* dev = nullptr;
+    const HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, want, 4,
+                                         D3D11_SDK_VERSION, &dev, nullptr, nullptr);
+    if (FAILED(hr) || !dev) {
+        char b[32];
+        snprintf(b, sizeof(b), "0x%08X", static_cast<unsigned>(hr));
+        if (log) log(std::string("D3D11 aygıtı açılamadı hr=") + b);
+        return nullptr;
+    }
+    return dev;
+}
+
+ScreenCapture::ScreenCapture() = default;ScreenCapture::~ScreenCapture() = default;
 
 bool ScreenCapture::Start(HWND hwnd, ID3D11Device* dev, std::string* err) {
     impl_ = std::make_unique<Impl>();

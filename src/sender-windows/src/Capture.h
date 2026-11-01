@@ -14,10 +14,16 @@
 #include <d3d11.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
 namespace atvm {
+
+/// Yayın hattının ortak D3D11 aygıtı: WGC yüzeyleri, VideoProcessorBlt ve kodlayıcı aynı
+/// aygıtı paylaşmak zorunda (aygıt yöneticisi üzerinden). VIDEO_SUPPORT bayrağı zorunlu —
+/// ID3D11VideoDevice ancak böyle sorulabiliyor. Aygıtı çağıran bırakır.
+ID3D11Device* OpenVideoDevice(const std::function<void(const std::string&)>& log);
 
 /// Latest() tarafından döndürülen ödünç işaretçi: bir sonraki Latest/Stop çağrısına
 /// değin geçerli (ara zincir halka slotu o ana dek korunur).

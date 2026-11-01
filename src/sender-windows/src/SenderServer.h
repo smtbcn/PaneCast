@@ -140,6 +140,11 @@ public:
 private:
     friend class TvSession;
     void AcceptLoop();
+    /// `resume` geri çağrısı okuyucu iş parçacığında KOŞAMAZ: onResume içindeki
+    /// AnnounceStart, aynı okuyucunun getireceği `started`'ı bekler ve 8 sn'de zaman
+    /// aşımına düşerdi (ölçüldü 01.11.2026: `ANNOUNCE=0` satırından hemen sonra
+    /// "TV akışı kabul etti" geldi — yani akış başlamıştı, onay öz-kilitlemeyle düştü).
+    void ResumeLoop();
     void Forget(const std::shared_ptr<TvSession>& s);
     void SessionEnded(const std::shared_ptr<TvSession>& s);
     void Log(const std::string& line);
@@ -155,6 +160,11 @@ private:
     std::vector<std::shared_ptr<TvSession>> sessions_;
     std::condition_variable drained_;
     int live_ = 0;
+
+    std::thread resumeThread_;
+    std::mutex rMu_;
+    std::condition_variable rCv_;
+    std::vector<std::shared_ptr<TvSession>> rQueue_;
 };
 
 }  // namespace atvm
