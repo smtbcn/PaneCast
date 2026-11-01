@@ -67,6 +67,8 @@ public:
     size_t rtpBytesSent() const;
 
     const EncodeProfile& profile() const { return profile_; }
+    /// Gerçekte açılan donanım kodlayıcı (UI durum kartı ve telemetri için).
+    std::string codecName() const { return encoder_.codecName(); }
     std::string error() const { return error_; }
 
 private:

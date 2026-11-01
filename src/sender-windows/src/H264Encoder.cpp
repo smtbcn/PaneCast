@@ -4,6 +4,7 @@
 // ICodecAPI (LowLatency, B=0, GOP=2sn), BEGIN/START_OF_STREAM. Constrained Baseline SPS
 // doğrulaması test aşamasında yapılır (ADR-005: donanım dışına çıkmıyoruz).
 #include "H264Encoder.h"
+#include "Text.h"            // Narrow: MFT_FRIENDLY_NAME_Attribute UTF-8'e çevriliyor
 
 #include <windows.h>
 #include <ole2.h>           // CoInitializeEx: MF async iş kuyruğu COM MTA ister
@@ -175,6 +176,8 @@ struct H264Encoder::Impl {
     ID3D11VideoProcessorEnumerator* vpe = nullptr;
 
     IMFTransform* mft = nullptr;
+    IMFActivate* act = nullptr;         // seçili etkinleştirici: kapanışta ShutdownObject
+    std::string codecName;              // hangi donanım kodlayıcıyla açıldığı (telemetri)
     IMFMediaEventGenerator* gen = nullptr;
     ICodecAPI* codec = nullptr;
     IMFAsyncCallback* callback = nullptr;  // Async callback (mftAsyncProbe kazananı)
@@ -235,6 +238,7 @@ struct H264Encoder::Impl {
             mft = nullptr;
         }
         if (vp) { vp->Release(); vp = nullptr; }
+        if (act) { act->ShutdownObject(); act->Release(); act = nullptr; }
         if (vpe) { vpe->Release(); vpe = nullptr; }
         if (vctx) { vctx->Release(); vctx = nullptr; }
         if (vdev) { vdev->Release(); vdev = nullptr; }
@@ -537,7 +541,10 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
         return false;
     }
 
-    // Donanım async kodlayıcıyı yokla ve etkinleştir.
+    // Donanım async kodlayıcıyı yokla ve AYGITLA GERÇEKTEN AÇILABİLENİ seç. acts[0] kör
+    // seçimi gerçek oturumda düştü: sıralamada NVIDIA ilk, ama D3D11 aygıtı dahili GPU'yu
+    // seçmişse NVIDIA MFT'si E_UNEXPECTED veriyor (ölçüldü 01.11.2026 arayüzde:
+    // `cap_error: ActivateObject hr=0x8000FFFF`; SSH/Session 0'da ise çalışıyordu).
     MFT_REGISTER_TYPE_INFO inInfo = { MFMediaType_Video, MFVideoFormat_NV12 };
     MFT_REGISTER_TYPE_INFO outInfo = { MFMediaType_Video, MFVideoFormat_H264 };
     IMFActivate** acts = nullptr;
@@ -551,28 +558,6 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
         impl_->ReleaseAll();
         return false;
     }
-    IMFActivate* act = acts[0];
-    for (UINT32 i = 1; i < count; ++i) acts[i]->Release();   // ilk seçilir
-    // Kilit-açma mftAsyncProbe ölçümü: ActivateObject öncesi Activate deposunda dene.
-    IMFAttributes* pre = nullptr;
-    if (SUCCEEDED(act->QueryInterface(__uuidof(IMFAttributes), reinterpret_cast<void**>(&pre))) &&
-        pre) {
-        pre->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
-        pre->Release();
-    }
-    hr = act->ActivateObject(__uuidof(IMFTransform), reinterpret_cast<void**>(&impl_->mft));
-    CoTaskMemFree(acts);
-    if (FAILED(hr) || !impl_->mft) {
-        if (err) *err = HrOf("ActivateObject", hr);
-        impl_->ReleaseAll();
-        return false;
-    }
-    // Belgelenmiş kilit-açma yolu: GetAttributes deposu üzerine yaz (probe aynı).
-    IMFAttributes* at = nullptr;
-    if (SUCCEEDED(impl_->mft->GetAttributes(&at)) && at) {
-        at->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
-        at->Release();
-    }
     ID3D11Multithread* mt2 = nullptr;
     if (SUCCEEDED(impl_->ctx->QueryInterface(__uuidof(ID3D11Multithread),
                                              reinterpret_cast<void**>(&mt2))) && mt2) {
@@ -584,17 +569,56 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
     hr = MFCreateDXGIDeviceManager(&token, &mgr);
     if (FAILED(hr) || !mgr) {
         if (err) *err = HrOf("D3D aygıt yöneticisi", hr);
+        CoTaskMemFree(acts);
         impl_->ReleaseAll();
         return false;
     }
     hr = mgr->ResetDevice(impl_->dev, token);
     if (SUCCEEDED(hr)) {
-        hr = impl_->mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
-                                        reinterpret_cast<ULONG_PTR>(mgr));
+        for (UINT32 i = 0; i < count && !impl_->mft; ++i) {
+            // Kilit-açma mftAsyncProbe ölçümü: hem Activate deposunda hem de nesnede.
+            IMFAttributes* pre = nullptr;
+            if (SUCCEEDED(acts[i]->QueryInterface(__uuidof(IMFAttributes),
+                                                  reinterpret_cast<void**>(&pre))) && pre) {
+                pre->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+                pre->Release();
+            }
+            IMFTransform* cand = nullptr;
+            const HRESULT ha = acts[i]->ActivateObject(__uuidof(IMFTransform),
+                                                       reinterpret_cast<void**>(&cand));
+            if (FAILED(ha) || !cand) {
+                acts[i]->ShutdownObject();
+                hr = ha;
+                continue;
+            }
+            IMFAttributes* at = nullptr;
+            if (SUCCEEDED(cand->GetAttributes(&at)) && at) {
+                at->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+                at->Release();
+            }
+            const HRESULT hd = cand->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
+                                                    reinterpret_cast<ULONG_PTR>(mgr));
+            if (FAILED(hd)) {
+                cand->Release();
+                acts[i]->ShutdownObject();
+                hr = hd;
+                continue;
+            }
+            impl_->mft = cand;
+            impl_->act = acts[i];              // kapanışta ShutdownObject bununla yapılır
+            WCHAR nm[128] = {};
+            if (SUCCEEDED(acts[i]->GetString(MFT_FRIENDLY_NAME_Attribute, nm, 128, nullptr)))
+                impl_->codecName = Narrow(nm);
+            if (impl_->log) impl_->log("kodlayıcı: " + impl_->codecName);
+        }
     }
     mgr->Release();
-    if (FAILED(hr)) {
-        if (err) *err = HrOf("D3D aygıt yöneticisi", hr);
+    for (UINT32 i = 0; i < count; ++i) {
+        if (acts[i] != impl_->act) acts[i]->Release();
+    }
+    CoTaskMemFree(acts);
+    if (!impl_->mft) {
+        if (err) *err = HrOf("donanım kodlayıcı açılabilen aday vermedi", hr);
         impl_->ReleaseAll();
         return false;
     }
@@ -802,5 +826,6 @@ int H264Encoder::produced() const {
 
 int H264Encoder::eventsNeed() const { return impl_ ? impl_->evNeed.load() : 0; }
 int H264Encoder::eventsHave() const { return impl_ ? impl_->evHave.load() : 0; }
+std::string H264Encoder::codecName() const { return impl_ ? impl_->codecName : std::string(); }
 
 }  // namespace atvm

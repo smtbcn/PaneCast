@@ -68,6 +68,8 @@ public:
     /// Sıfır kalıyorsa sorun kredi mantığında değil, olay tesliminde.
     int eventsNeed() const;
     int eventsHave() const;
+    /// Gerçekte etkinleşen donanım kodlayıcının adı (adaylar cihazla denenerek seçilir).
+    std::string codecName() const;
 
 private:
     struct Impl;

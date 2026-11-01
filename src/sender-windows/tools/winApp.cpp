@@ -484,7 +484,8 @@ void StartListener() {
             si.audioPayloadType = -1;          // ses yolu henüz Windows'ta yok (ADR-007 izi)
             const bool ok = s->AnnounceStart(si);
             const std::string info = std::to_string(si.width) + "x" + std::to_string(si.height) +
-                                     " · " + std::to_string(m.fps) + " fps";
+                                     " · " + std::to_string(m.fps) + " fps · " +
+                                     g_mirror.codecName();
             {
                 std::lock_guard<std::mutex> lk(g_mu);
                 g.casting = ok;
