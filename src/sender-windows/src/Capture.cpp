@@ -303,6 +303,18 @@ void ScreenCapture::Stop() {
     impl_.reset();
 }
 
+uint64_t ScreenCapture::framesArrived() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->seq;
+}
+
+std::string ScreenCapture::lastError() const {
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->firstErr;
+}
+
 bool ScreenCapture::Latest(CapturedFrame* out, std::string* err) {
     if (!impl_ || !out) {
         if (err && !out) *err = "out yok";

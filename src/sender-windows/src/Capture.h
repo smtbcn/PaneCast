@@ -62,6 +62,12 @@ public:
     /// gelmemiştir — MirrorSession aynı seq'i yeniden kodlar veya atlar).
     bool Latest(CapturedFrame* out, std::string* err);
 
+    /// FrameArrived kaç kez koştu: 0 ise havuz hiç tetiklenmedi (oturum/izin farkı),
+    /// >0 ama Latest başarısızsa kare alınırken sorun var demektir.
+    uint64_t framesArrived() const;
+    /// Havuz geri çağrısında yakalanan ilk istisnanın metni (boş = istisna yok).
+    std::string lastError() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -33,6 +33,7 @@
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dwmapi.lib")
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -145,6 +146,88 @@ int PrintTvs(const std::vector<TvReply>& tvs) {
 
 /// Yayınlanabilir pencereler: filtre WindowList.h'de (arayüzle aynı kopya — iki kopya
 /// zamanla sapardı).
+/// Kendi kendine yakalama deneyi: süreç görünür bir pencere açar, WGC ile onu yakalar ve
+/// kare akışının NEDEN gelmediğini adıyla bildirir. Session 0'da (SSH) pencere listesi boş
+/// olduğu için başka türlü ölçülemiyordu.
+LRESULT CALLBACK CapSelfProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_TIMER) {
+        InvalidateRect(h, nullptr, TRUE);
+        return 0;
+    }
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT r;
+        GetClientRect(h, &r);
+        static int phase = 0;
+        HBRUSH b = CreateSolidBrush(RGB((phase * 7) % 256, 90, 200 - (phase * 5) % 180));
+        ++phase;
+        FillRect(dc, &r, b);
+        DeleteObject(b);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+int CaptureSelfTest(double secs) {
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &CapSelfProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = L"PaneCastCapSelf";
+    RegisterClassExW(&wc);
+    HWND h = CreateWindowW(wc.lpszClassName, L"Pane Cast yakalama denemesi", WS_OVERLAPPEDWINDOW,
+                           80, 80, 640, 400, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!h) { printf("WINDOW=0 err=%lu\n", GetLastError()); return 1; }
+    ShowWindow(h, SW_SHOWNORMAL);
+    SetTimer(h, 1, 16, nullptr);
+    MSG m;
+    while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+
+    ID3D11Device* dev = OpenVideoDevice([](const std::string& s) { printf("LOG %s\n", s.c_str()); });
+    if (!dev) { printf("DEVICE=0\n"); return 1; }
+    ScreenCapture cap;
+    std::string err;
+    const bool ok = cap.Start(h, dev, &err);
+    printf("CAP_START=%d %s\n", ok ? 1 : 0, err.empty() ? "" : err.c_str());
+    if (!ok) { dev->Release(); return 1; }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t lastSeq = 0;
+    int got = 0, fails = 0;
+    std::string firstFail;
+    while (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < secs) {
+        CapturedFrame cf;
+        std::string e;
+        if (cap.Latest(&cf, &e) && cf.seq != lastSeq) {
+            lastSeq = cf.seq;
+            ++got;
+        } else if (!e.empty()) {
+            ++fails;
+            if (firstFail.empty()) firstFail = e;
+        }
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        Sleep(8);
+    }
+    printf("ARRIVED=%llu GOT=%d FAILS=%d\n", (unsigned long long)cap.framesArrived(), got, fails);
+    printf("FIRST_FAIL=%s\n", firstFail.empty() ? "-" : firstFail.c_str());
+    printf("CAP_ERR=%s\n", cap.lastError().empty() ? "-" : cap.lastError().c_str());
+    cap.Stop();
+    KillTimer(h, 1);
+    DestroyWindow(h);
+    dev->Release();
+    return got > 0 ? 0 : 1;
+}
+
 int ListWindows() {
     const std::vector<WinItem> wins = ShareableWindows(nullptr);
     printf("WIN_COUNT=%zu\n", wins.size());
@@ -275,6 +358,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "regtest") return RegisterProbe("ATVM-" + HostName());
     if (cmd == "list-windows") return ListWindows();
+    if (cmd == "capself") return CaptureSelfTest(argc > 2 ? atof(argv[2]) : 2.0);
 
     const std::string note = KeyStore::Prepare();
     if (!note.empty()) printf("MIGRATED=%s\n", note.c_str());
