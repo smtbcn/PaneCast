@@ -172,6 +172,12 @@ int g_codec = -1;
 /// basar. Uzak ölçüm için: SSH Session 0'da oturumun ekranına dokunulamıyor (ölçüldü),
 /// böylece tek tıkla uçtan uca sonuç günlüğe düşüyor.
 bool g_autocast = false;
+/// `--autofit GxY`: otomatik denemede hedef pencere tam çerçeve yerine bu boyuta taşınır.
+/// Mac ile eşit koşullu A/B için gerekli (aynı kodlama boyutu, aynı kare hızı).
+int g_autofitW = 0, g_autofitH = 0;
+/// `--autotitle <parça>`: otomatik deneme en büyük pencere yerine başlığında bu geçen
+/// pencereyi seçer — ölçümün NE ürettiği seçici davranışa bırakılmamalı.
+std::string g_autotitle;
 constexpr UINT_PTR kAutoTimer = 0xC0DE;
 std::wstring g_shotPath;
 float g_scroll = 0.f, g_contentH = 0.f;
@@ -1425,6 +1431,11 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                         int best = 0;
                         long long bestArea = -1;
                         for (size_t i = 0; i < g.wins.size(); ++i) {
+                            if (!g_autotitle.empty() &&
+                                g.wins[i].title.find(g_autotitle) != std::string::npos) {
+                                best = static_cast<int>(i);
+                                break;
+                            }
                             RECT r {};
                             GetWindowRect(g.wins[i].hwnd, &r);
                             const long long a = 1LL * (r.right - r.left) * (r.bottom - r.top);
@@ -1452,14 +1463,14 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     HMONITOR hm = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
                     MONITORINFO mi {};
                     mi.cbSize = sizeof(mi);
-                    if (hm && GetMonitorInfoW(hm, &mi)) {
-                        ShowWindow(target, SW_RESTORE);
-                        MoveWindow(target, mi.rcMonitor.left, mi.rcMonitor.top,
-                                   mi.rcMonitor.right - mi.rcMonitor.left,
-                                   mi.rcMonitor.bottom - mi.rcMonitor.top, TRUE);
+                    int fw = g_autofitW, fh = g_autofitH;
+                    if ((fw <= 0 || fh <= 0) && hm && GetMonitorInfoW(hm, &mi)) {
+                        fw = mi.rcMonitor.right - mi.rcMonitor.left;
+                        fh = mi.rcMonitor.bottom - mi.rcMonitor.top;
                     }
+                    if (fw > 0 && fh > 0) MoveWindow(target, 0, 0, fw, fh, TRUE);
                     AddEvent("otomatik deneme: " + title + " → " + g.tvs[0].name +
-                             " (tam çerçeve)");
+                             " " + std::to_string(fw) + "x" + std::to_string(fh));
                     autoPhase = 1;
                     SetTimer(h, kAutoTimer, 1500, nullptr);   // boyut otursun
                 }
@@ -1489,6 +1500,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         for (int i = 1; i < argc; ++i) {
             if (_wcsicmp(av[i], L"--synthetic") == 0) g_synthetic = true;
             if (i + 1 < argc && _wcsicmp(av[i], L"--codec") == 0) g_codec = _wtoi(av[++i]);
+            if (i + 1 < argc && _wcsicmp(av[i], L"--autotitle") == 0) g_autotitle = S(av[++i]);
+            if (i + 1 < argc && _wcsicmp(av[i], L"--autofit") == 0) {
+                int w = 0, h = 0;
+                if (swscanf(av[++i], L"%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
+                    g_autofitW = w;
+                    g_autofitH = h;
+                }
+            }
             if (_wcsicmp(av[i], L"--autocast") == 0) g_autocast = true;
             if (i + 1 < argc && _wcsicmp(av[i], L"--shot") == 0) g_shotPath = av[i + 1];
         }
