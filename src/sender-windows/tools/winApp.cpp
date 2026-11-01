@@ -1410,6 +1410,14 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_TIMER:
             if (wp == kAutoTimer && g_autocast) {
                 KillTimer(h, kAutoTimer);
+                // Aşama 1: pencere + TV seç, hedefi monitörün tam çözünürlüğüne taşı.
+                // Aşama 2 (1,5 sn sonra): yeniden kurulu boyut oturduktan sonra yayına başla.
+                static int autoPhase = 0;
+                if (autoPhase == 1) {
+                    autoPhase = 0;
+                    StartCast();
+                    return 0;
+                }
                 bool ready = false;
                 {
                     std::lock_guard<std::mutex> lk(g_mu);
@@ -1431,8 +1439,29 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     AddEvent("otomatik deneme: liste henüz boş", 1);
                     SetTimer(h, kAutoTimer, 2000, nullptr);   // bir tur daha dene
                 } else {
-                    AddEvent("otomatik deneme: " + S(W(g.wins[0].title)) + " → " + g.tvs[0].name);
-                    StartCast();
+                    HWND target = nullptr;
+                    std::string title;
+                    {
+                        std::lock_guard<std::mutex> lk(g_mu);
+                        target = g.wins[g.selWin].hwnd;
+                        title = S(W(g.wins[g.selWin].title));
+                    }
+                    // Test kancası: hedefi monitörün TAM çözünürlüğüne taşı — 1080p60
+                    // parite ölçümü ancak tam çerçevelede anlamlı (ölçülen: 1136x640 pencere
+                    // Mac ile aynı kural gereği kutuya küçültülerek kodlanıyordu).
+                    HMONITOR hm = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+                    MONITORINFO mi {};
+                    mi.cbSize = sizeof(mi);
+                    if (hm && GetMonitorInfoW(hm, &mi)) {
+                        ShowWindow(target, SW_RESTORE);
+                        MoveWindow(target, mi.rcMonitor.left, mi.rcMonitor.top,
+                                   mi.rcMonitor.right - mi.rcMonitor.left,
+                                   mi.rcMonitor.bottom - mi.rcMonitor.top, TRUE);
+                    }
+                    AddEvent("otomatik deneme: " + title + " → " + g.tvs[0].name +
+                             " (tam çerçeve)");
+                    autoPhase = 1;
+                    SetTimer(h, kAutoTimer, 1500, nullptr);   // boyut otursun
                 }
             }
             return 0;
