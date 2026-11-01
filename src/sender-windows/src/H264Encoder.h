@@ -47,9 +47,10 @@ public:
     /// Async + donanım NV12→H264 kodlayıcı adları (boş dizi = donanım yok → ADR-005 hata).
     static std::vector<std::wstring> EnumerateHardware();
 
-    /// MFT'yi açar; async callback kullanır (mftAsyncProbe kazananı).
+    /// MFT'yi açar; olay pompalı (async) sürüş kullanılır.
+    /// `candidate >= 0` yalnız o donanım adayını denetler (-1: aygıtla açılan ilk).
     bool Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn onOutput,
-              std::string* err);
+              std::string* err, int candidate = -1);
     /// Teşhis günlüğü (mediaProbe ilk çıktıları ve olay sayaçlarını basar).
     void SetLog(std::function<void(const std::string&)> log);
     /// BGRA çerçeve → NV12 girdi havuzu → ProcessInput (frameIndex PTS).
@@ -66,6 +67,8 @@ public:
     int produced() const;
     /// Beslenen kare sayısı (kuyruktakiler dahil): üretimle kıyaslanıp tıkanma yeri bulunur.
     int fedCount() const;
+    /// ProcessInput'i gerçekten geçmiş kare sayısı (fed - accepted = kuyrukta/red).
+    int acceptedCount() const;
     /// Olay pompasının tanısı: geri çağrıya kaç METransformNeedInput/HaveOutput düştü.
     /// Sıfır kalıyorsa sorun kredi mantığında değil, olay tesliminde.
     int eventsNeed() const;

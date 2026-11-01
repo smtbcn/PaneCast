@@ -169,6 +169,28 @@ ID3D11Device* OpenVideoDevice(const std::function<void(const std::string&)>& log
         if (log) log(std::string("D3D11 aygıtı açılamadı hr=") + b);
         return nullptr;
     }
+    // Hangi ekran kartında açıldığı: donanım kodlayıcı girdisi AYNI kartın dokularıyla
+    // beslenmek zorunda; farklı kartta MFT girdiyi yutuyor ve çıktı vermiyor (task #20
+    // birincil şüphesi) → kart adı ve LUID günlüğe düşürülüyor.
+    if (log) {
+        IDXGIDevice* gd = nullptr;
+        if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&gd)))) {
+            IDXGIAdapter* ad = nullptr;
+            if (SUCCEEDED(gd->GetAdapter(&ad))) {
+                DXGI_ADAPTER_DESC d {};
+                if (SUCCEEDED(ad->GetDesc(&d))) {
+                    char b[220];
+                    snprintf(b, sizeof(b), "D3D11 aygıt: %ls (id=%04X:%04X) LUID=%u:%u",
+                             d.Description, d.VendorId, d.DeviceId,
+                             static_cast<unsigned>(d.AdapterLuid.HighPart),
+                             static_cast<unsigned>(d.AdapterLuid.LowPart));
+                    log(b);
+                }
+                ad->Release();
+            }
+            gd->Release();
+        }
+    }
     return dev;
 }
 

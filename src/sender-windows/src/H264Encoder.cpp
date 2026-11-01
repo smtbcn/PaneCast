@@ -143,6 +143,36 @@ std::string HrOf(const char* what, HRESULT h) {
     return std::string(buf);
 }
 
+/// Medya tipinin arayüzde okunabilir özeti: donanım MFT'sinin PAZARLIK SONRASI kurduğu
+/// tipi görmeden "neden akış değişikliği istediği" çözülemedi (task #20 — ölçülen hata
+/// 0xC00D6D61 = MF_E_TRANSFORM_STREAM_CHANGE, NEED_MORE_INPUT sanılıyordu).
+std::string DescribeType(IMFMediaType* t) {
+    if (!t) return "tip yok";
+    GUID sub = {};
+    t->GetGUID(MF_MT_SUBTYPE, &sub);
+    WCHAR gbuf[40] = {};
+    StringFromGUID2(sub, gbuf, 40);
+    UINT32 prof = 0, lvl = 0;
+    t->GetUINT32(MF_MT_MPEG2_PROFILE, &prof);
+    t->GetUINT32(MF_MT_VIDEO_LEVEL, &lvl);
+    UINT64 fs = 0, fr = 0;
+    UINT32 w = 0, h = 0, rn = 0, rd = 1;
+    if (SUCCEEDED(t->GetUINT64(MF_MT_FRAME_SIZE, &fs))) {
+        w = static_cast<UINT32>(fs >> 32);
+        h = static_cast<UINT32>(fs & 0xFFFFFFFFu);
+    }
+    if (SUCCEEDED(t->GetUINT64(MF_MT_FRAME_RATE, &fr))) {
+        rn = static_cast<UINT32>(fr >> 32);
+        rd = static_cast<UINT32>(fr & 0xFFFFFFFFu);
+    }
+    UINT32 br = 0;
+    t->GetUINT32(MF_MT_AVG_BITRATE, &br);
+    char b[220];
+    snprintf(b, sizeof(b), "%ls %ux%u @%u/%u prof=0x%X seviye=%u bitrate=%u",
+             gbuf, w, h, rn, rd, prof, lvl, br);
+    return std::string(b);
+}
+
 HRESULT MakeType(IMFMediaType** out, bool isOutput, const EncodeProfile& p) {
     IMFMediaType* t = nullptr;
     HRESULT hr = MFCreateMediaType(&t);
@@ -156,7 +186,16 @@ HRESULT MakeType(IMFMediaType** out, bool isOutput, const EncodeProfile& p) {
     t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
     if (isOutput) {
         t->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(p.bitrate));
-        t->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);   // Baseline, test doğrular
+        // ADR-005 ve Mac ile aynı: Constrained Baseline (Base değil — Mac tarafı
+        // `kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel` kullanıyor, ölçüldü).
+        t->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_ConstrainedBase);
+        // Seviye: donanım MFT'leri seviye olmadan girdiyi yutup çıktı vermeyebiliyor.
+        // Değerler eAVEncH264VLevel (sayısal = seviye*10) ve MaxMBPS eşiklerinden seçildi:
+        // 3.1 → 240128, 4.1 → 819200, üstü → 5.1 (2457600). 1920x1080p60 = 489600 → 4.1.
+        const UINT32 mb = ((p.width + 15) / 16) * ((p.height + 15) / 16);
+        const UINT64 mbps = static_cast<UINT64>(mb) * static_cast<UINT32>(p.fps > 0 ? p.fps : 30);
+        const UINT32 level = mbps <= 240128ull ? 31 : (mbps <= 819200ull ? 41 : 51);
+        t->SetUINT32(MF_MT_VIDEO_LEVEL, level);
     }
     *out = t;
     return S_OK;
@@ -197,12 +236,15 @@ struct H264Encoder::Impl {
     std::mutex mu;
     std::condition_variable cv;
     int fed = 0;
+    int accepted = 0;               // ProcessInput'i GERÇEKTEN geçen kare (fed ≠ accepted)
     int produced = 0;
     int needCredits = 0;              // METransformNeedInput biriktirir; Encode bunu tüketir
     std::vector<IMFSample*> pending;  // kredisi gelene dek bekleyen örnekler (havuz sınırlar)
     std::atomic<int> evNeed { 0 };
     std::atomic<int> evHave { 0 };
     int outLogged = 0;
+    int otherEvents = 0;              // NeedInput/HaveOutput dışı olaylar (sınırlı log)
+    int renegotiates = 0;             // akış değişikliği yeniden pazarlık sayısı (sınırlı)
     std::function<void(const std::string&)> log;
     std::unordered_map<int, LARGE_INTEGER> fedAt;
     std::mutex latMu;
@@ -263,20 +305,70 @@ struct H264Encoder::Impl {
                 --fed;                                   // slot boş kaldı
                 if (log) log(HrOf("ProcessInput(kuyruk)", hr));
             } else {
+                ++accepted;
                 if (needCredits > 0) --needCredits;
             }
         }
         cv.notify_all();
     }
 
+    /// Donanım MFT'si akış değişikliği istediğinde (MF_E_TRANSFORM_STREAM_CHANGE ya da
+    /// MEStreamChangeEventRequested) uygulanacak yeniden pazarlık: MFT'nin KENDİ güncel
+    /// çıktı tipini okuyup geri kurar ve çıktı stream bilgisini tazeler. Bu yapılmazsa
+    /// kilitlenme ölçüldü: girdi MF_E_NOTACCEPTING, çıktı 0xC00D6D61, üretim sıfır.
+    /// MU KİLİDİ DIŞINDA çağrılır.
+    void RenegotiateOutput() {
+        if (!mft) return;
+        IMFMediaType* cur = nullptr;
+        const HRESULT hg = mft->GetOutputCurrentType(0, &cur);
+        if (FAILED(hg) || !cur) {
+            if (log) log(codecName + ": " + HrOf("akış değişikliği ama güncel çıktı tipi yok", hg));
+            return;
+        }
+        if (log) log(codecName + ": yeniden pazarlık tipi = " + DescribeType(cur));
+        const HRESULT hs = mft->SetOutputType(0, cur, 0);
+        cur->Release();
+        MFT_OUTPUT_STREAM_INFO si {};
+        const HRESULT hi = mft->GetOutputStreamInfo(0, &si);
+        if (log) {
+            char b[160];
+            snprintf(b, sizeof(b), "%s: SetOutputType(yeniden) hr=0x%08X çıktı hr=0x%08X "
+                     "boyut=%u bayrak=0x%X", codecName.c_str(), static_cast<unsigned>(hs),
+                     static_cast<unsigned>(hi), si.cbSize, si.dwFlags);
+            log(b);
+        }
+    }
+
     HRESULT ProcessOutputOnce() {
         MFT_OUTPUT_DATA_BUFFER odb = {};
-        odb.dwStreamID = 0;                 // async MFT çıktı örneğini kendisi tahsis eder
+        odb.dwStreamID = 0;
+        odb.pSample = nullptr;          // donanım MFT'si çıktı örneğini kendisi tahsis eder
         ULONG status = 0;
         const HRESULT hr = mft->ProcessOutput(0, 1, &odb, &status);
         if (FAILED(hr)) {
-            // MF_E_TRANSFORM_NEED_MORE_INPUT hariç diğer hatalar: logla,release ve devam et
-            if (hr != MF_E_TRANSFORM_NEED_MORE_INPUT) {
+            if (hr == MF_E_TRANSFORM_STREAM_CHANGE && renegotiates < 4) {
+                ++renegotiates;
+                if (odb.pSample) { odb.pSample->Release(); odb.pSample = nullptr; }
+                if (odb.pEvents) { odb.pEvents->Release(); odb.pEvents = nullptr; }
+                if (log) log(codecName + ": akış değişikliği (STREAM_CHANGE) → yeniden pazarlık");
+                RenegotiateOutput();
+                return S_OK;      // çağıran pompalamaya devam eder
+            }
+            if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                // "HaveOutput olayı var ama MFT girdi istiyor": kilit noktası budur.
+                // Ölçüldü 01.11.2026 Intel QSV: accepted=15 produced=0 evNeed=1 evHave=1.
+                if (log && outLogged < 10) {
+                    ++outLogged;
+                    std::lock_guard<std::mutex> lk(mu);
+                    char diag[160];
+                    snprintf(diag, sizeof(diag),
+                             "%s: NEED_MORE_INPUT accepted=%d fed=%d bekleyen=%zu produced=%d "
+                             "evNeed=%d evHave=%d kredi=%d",
+                             codecName.c_str(), accepted, fed, pending.size(), produced,
+                             evNeed.load(), evHave.load(), needCredits);
+                    log(diag);
+                }
+            } else {
                 if (log && outLogged < 10) {
                     ++outLogged;
                     char diag[128];
@@ -290,9 +382,9 @@ struct H264Encoder::Impl {
             }
             if (odb.pSample) odb.pSample->Release();
             if (odb.pEvents) odb.pEvents->Release();
-            // MF_E_TRANSFORM_NEED_MORE_INPUT hariç diğer hatalar için S_OK döndür
-            // ki PumpLoop döngüsü devam etsin (bir sonraki METransformHaveOutput'da yeniden dene)
-            return (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) ? hr : S_OK;
+            // Ham hr döner: çağaran sürüş modelini bilir (eşli boşaltma NEED_MORE_INPUT'de
+            // durur, olay pompası ise sonraki HaveOutput'u bekler).
+            return hr;
         }
         if (odb.pSample) {
             IMFMediaBuffer* buf = nullptr;
@@ -471,6 +563,13 @@ public:
         if (impl->gen) impl->gen->BeginGetEvent(this, nullptr);
         if (mt == METransformNeedInput) ++impl->evNeed;
         if (mt == METransformHaveOutput) ++impl->evHave;
+        if (mt != METransformNeedInput && mt != METransformHaveOutput && impl->log &&
+            impl->otherEvents < 8) {
+            ++impl->otherEvents;
+            char b[48];
+            snprintf(b, sizeof(b), "%s: olay #%d", impl->codecName.c_str(), static_cast<int>(mt));
+            impl->log(b);
+        }
         if (mt == METransformNeedInput) {
             std::lock_guard<std::mutex> lk(impl->mu);
             ++impl->needCredits;
@@ -482,6 +581,12 @@ public:
             impl->ProcessOutputOnce();
             std::lock_guard<std::mutex> lk(impl->mu);
             impl->PumpPending();   // çıktı alındı: boşalan yere hemen yeni girdi dene
+        } else if (mt != METransformNeedInput && mt != METransformHaveOutput) {
+            // Diğer olaylar yalnız sayılır/yazılır: SDK'da MFT akış-değişikliği olayı için
+            // isim yok (grep ölçüldü) → akış değişikliği ProcessOutput'un dönüş kodundan
+            // yakalanıyor. Beklenmedik bir olay tipi burada görünür.
+            std::lock_guard<std::mutex> lk(impl->mu);
+            impl->PumpPending();
         }
         return S_OK;
     }
@@ -520,7 +625,7 @@ void H264Encoder::SetLog(std::function<void(const std::string&)> log) {
 }
 
 bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn onOutput,
-                       std::string* err) {
+                       std::string* err, int candidate) {
     if (!MfStartupOnce()) {
         if (err) *err = "MFStartup";
         return false;
@@ -547,7 +652,7 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
         return false;
     }
 
-    // Donanım async kodlayıcıyı yokla ve AYGITLA GERÇEKTEN AÇILABİLENİ seç. acts[0] kör
+    // Donanım kodlayıcıyı yokla ve AYGITLA GERÇEKTEN AÇILABİLENİ seç. acts[0] kör
     // seçimi gerçek oturumda düştü: sıralamada NVIDIA ilk, ama D3D11 aygıtı dahili GPU'yu
     // seçmişse NVIDIA MFT'si E_UNEXPECTED veriyor (ölçüldü 01.11.2026 arayüzde:
     // `cap_error: ActivateObject hr=0x8000FFFF`; SSH/Session 0'da ise çalışıyordu).
@@ -581,7 +686,12 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
     }
     hr = mgr->ResetDevice(impl_->dev, token);
     if (SUCCEEDED(hr)) {
-        for (UINT32 i = 0; i < count && !impl_->mft; ++i) {
+        const UINT32 first = candidate >= 0 ? static_cast<UINT32>(candidate) : 0;
+        const UINT32 last = candidate >= 0 ? static_cast<UINT32>(candidate) + 1 : count;
+        for (UINT32 i = first; i < last && !impl_->mft; ++i) {
+            WCHAR nm[128] = {};
+            acts[i]->GetString(MFT_FRIENDLY_NAME_Attribute, nm, 128, nullptr);
+            const std::string name = Narrow(nm);
             // Kilit-açma mftAsyncProbe ölçümü: hem Activate deposunda hem de nesnede.
             IMFAttributes* pre = nullptr;
             if (SUCCEEDED(acts[i]->QueryInterface(__uuidof(IMFAttributes),
@@ -595,6 +705,8 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
             if (FAILED(ha) || !cand) {
                 acts[i]->ShutdownObject();
                 hr = ha;
+                if (impl_->log) impl_->log("aday " + std::to_string(i) + " " + name + ": " +
+                                           HrOf("ActivateObject", ha));
                 continue;
             }
             IMFAttributes* at = nullptr;
@@ -608,13 +720,13 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
                 cand->Release();
                 acts[i]->ShutdownObject();
                 hr = hd;
+                if (impl_->log) impl_->log("aday " + std::to_string(i) + " " + name + ": " +
+                                           HrOf("SET_D3D_MANAGER", hd));
                 continue;
             }
             impl_->mft = cand;
             impl_->act = acts[i];              // kapanışta ShutdownObject bununla yapılır
-            WCHAR nm[128] = {};
-            if (SUCCEEDED(acts[i]->GetString(MFT_FRIENDLY_NAME_Attribute, nm, 128, nullptr)))
-                impl_->codecName = Narrow(nm);
+            impl_->codecName = name;
             if (impl_->log) impl_->log("kodlayıcı: " + impl_->codecName);
         }
     }
@@ -659,6 +771,38 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
     }
 
     // mftAsyncProbe kazananı: çıkış tipi, olay pompası, girdi tipi.
+    // Kodalayıcının kendi çıktı tipleri: hangi profil/seviye/ölçek kombinasyonunu
+    // gerçekten sunduğunu görmeden tip pazarlığı kör deneme oluyor (task #20).
+    if (impl_->log) {
+        for (DWORD idx = 0; idx < 6; ++idx) {
+            IMFMediaType* t = nullptr;
+            if (FAILED(impl_->mft->GetOutputAvailableType(0, idx, &t)) || !t) break;
+            GUID sub = {};
+            t->GetGUID(MF_MT_SUBTYPE, &sub);
+            WCHAR gbuf[40] = {};
+            StringFromGUID2(sub, gbuf, 40);
+            UINT32 prof = 0, lvl = 0;
+            t->GetUINT32(MF_MT_MPEG2_PROFILE, &prof);
+            t->GetUINT32(MF_MT_VIDEO_LEVEL, &lvl);
+            UINT64 fs = 0, fr = 0;
+            UINT32 w = 0, h = 0, rn = 0, rd = 1;
+            if (SUCCEEDED(t->GetUINT64(MF_MT_FRAME_SIZE, &fs))) {
+                w = static_cast<UINT32>(fs >> 32);
+                h = static_cast<UINT32>(fs & 0xFFFFFFFFu);
+            }
+            if (SUCCEEDED(t->GetUINT64(MF_MT_FRAME_RATE, &fr))) {
+                rn = static_cast<UINT32>(fr >> 32);
+                rd = static_cast<UINT32>(fr & 0xFFFFFFFFu);
+            }
+            char b[200];
+            snprintf(b, sizeof(b), "çıktı tipi %u: %ls %ux%u @%u/%u prof=0x%X seviye=%u",
+                     idx, gbuf, w, h, rn, rd, prof, lvl);
+            impl_->log(impl_->codecName + ": " + b);
+            t->Release();
+        }
+    }
+    // Seviyeli tip denenir; MFT seviyeyi reddederse seviyesiz haliyle bir kez daha
+    // denenir (kodalayıcı adayları arasında fark ölçülebilir — ikisi de loglanır).
     IMFMediaType* outType = nullptr;
     if (FAILED(MakeType(&outType, true, profile))) {
         if (err) *err = "çıkış medya tipi kurulamadı";
@@ -666,11 +810,36 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
         return false;
     }
     hr = impl_->mft->SetOutputType(0, outType, 0);
+    if (FAILED(hr)) {
+        if (impl_->log) impl_->log(HrOf("SetOutputType(seviyeli)", hr));
+        outType->DeleteItem(MF_MT_VIDEO_LEVEL);
+        hr = impl_->mft->SetOutputType(0, outType, 0);
+    }
     outType->Release();
     if (FAILED(hr)) {
         if (err) *err = HrOf("SetOutputType", hr);
         impl_->ReleaseAll();
         return false;
+    }
+    // Boru derinliği tanıları: QSV "girdi istiyorum" deyip çıktı vermeyebiliyor. Bu
+    // yapılmadıysa hangi kodalayıcının kaç kare beklediği ölçülemez (task #20).
+    // SDK 10.0.26100 mftransform.h:189 → girdi: {hnsMaxLatency, dwFlags, cbSize,
+    // cbMaxLookahead, cbAlignment}; çıktı: {dwFlags, cbSize, cbAlignment}.
+    {
+        MFT_INPUT_STREAM_INFO in {};
+        MFT_OUTPUT_STREAM_INFO out {};
+        const HRESULT hi = impl_->mft->GetInputStreamInfo(0, &in);
+        const HRESULT ho = impl_->mft->GetOutputStreamInfo(0, &out);
+        if (impl_->log) {
+            char buf[280];
+            snprintf(buf, sizeof(buf),
+                     "%s: girdi hr=0x%08X boyut=%u beklenen-görünüm=%u gecikme=%.1fms "
+                     "bayrak=0x%X | çıktı hr=0x%08X boyut=%u bayrak=0x%X",
+                     impl_->codecName.c_str(), static_cast<unsigned>(hi), in.cbSize,
+                     in.cbMaxLookahead, in.hnsMaxLatency / 10000.0, in.dwFlags,
+                     static_cast<unsigned>(ho), out.cbSize, out.dwFlags);
+            impl_->log(buf);
+        }
     }
     hr = impl_->mft->QueryInterface(__uuidof(IMFMediaEventGenerator),
                                     reinterpret_cast<void**>(&impl_->gen));
@@ -684,14 +853,16 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
     // (startEvents() → BEGIN_STREAMING → START_OF_STREAM, satır 409). Bizde kollar en
     // sondaydı ve METransformNeedInput hiç gelmedi — ölçüldü: evNeed=evHave=0, 180 karenin
     // 12'si beslenebildi. İlk BeginGetEvent'i buradan kollarız; geri çağrı sıradakini ister.
-    auto* cb = new H264Callback();
-    cb->impl = impl_.get();
-    impl_->callback = cb;
-    const HRESULT armed = impl_->gen->BeginGetEvent(cb, nullptr);
-    if (FAILED(armed)) {
-        if (err) *err = HrOf("BeginGetEvent", armed);
-        impl_->ReleaseAll();
-        return false;
+    {
+        auto* cb = new H264Callback();
+        cb->impl = impl_.get();
+        impl_->callback = cb;
+        const HRESULT armed = impl_->gen->BeginGetEvent(cb, nullptr);
+        if (FAILED(armed)) {
+            if (err) *err = HrOf("BeginGetEvent", armed);
+            impl_->ReleaseAll();
+            return false;
+        }
     }
 
     IMFMediaType* inType = nullptr;
@@ -709,25 +880,34 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
     }
     hr = impl_->mft->QueryInterface(__uuidof(ICodecAPI),
                                     reinterpret_cast<void**>(&impl_->codec));
-    if (SUCCEEDED(hr) && impl_->codec) {
-        VARIANT v;
-        VariantInit(&v);
-        v.vt = VT_BOOL;
-        v.boolVal = VARIANT_TRUE;
-        impl_->codec->SetValue(&CODECAPI_AVLowLatencyMode, &v);
-        VariantClear(&v);
-        VARIANT n;
-        VariantInit(&n);
-        n.vt = VT_UI4;
-        n.ulVal = 0;   // B kare yok (ADR-005)
-        impl_->codec->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &n);
-        VariantClear(&n);
-        VARIANT g;
-        VariantInit(&g);
-        g.vt = VT_UI4;
-        g.ulVal = profile.fps * 2;   // GOP 2 sn (Mac GOP ile aynı)
-        impl_->codec->SetValue(&CODECAPI_AVEncMPVGOPSize, &g);
-        VariantClear(&g);
+    if (FAILED(hr) || !impl_->codec) {
+        // Düşük gecikme kiralıksa QSV girdi kabul edip çıktı üretmiyor (ölçülen şüphe).
+        if (impl_->log) impl_->log(HrOf("ICodecAPI erişilemedi", hr));
+    } else {
+        struct Set {
+            const GUID* id; const char* label;
+        };
+        VARIANT lowLat {}, bpics {}, gop {};
+        lowLat.vt = VT_BOOL;
+        lowLat.boolVal = VARIANT_TRUE;
+        bpics.vt = VT_UI4;
+        bpics.ulVal = 0;   // B kare yok (ADR-005)
+        gop.vt = VT_UI4;
+        gop.ulVal = profile.fps * 2;   // GOP 2 sn (Mac GOP ile aynı)
+        const Set sets[] = {
+            { &CODECAPI_AVLowLatencyMode, "AVLowLatencyMode" },
+            { &CODECAPI_AVEncMPVDefaultBPictureCount, "BPictureCount=0" },
+            { &CODECAPI_AVEncMPVGOPSize, "GOP" },
+        };
+        VARIANT* val[] = { &lowLat, &bpics, &gop };
+        for (size_t i = 0; i < 3; ++i) {
+            const HRESULT h = impl_->codec->SetValue(sets[i].id, val[i]);
+            if (impl_->log && FAILED(h))
+                impl_->log(std::string(sets[i].label) + ": " + HrOf("SetValue", h));
+        }
+        VariantClear(&lowLat);
+        VariantClear(&bpics);
+        VariantClear(&gop);
     }
     impl_->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     impl_->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -834,6 +1014,12 @@ int H264Encoder::fedCount() const {
     if (!impl_) return 0;
     std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->fed;
+}
+
+int H264Encoder::acceptedCount() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->accepted;
 }
 
 int H264Encoder::eventsNeed() const { return impl_ ? impl_->evNeed.load() : 0; }

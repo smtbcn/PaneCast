@@ -130,7 +130,7 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
     // Kodlayıcının kendi tanısı (ProcessOutput hr'sı vb.) arayüz günlüğüne düşsün:
     // GUI'de `produced=0` ama `evHave=1` görüldü — hata kodu olmadan neden olduğu bulunamıyordu.
     encoder_.SetLog(settings_.onLog);
-    if (!encoder_.Open(dev, profile_, std::move(onOut), &encErr)) {
+    if (!encoder_.Open(dev, profile_, std::move(onOut), &encErr, settings_.codecCandidate)) {
         if (settings_.onLog) settings_.onLog("kodlayıcı açılmadı: " + encErr);
         error_ = encErr;
         CloseSocket();

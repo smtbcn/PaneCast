@@ -6,7 +6,7 @@
 // bacağı yalnız gerçek pencerede, kullanıcının oturumunda doğrulanabilir.
 //
 // Kullanım: mediaProbe [kare] [--fps n] [--width w] [--height h] [--bitrate bps]
-//                      [--host ip --port p] [--idr-every n]
+//                      [--host ip --port p] [--idr-every n] [--codec aday-numarası]
 // Çıktı KEY=değer satırlarıdır; gecikme sayıları kare başına girdi→çıktı ölçümüdür.
 #include "../src/Capture.h"
 #include "../src/H264Encoder.h"
@@ -88,6 +88,7 @@ int main(int argc, char** argv) {
     int height = 1080;
     long long bitrate = 12000000;
     int idrEvery = 0;              // 0 = yalnız ilk kare anahtar (kodlayıcının kendi GOP'u)
+    int codec = -1;                // donanım adayının sıra numarası (-1: aygıtla açılan ilk)
     std::string host;
     int port = 7602;
     for (int i = 1; i < argc; ++i) {
@@ -96,6 +97,7 @@ int main(int argc, char** argv) {
         else if (_stricmp(argv[i], "--height") == 0 && i + 1 < argc) height = atoi(argv[++i]);
         else if (_stricmp(argv[i], "--bitrate") == 0 && i + 1 < argc) bitrate = atoll(argv[++i]);
         else if (_stricmp(argv[i], "--idr-every") == 0 && i + 1 < argc) idrEvery = atoi(argv[++i]);
+        else if (_stricmp(argv[i], "--codec") == 0 && i + 1 < argc) codec = atoi(argv[++i]);
         else if (_stricmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (_stricmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if (argv[i][0] != '-') frames = atoi(argv[i]);
@@ -104,15 +106,14 @@ int main(int argc, char** argv) {
 
     const auto hw = H264Encoder::EnumerateHardware();
     printf("HW_MFT=%zu", hw.size());
-    for (size_t i = 0; i < hw.size() && i < 3; ++i) printf(" %s", Narrow(hw[i]).c_str());
+    for (size_t i = 0; i < hw.size(); ++i) printf(" [%zu]%s", i, Narrow(hw[i]).c_str());
     printf("\n");
+    printf("CODEK_SECIMI=%s\n", codec < 0 ? "otomatik" : std::to_string(codec).c_str());
 
-    const D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-    ID3D11Device* dev = nullptr;
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                   D3D11_CREATE_DEVICE_VIDEO_SUPPORT, want, 2,
-                                   D3D11_SDK_VERSION, &dev, nullptr, nullptr);
-    printf("D3D=0x%08X dev=%d\n", static_cast<unsigned>(hr), dev ? 1 : 0);
+    // Aygıtı yayın yoluyla aynı yardımcından aç: hangi kartta açıldığı günlüğe düşüyor
+    // (kodalayıcı adayı ≠ kart LUID'si ise girdi yutulmasının kanıtı burada).
+    ID3D11Device* dev = OpenVideoDevice([](const std::string& m) { printf("DEV %s\n", m.c_str()); });
+    printf("D3D=%d dev=%d\n", dev ? 1 : 0, dev ? 1 : 0);
     if (!dev) return 1;
 
     ScreenCapture cap;
@@ -173,7 +174,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (rtp) rtp->SendAnnexB(au, len, HostSeconds());
-        }, &err);
+        }, &err, codec);
     printf("ENC=%d%s%s\n", opened ? 1 : 0, opened ? "" : " FAIL=", opened ? "" : err.c_str());
     if (!opened) {
         cap.Stop();
@@ -223,6 +224,7 @@ int main(int argc, char** argv) {
         maxAu = st.maxAu;
     }
     printf("FED=%d capMiss=%d encFail=%d wall=%.2fs\n", fed, capMiss, encFail, wall);
+    printf("ACCEPTED=%d bekleyen=%d\n", enc.acceptedCount(), enc.fedCount() - enc.acceptedCount());
     if (!firstFail.empty()) printf("ENC_FAIL_FIRST=%s\n", firstFail.c_str());
     printf("AU=%d keys=%d bytes=%lld maxAu=%zu firstFrame=%d\n", st.aus.load(), st.keys.load(),
            st.bytes.load(), maxAu, st.firstFrame.load());

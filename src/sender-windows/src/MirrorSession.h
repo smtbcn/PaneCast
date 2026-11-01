@@ -37,6 +37,8 @@ struct MirrorSettings {
     int boxHeight = 1080;
     /// true → pencere/WGC yerine hazır kareler (teşhis; Mac `--source synthetic`).
     bool synthetic = false;
+    /// Donanım kodlayıcı adayının sıra numarası (-1: aygıtla açılan ilk). A/B ölçümü için.
+    int codecCandidate = -1;
     std::function<void(const std::string&)> onLog;
 };
 
