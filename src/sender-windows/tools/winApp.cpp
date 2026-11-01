@@ -99,6 +99,9 @@ std::thread g_worker;
 SenderServer* g_srv = nullptr;
 MirrorSession g_mirror;
 ID3D11Device* g_dev = nullptr;
+/// `--synthetic`: pencere listesi olmayan bir oturumda (SSH = Session 0) yayın hattını
+/// pencere olmadan sınamak için; kullanıcı akışında pencere seçilir.
+bool g_synthetic = false;
 
 // Boyama geçirdinde doldurulan tıklanabilir bölgeler: yerleşim hesabı bir kez yazılır,
 // vuruş denetimi aynı dikdörtgenleri kullanır (iki kopya sapmasın).
@@ -443,7 +446,7 @@ void StartListener() {
                     title = g.wins[g.selWin].title;
                 }
             }
-            if (!target) {
+            if (!target && !g_synthetic) {
                 AddEvent("yayın reddedildi: önce bir pencere seç");
                 s->Reject("cap_error: pencere seçilmedi");
                 return;
@@ -456,6 +459,7 @@ void StartListener() {
             AddEvent("yayın istendi: " + s->name() + " → " + title);
             MirrorSettings m;
             m.hwnd = target;
+            m.synthetic = g_synthetic;
             m.mediaHost = s->mediaHost();
             m.mediaPort = s->mediaPort();
             m.fps = 60;
@@ -611,8 +615,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     SetProcessDPIAware();
     int argc = 0;
     if (LPWSTR* av = CommandLineToArgvW(GetCommandLineW(), &argc)) {
-        for (int i = 1; i + 1 < argc; ++i)
-            if (_wcsicmp(av[i], L"--shot") == 0) g_shotPath = av[i + 1];
+        for (int i = 1; i < argc; ++i) {
+            if (_wcsicmp(av[i], L"--synthetic") == 0) g_synthetic = true;
+            if (i + 1 < argc && _wcsicmp(av[i], L"--shot") == 0) g_shotPath = av[i + 1];
+        }
         LocalFree(av);
     }
     const bool shotMode = !g_shotPath.empty();
@@ -678,6 +684,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     ShowWindow(g_hwnd, SW_SHOWDEFAULT);
     UpdateWindow(g_hwnd);
+    // Mac yayıncısı da açılışta kendini duyurur (NetService.publish): dinleyici + mDNS
+    // kullanıcı tıklamasına bırakılmaz; düğme yalnız duraklat/başlat denetimidir.
+    StartListener();
     g_worker = std::thread(Worker);
 
     MSG m;
