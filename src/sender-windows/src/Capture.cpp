@@ -197,11 +197,18 @@ bool ScreenCapture::Start(HWND hwnd, ID3D11Device* dev, std::string* err) {
                     if (tex) {
                         D3D11_TEXTURE2D_DESC td;
                         tex->GetDesc(&td);
-                        const int slot = self->iWrite;
-                        self->EnsureSlot(slot, static_cast<int>(td.Width),
-                                         static_cast<int>(td.Height));
-                        if (self->slots[slot]) {
-                            self->ctx->CopyResource(self->slots[slot], tex);
+                        ID3D11Texture2D* dst = nullptr;
+                        int slot = -1;
+                        {   // slot seçimi + kurma: indeksler iki iş parçacığınca döndürülüyor
+                            std::lock_guard<std::mutex> lk(self->mu);
+                            slot = self->iWrite;
+                            self->EnsureSlot(slot, static_cast<int>(td.Width),
+                                             static_cast<int>(td.Height));
+                            dst = self->slots[slot];
+                        }
+                        if (dst) {
+                            self->ctx->CopyResource(dst, tex);   // GPU kopyası kilit DIŞINDA
+                            std::lock_guard<std::mutex> lk(self->mu);
                             const int next = self->iReady;
                             self->iReady = slot;
                             self->iWrite = next;
@@ -306,7 +313,10 @@ bool ScreenCapture::Latest(CapturedFrame* out, std::string* err) {
     if (self->synthetic) {
         const int idx = static_cast<int>(self->synIdx % Impl::kSyntheticFrames);
         ++self->synIdx;
-        out->bgra = self->synTex[idx];
+        ID3D11Texture2D* t = self->synTex[idx];
+        if (!t) { if (err) *err = "sentetik yüzey yok"; return false; }
+        t->AddRef();                 // RAII bırakır: havuz referansı eksilmesin
+        out->bgra = t;
         out->width = self->synW;
         out->height = self->synH;
         out->seq = self->synIdx;
@@ -323,6 +333,7 @@ bool ScreenCapture::Latest(CapturedFrame* out, std::string* err) {
     int w = 0;
     int h = 0;
     uint64_t s = 0;
+    ID3D11Texture2D* held = nullptr;
     {
         std::lock_guard<std::mutex> lk(self->mu);
         if (self->seq == 0) {
@@ -337,12 +348,16 @@ bool ScreenCapture::Latest(CapturedFrame* out, std::string* err) {
         w = self->slotW[eIdx];
         h = self->slotH[eIdx];
         s = self->seq;
+        if (self->slots[eIdx] && w > 0 && h > 0) {
+            held = self->slots[eIdx];
+            held->AddRef();          // çağıran bitirene dek yaşar (CapturedFrame RAII)
+        }
     }
-    if (!self->slots[eIdx] || w == 0 || h == 0) {
+    if (!held) {
         if (err) *err = "çerçeve yüzeyi yok";
         return false;
     }
-    out->bgra = self->slots[eIdx];
+    out->bgra = held;
     out->width = w;
     out->height = h;
     out->seq = s;

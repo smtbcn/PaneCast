@@ -25,13 +25,22 @@ namespace atvm {
 /// ID3D11VideoDevice ancak böyle sorulabiliyor. Aygıtı çağıran bırakır.
 ID3D11Device* OpenVideoDevice(const std::function<void(const std::string&)>& log);
 
-/// Latest() tarafından döndürülen ödünç işaretçi: bir sonraki Latest/Stop çağrısına
-/// değin geçerli (ara zincir halka slotu o ana dek korunur).
+/// Latest() tarafından döndürülen ÇERÇEVE: sahiplik RAII ile biter. Doku sayacı
+/// Latest'te artırılır; kopya Destroy'da bırakılır. Böylece kodlayıcı çerçeveyi
+/// elinde tutarken halka o slotu yeniden kurabilir (ölçülen çökme: 0xc0000409 —
+/// ödünç işaretçi iken doku serbest bırakılıyordu).
 struct CapturedFrame {
     ID3D11Texture2D* bgra = nullptr;
     int width = 0;
     int height = 0;
     uint64_t seq = 0;
+
+    CapturedFrame() = default;
+    ~CapturedFrame() { if (bgra) bgra->Release(); }
+    CapturedFrame(const CapturedFrame&) = delete;
+    CapturedFrame& operator=(const CapturedFrame&) = delete;
+    CapturedFrame(CapturedFrame&& o) noexcept
+        : bgra(o.bgra), width(o.width), height(o.height), seq(o.seq) { o.bgra = nullptr; }
 };
 
 class ScreenCapture {

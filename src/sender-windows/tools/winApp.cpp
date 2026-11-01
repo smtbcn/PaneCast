@@ -217,6 +217,22 @@ std::string Tstr(TextKey k) {
 
 std::wstring TT(TextKey k) { return W(T(k, g_themeEn())); }
 
+/// Mac'in numaralı yer tutucuları (%1$@ …) aynı sırada doldurulur — ham anahtarı
+/// bastım ve arayüzde "%1$@ …" görünmüştü (ölçüldü).
+std::string Fmt(TextKey k, bool en, std::initializer_list<std::string> args) {
+    std::string s = T(k, en);
+    int i = 1;
+    for (const auto& a : args) {
+        const std::string tok = "%" + std::to_string(i++) + "$@";
+        size_t p = 0;
+        while ((p = s.find(tok, p)) != std::string::npos) {
+            s.replace(p, tok.size(), a);
+            p += a.size();
+        }
+    }
+    return s;
+}
+
 void Log(const std::string& line) {
     char path[MAX_PATH] = {};
     const DWORD n = GetTempPathA(MAX_PATH, path);
@@ -893,13 +909,16 @@ void StopListener();
 
 void StartCast() {
     HWND target = nullptr;
+    std::string winTitle;
     int profile = 0;
     TvReply tv {};
     bool haveTv = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size()))
+        if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size())) {
             target = g.wins[g.selWin].hwnd;
+            winTitle = g.wins[g.selWin].title;
+        }
         profile = g.profile;
         if (g.selTv >= 0 && g.selTv < static_cast<int>(g.tvs.size())) {
             tv = g.tvs[g.selTv];
@@ -999,7 +1018,11 @@ void StartCast() {
         g.castInfo = info;
         g.codec = g_mirror.codecName();
     }
-    AddEvent(S(T(TextKey::evtStarted, g.en)) + ": " + tv.name + " · " + info, 3);
+    AddEvent(Fmt(TextKey::evtStarted, g.en, {winTitle, tv.host,
+                                             std::to_string(g_mirror.profile().width),
+                                             std::to_string(g_mirror.profile().height),
+                                             std::to_string(m.fps)}) +
+                 " · " + g_mirror.codecName(), 3);
     // TV'nin kontrol kanalı açık kalır: idr_request / oradan gelen durdurma burada okunur.
     g_fwdRun.store(true);
     g_fwd = std::move(cli);
@@ -1036,15 +1059,20 @@ void StartListener() {
         g_srv->onLog = [](const std::string& s) { AddEvent(s); };
         g_srv->onResume = [](const std::shared_ptr<TvSession>& s) {
             HWND target = nullptr;
+            std::string targetTitle;
+            bool en = false;
             int profile = 0;
             {
                 std::lock_guard<std::mutex> lk(g_mu);
-                if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size()))
+                if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size())) {
                     target = g.wins[g.selWin].hwnd;
+                    targetTitle = g.wins[g.selWin].title;
+                }
                 profile = g.profile;
+                en = g.en;
             }
             if (!target && !g_synthetic) {
-                AddEvent(S(T(TextKey::evtStartRefusedNoWindow, false)), 1);
+                AddEvent(S(T(TextKey::evtStartRefusedNoWindow, en)), 1);
                 s->Reject("cap_error: pencere seçilmedi");
                 return;
             }
@@ -1090,8 +1118,11 @@ void StartListener() {
                 g.castInfo = info;
                 g.codec = g_mirror.codecName();
             }
-            AddEvent(ok ? (S(T(TextKey::evtStarted, false)) + ": " + info)
-                        : S(T(TextKey::statusStartFailed, false)), ok ? 3 : 2);
+            AddEvent(Fmt(TextKey::evtStarted, g.en,
+                         {targetTitle, s->host(), std::to_string(si.width),
+                          std::to_string(si.height), std::to_string(m.fps)}) +
+                         " · " + g_mirror.codecName(),
+                     ok ? 3 : 2);
             if (!ok) g_mirror.Stop();
             if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
         };
