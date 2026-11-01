@@ -12,15 +12,16 @@ param(
     [int]$TimeoutSec = 90
 )
 $ErrorActionPreference = 'Stop'
-$out = Join-Path $env:TEMP 'panecast-session1-out.txt'
-$bat = Join-Path $env:TEMP 'panecast-session1-run.cmd'
+$leaf = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
+$out = Join-Path $env:TEMP "panecast-session1-$leaf-out.txt"
+$bat = Join-Path $env:TEMP "panecast-session1-$leaf-run.cmd"
 Remove-Item $out -ErrorAction SilentlyContinue
 
 # .cmd ara katmanı: cmd, GUI süreçlerinde beklemez; etiket satırı çıkışı garantiler.
 $cmd = "@echo off`r`n`"$Exe`" $CmdArgs > `"$out`" 2>&1`r`necho BROADCAST_DONE >> `"$out`" 2>&1`r`nexit /b 0`r`n"
 Set-Content -Path $bat -Value $cmd -Encoding Ascii
 
-$t = 'PaneCastSession1'
+$t = "PaneCastSession1-$leaf"
 Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue
 $action = New-ScheduledTaskAction -Execute $bat `
     -WorkingDirectory (Split-Path -Parent $Exe)

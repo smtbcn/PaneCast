@@ -433,7 +433,12 @@ void SenderServer::Stop() {
         closesocket(listener_);
         listener_ = INVALID_SOCKET;
     }
-    if (acceptThread_.joinable()) acceptThread_.join();
+    if (acceptThread_.joinable()) {
+        if (acceptThread_.get_id() == std::this_thread::get_id()) {
+            if (onLog) onLog("kendi kendine join engellendi: accept");
+            acceptThread_.detach();
+        } else acceptThread_.join();
+    }
 
     std::vector<std::shared_ptr<TvSession>> snapshot;
     {
@@ -451,7 +456,12 @@ void SenderServer::Stop() {
     // Yayın işçisi kapalı oturumda AnnounceStart'tan hemen döner (closed_ bekleyiciyi
     // uyandırır); yine de sınırsız bırakmıyoruz.
     rCv_.notify_all();
-    if (resumeThread_.joinable()) resumeThread_.join();
+    if (resumeThread_.joinable()) {
+        if (resumeThread_.get_id() == std::this_thread::get_id()) {
+            if (onLog) onLog("kendi kendine join engellendi: resume");
+            resumeThread_.detach();
+        } else resumeThread_.join();
+    }
 }
 
 void SenderServer::ResumeLoop() {

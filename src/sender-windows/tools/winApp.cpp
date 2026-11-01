@@ -152,6 +152,11 @@ struct UiState {
     bool showEvents = false;
     bool modemProbe = false;
     std::string castInfo, codec, hint;
+    /// Ana ekranın altındaki kısa uyarı şeridi: reddedilen Başlat gibi tek satırlık
+    /// nedenler olaylar sayfasına gömülmesin (ölçülen kullanıcı hatası: "hiçbir hareket
+    /// yok" — sebep olaylar sayfasındaydı, ana ekran suskun kalıyordu).
+    std::string banner;
+    unsigned long long bannerUntil = 0;
     Telemetry tel;
 };
 
@@ -187,6 +192,11 @@ std::wstring g_shotPath;
 /// `--shotlive`: görünüş kaydı öncesinde modem yoklamasına iki tur okutur; kartta
 /// uydurma değil gerçek sayı görünsün (ölçüm kanıtı ekran görüntüsü olarak alınabiliyor).
 bool g_shotLive = false;
+/// `--hits`: ilk çizimden sonra tüm tıklanabilir alanların dikdörtgenlerini günlüğe yazar.
+/// Dışarıdan gerçek fare olayı gönderen test aracı (winClick) koordinatları buradan okur —
+/// ölçüm kullanıcının tıkladığı yoldan geçsin diye.
+bool g_dumpHits = false;
+size_t g_hitsDumped = 0;   // son döküm imzası (sayı + 2 sn kesiti)
 float g_scroll = 0.f, g_contentH = 0.f;
 int g_openPopup = 0;              // 0 yok, 1 profil, 2 tema, 3 dil
 int g_focus = 0;                  // 0 yok, 1 arama, 2 elle adres
@@ -202,6 +212,11 @@ struct Hit {
     int kind;
     int index;
 };
+/// Çizim sırasında yeniden kurulan isabet listesi: fare olayı GÖNDERİLDİĞİ andaki değil,
+/// son çizimdeki listeye göre çözülmeli: onClick → AddEvent → kRefresh → yeniden çizim →
+/// g_hits.clear() zinciri tıklama işlenirken listeyi boşaltıyordu, ilk tık hep boşa
+/// gidiyordu. Tık, bir önceki çizimin listesinde değerlendirilir.
+std::vector<Hit> g_hitsPrev;
 enum {
     H_NONE, H_MODE_WIN, H_MODE_TV, H_THEME, H_LANG, H_SEARCH, H_IP, H_REFRESH, H_ADD,
     H_WINROW, H_TVROW, H_PROFILE, H_START, H_FIND, H_FORGET, H_EVENTS, H_EBACK, H_ECLEAR,
@@ -306,6 +321,16 @@ void AddEvent(const std::string& s, int level = 0) {
     // arayüzü kilitliyordu (ölçüldü: "yakalama yok" satırları binlerce kez yazılmıştı).
     if (fresh) Log(s + "\n");
     if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
+}
+
+/// Kısa uyarı: ana ekran şeridinde görünür, olaylar sayfasına da düşer.
+void Toast(const std::string& text) {
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g.banner = text;
+        g.bannerUntil = GetTickCount64() + 12000;
+    }
+    AddEvent(text, 2);
 }
 
 // ---------- çizim ----------
@@ -792,6 +817,18 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
         std::wstring ebtn = TT(TextKey::eventsTitle) + L" — " +
                             std::to_wstring(snap.events.size()) + L" satır";
         Button({sum.right + 8, sy2, wd - kPad, sy2 + 40.f}, ebtn, H_EVENTS, P().cardAlt);
+        // Uyarı şeridi: süre dolmuşsa çizilmez (kapanış için ayrı zamanlayıcı yok —
+        // sonraki çizim fark edip atmıyor, yalnız çizmemesi yeterli).
+        if (!snap.banner.empty() && GetTickCount64() < snap.bannerUntil) {
+            const float by = sy2 + 40.f + 8.f;
+            const D2D1_RECT_F bar {L.inset, by, wd - kPad, by + 34.f};
+            Panel(bar, true);
+            SetBrush(P().warn);
+            const D2D1_RECT_F dot {bar.left + 12, bar.top + 14, bar.left + 22, bar.bottom - 14};
+            FillRR(dot, 5.f);
+            Line(W(snap.banner), {bar.left + 32, bar.top + 8, bar.right - 10, bar.bottom - 4},
+                 fSb, P().warn);
+        }
         g_contentH = sy2 + 40.f + 24.f + g_scroll;
     }
 }
@@ -861,6 +898,7 @@ void Paint(float wd, float hd) {
 
     g_rt->BeginDraw();
     g_rt->Clear(P().page);
+    g_hitsPrev = std::move(g_hits);
     g_hits.clear();
     const Layout L = ComputeLayout(wd, hd);
     PaintHeader(wd);
@@ -868,6 +906,20 @@ void Paint(float wd, float hd) {
     else PaintBody(L, wd, hd, snap);
     PaintPopup(snap);
     g_rt->EndDraw();
+    // Liste/TV satırları işçi iş parçacığı doldukça artıyor: tek seferlik döküm ilk
+    // çizimde boş liste veriyordu. İmza değişince (en az 2 sn arayla) yeniden basılıyor.
+    const size_t hitSig = g_hits.size() * 1000 + static_cast<size_t>(GetTickCount64() / 2000);
+    if (g_dumpHits && !g_hits.empty() && hitSig != g_hitsDumped) {
+        g_hitsDumped = hitSig;
+        char line[96];
+        snprintf(line, sizeof(line), "isabet sayisi=%zu\n", g_hits.size());
+        Log(line);
+        for (const Hit& h : g_hits) {
+            snprintf(line, sizeof(line), "ISABET tur=%d nokta=%d x=%.0f,%.0f y=%.0f,%.0f\n",
+                     h.kind, h.index, h.r.left, h.r.right, h.r.top, h.r.bottom);
+            Log(line);
+        }
+    }
 }
 
 // ---------- arka plan işi: yoklama + ölçüm ----------
@@ -890,7 +942,23 @@ void NicCounters(unsigned long long& in, unsigned long long& out) {
     FreeMibTable(tbl);
 }
 
+/// İşçi iş parçacığının gövdesi. Dışındaki sarmalayıcı istisnayı adıyla yazar:
+/// yakalanmayan istisna terminate → abort → 0xc0000409 ile süreci düşürüyordu.
+void WorkerBody();
+
 void Worker() {
+    try {
+        WorkerBody();
+    } catch (const std::exception& e) {
+        Log(std::string("i̇şçi istisnası: ") + e.what() + "\n");
+        AddEvent(std::string("arka plan işi durdu: ") + e.what(), 2);
+    } catch (...) {
+        Log("işçi istisnası: bilinmeyen\n");
+        AddEvent("arka plan işi durdu (bilinmeyen istisna)", 2);
+    }
+}
+
+void WorkerBody() {
     const std::string host = HostName();
     const std::string id = KeyStore::DeviceId();
     auto last = std::chrono::steady_clock::now();
@@ -975,23 +1043,23 @@ void StartCast() {
         }
     }
     if (!target && !g_synthetic) {
-        AddEvent(S(T(TextKey::evtStartRefusedNoWindow, g.en)), 1);
+        Toast(S(T(TextKey::evtStartRefusedNoWindow, g.en)));
         return;
     }
     if (!haveTv) {
         // TV seçilmedi: ileri yön yayın kurulamaz; dinleyici açık kalır, TV seçerse o başlatır.
         StartListener();
-        AddEvent(S(T(TextKey::evtStartRefusedNoTv, g.en)), 1);
+        Toast(S(T(TextKey::evtStartRefusedNoTv, g.en)));
         return;
     }
     Bytes key;
     if (!KeyStore::KeyFor(tv.host, key)) {
-        AddEvent("eşleşme yok: " + tv.host + " — önce TV'den bu bilgisayarı seçin", 2);
+        Toast("eşleşme yok: " + tv.host + " — önce TV'den bu bilgisayarı seçin");
         return;
     }
     if (!g_dev) g_dev = OpenVideoDevice([](const std::string& m) { AddEvent(m, 1); });
     if (!g_dev) {
-        AddEvent("D3D11 aygıtı açılamadı", 2);
+        Toast("D3D11 aygıtı açılamadı");
         return;
     }
     MirrorSettings m;
@@ -1007,7 +1075,7 @@ void StartCast() {
     m.onLog = [](const std::string& x) { AddEvent(x); };
     std::string err;
     if (!g_mirror.Start(g_dev, m, &err)) {
-        AddEvent("yayın hattı açılamadı: " + err, 2);
+        Toast("yayın hattı açılamadı (" + winTitle + "): " + err);
         return;
     }
     // İleri yön: TV'nin 7601 kanalına hello → kanıt → `start`; `started` gelmeden akış
@@ -1015,7 +1083,7 @@ void StartCast() {
     // arayüzde yayın açık gösteriliyordu).
     auto cli = std::make_unique<ControlClient>();
     if (!cli->connect(tv.host, static_cast<uint16_t>(tv.controlPort))) {
-        AddEvent("TV'ye bağlanılamadı: " + tv.host + ":" + std::to_string(tv.controlPort), 2);
+        Toast("TV'ye bağlanılamadı: " + tv.host + ":" + std::to_string(tv.controlPort));
         g_mirror.Stop();
         return;
     }
@@ -1023,12 +1091,12 @@ void StartCast() {
     std::string e2;
     const auto greet = cli->hello(HostName(), KeyStore::DeviceId(), &reply, &e2);
     if (greet != ControlClient::Greet::Challenged) {
-        AddEvent("selamlama kabul edilmedi: " + (e2.empty() ? std::string("PIN gerekiyor") : e2), 2);
+        Toast("selamlama kabul edilmedi: " + (e2.empty() ? std::string("PIN gerekiyor") : e2));
         g_mirror.Stop();
         return;
     }
     if (!cli->authenticate(key, reply, &e2)) {
-        AddEvent("kanıt doğrulanamadı: " + e2, 2);
+        Toast("kanıt doğrulanamadı: " + e2);
         g_mirror.Stop();
         return;
     }
@@ -1049,14 +1117,14 @@ void StartCast() {
     o.set("video_rtp_base", static_cast<long long>(g_mirror.videoRtpBase()));
     o.set("audio_rtp_base", 0LL);
     if (!cli->sendLine(o.dump())) {
-        AddEvent("start gönderilemedi", 2);
+        Toast("start gönderilemedi");
         g_mirror.Stop();
         return;
     }
     const auto ack = cli->readLine(8000);
     if (!ack || ack->str("t") != "started") {
         const std::string why = ack ? ack->str("reason") : "yanıt yok";
-        AddEvent("TV yayını açmadı: " + (why.empty() ? std::string("reddedildi") : why), 2);
+        Toast("TV yayını açmadı: " + (why.empty() ? std::string("reddedildi") : why));
         g_mirror.Stop();
         return;
     }
@@ -1073,15 +1141,20 @@ void StartCast() {
         g.castInfo = info;
         g.codec = g_mirror.codecName();
     }
-    AddEvent(Fmt(TextKey::evtStarted, g.en, {winTitle, tv.host,
-                                             std::to_string(g_mirror.profile().width),
-                                             std::to_string(g_mirror.profile().height),
-                                             std::to_string(m.fps)}) +
-                 " · " + g_mirror.codecName(), 3);
+    Toast(Fmt(TextKey::evtStarted, g.en, {winTitle, tv.host,
+                                          std::to_string(g_mirror.profile().width),
+                                          std::to_string(g_mirror.profile().height),
+                                          std::to_string(m.fps)}) +
+          " · " + g_mirror.codecName());
     // TV'nin kontrol kanalı açık kalır: idr_request / oradan gelen durdurma burada okunur.
     g_fwdRun.store(true);
     g_fwd = std::move(cli);
-    if (g_fwdReader.joinable()) g_fwdReader.join();
+    if (g_fwdReader.joinable()) {
+        if (g_fwdReader.get_id() == std::this_thread::get_id()) {
+            Log("kendi kendine join engellendi: ileri okuyucu\n");
+            g_fwdReader.detach();
+        } else g_fwdReader.join();
+    }
     g_fwdReader = std::thread([] {
         while (g_fwdRun.load()) {
             const auto r = g_fwd->readLine(1000);
@@ -1112,11 +1185,21 @@ void StartCast() {
 void StopCast() {
     g_fwdRun.store(false);
     if (g_fwd) g_fwd->close();
-    if (g_fwdReader.joinable()) g_fwdReader.join();
+    if (g_fwdReader.joinable()) {
+        if (g_fwdReader.get_id() == std::this_thread::get_id()) {
+            Log("kendi kendine join engellendi: ileri okuyucu\n");
+            g_fwdReader.detach();
+        } else g_fwdReader.join();
+    }
     g_fwd.reset();
     g_mirror.Stop();
-    std::lock_guard<std::mutex> lk(g_mu);
-    g.casting = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g.casting = false;
+    }
+    // AddEvent kendi kilidini alır: kilit ALTINDA çağrılırsa std::system_error
+    // "resource deadlock would occur" fırlayıp süreci düşürüyordu (ölçüldü 0.2.14 —
+    // Durdur'a basınca çökme).
     AddEvent(S(T(TextKey::evtStopped, g.en)), 1);
 }
 
@@ -1139,7 +1222,7 @@ void StartListener() {
                 en = g.en;
             }
             if (!target && !g_synthetic) {
-                AddEvent(S(T(TextKey::evtStartRefusedNoWindow, en)), 1);
+                Toast(S(T(TextKey::evtStartRefusedNoWindow, en)));
                 s->Reject("cap_error: pencere seçilmedi");
                 return;
             }
@@ -1199,8 +1282,10 @@ void StartListener() {
         };
         g_srv->onTvStop = [](const std::string& h) {
             g_mirror.Stop();
-            std::lock_guard<std::mutex> lk(g_mu);
-            g.casting = false;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g.casting = false;
+            }
             AddEvent(S(T(TextKey::evtStoppedByTv, g.en)), 1);
         };
     }
@@ -1263,8 +1348,10 @@ void OnClick(LPARAM lp) {
             case H_POPUP_ITEM: {
                 const int which = h.index / 10, item = h.index % 10;
                 if (which == 1) {
-                    std::lock_guard<std::mutex> lk(g_mu);
-                    g.profile = item;
+                    {
+                        std::lock_guard<std::mutex> lk(g_mu);
+                        g.profile = item;
+                    }
                     AddEvent(std::string("profil: ") + kProfileNames[item]);
                 } else if (which == 2) {
                     g_theme = item;
@@ -1441,8 +1528,33 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         case WM_LBUTTONDOWN:
-            OnClick(lp);
+            // Basışta hiçbir şey yapmıyoruz: sürükleyip başka yerde bırakma ve çift olay
+            // tuzağı bırakma işi WM_LBUTTONUP'a devredildi (kullanıcı "tıklıyorum,
+            // hareket yok" şikâyetinin ölçülen kök nedenlerinden biri).
             return 0;
+        case WM_LBUTTONUP: {
+            const float x = static_cast<float>(GET_X_LPARAM(lp));
+            const float y = static_cast<float>(GET_Y_LPARAM(lp));
+            const D2D1_POINT_2F p {x, y};
+            // Açık liste/popup ya da olaylar sayfası varsa ilk tık onu kapatır (Mac
+            // davranışı); kapatan tık eylem üretmez — yoksa liste kapanırken altındaki
+            // düğmeye basılmış olur.
+            bool dismissed = false;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (g_openPopup || g.showEvents) { g_openPopup = 0; g.showEvents = false; dismissed = true; }
+            }
+            if (!dismissed) {
+                for (const Hit& h : g_hitsPrev) {
+                    if (p.x < h.r.left || p.x > h.r.right || p.y < h.r.top || p.y > h.r.bottom)
+                        continue;
+                    OnClick(MAKELPARAM(static_cast<short>(x), static_cast<short>(y)));
+                    break;
+                }
+            }
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
         case WM_CHAR:
             OnChar(wp);
             InvalidateRect(h, nullptr, FALSE);
@@ -1517,7 +1629,12 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 1;
         case WM_CLOSE:
             g_quit.store(true);
-            if (g_worker.joinable()) g_worker.join();
+            if (g_worker.joinable()) {
+                if (g_worker.get_id() == std::this_thread::get_id()) {
+                    Log("kendi kendine join engellendi: isci\n");
+                    g_worker.detach();
+                } else g_worker.join();
+            }
             StopListener();
             DestroyWindow(h);
             return 0;
@@ -1531,6 +1648,21 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
+    // Yakalanmamış istisna = süreç düşer (0xc0000409). Terminate edicisi en azından
+    // NEYİN düştürdüğünü günlüğe yazar; sonra sessizce çıkmak yerine süreç biter.
+    std::set_terminate([] {
+        const std::exception_ptr e = std::current_exception();
+        std::string why = "yakalanmamış istisna";
+        try {
+            if (e) std::rethrow_exception(e);
+        } catch (const std::exception& ex) {
+            why = std::string("yakalanmamış istisna: ") + ex.what();
+        } catch (...) {
+            why += ": bilinmeyen tür";
+        }
+        Log(why + "\n");
+        _exit(3);
+    });
     SetProcessDPIAware();
     int argc = 0;
     if (LPWSTR* av = CommandLineToArgvW(GetCommandLineW(), &argc)) {
@@ -1548,6 +1680,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
             if (_wcsicmp(av[i], L"--autocast") == 0) g_autocast = true;
             if (i + 1 < argc && _wcsicmp(av[i], L"--shot") == 0) g_shotPath = av[i + 1];
             if (_wcsicmp(av[i], L"--shotlive") == 0) g_shotLive = true;
+            if (_wcsicmp(av[i], L"--hits") == 0) g_dumpHits = true;
         }
         LocalFree(av);
     }

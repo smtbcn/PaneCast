@@ -80,7 +80,10 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    // Paylaşımlı: WGC kare geri çağrısı kendi iş parçacığında GEC gelebilir;
+    // lambda zayıf tutar, yayın kapanmışsa dokunmaz (ölçülen çökme 0xc0000409:
+    // temiz durdurmadan sonra gelen kare olayı bırakılmış Impl'e yazıyordu).
+    std::shared_ptr<Impl> impl_;
 };
 
 }  // namespace atvm

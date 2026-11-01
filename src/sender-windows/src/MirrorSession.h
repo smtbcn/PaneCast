@@ -75,6 +75,7 @@ public:
 
 private:
     void PaceLoop();
+    void PaceBody();   // PaceLoop'un sarmalanmış gövdesi
     void OnEncodedAccessUnit(const uint8_t* au, size_t len, int frameIndex, bool key);
     void OpenSocket(std::string* err);
     void CloseSocket();

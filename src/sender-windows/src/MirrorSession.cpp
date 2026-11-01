@@ -162,6 +162,22 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
 }
 
 void MirrorSession::PaceLoop() {
+    // Döngü gövdesi sarmalanır: C++/WinRT hataları İSTİSNA atar ve iş parçacığında
+    // yakalanmayan istisna terminate → abort → 0xc0000409 ile süreci düşürüyor
+    // (ölçüldü 0.2.14: durdur→başlat döngülerinde çökme). Şimdi adıyla günlüğe yazılır
+    // ve yayın kapanır; süreç ayakta kalır.
+    try {
+        PaceBody();
+    } catch (const std::exception& e) {
+        running_.store(false);
+        if (settings_.onLog) settings_.onLog(std::string("yayın iş parçacığı istisnası: ") + e.what());
+    } catch (...) {
+        running_.store(false);
+        if (settings_.onLog) settings_.onLog("yayın iş parçacığı istisnası: bilinmeyen");
+    }
+}
+
+void MirrorSession::PaceBody() {
     // 60 Hz döngü: yakalamadan en son kareyi çek, kodla, RTP yollar.
     // frameIndex monotordin PTS iskeleti (90 kHz damgası RtpVideoSender bunu türetir).
     const auto tick = std::chrono::microseconds(1000000 / (settings_.fps > 0 ? settings_.fps : 60));
@@ -229,13 +245,32 @@ void MirrorSession::RequestKeyframe() {
 }
 
 void MirrorSession::Stop() {
+    // Adım adımı günlük: durdurma sırasında çökme ölçüldü (0xc0000409) ve hangi
+    // bırakmanın öldürdüğü ancak son satırdan bulunabiliyordu.
+    auto note = [this](const char* step) {
+        if (settings_.onLog) settings_.onLog(std::string("durdurma: ") + step);
+    };
+    note("iş parçacığı");
     if (running_.exchange(false)) {
-        if (pace_.joinable()) pace_.join();
+        // Kendini-join koruması: pace iş parçacığı durdurmaya kendi içinden ulaşırsa
+        // std::thread::join() "resource deadlock would occur" atıyor ve süreç çöküyor
+        // (ölçüldü 0.2.14). Site adıyla loglanır, join yerine detach edilir.
+        if (pace_.joinable()) {
+            if (pace_.get_id() == std::this_thread::get_id()) {
+                if (settings_.onLog) settings_.onLog("kendi kendine join engellendi: pace");
+                pace_.detach();
+            } else pace_.join();
+        }
     }
+    note("yakalama");
     capture_.Stop();      // ADR sırası: yakalama önce biter
+    note("kodlayıcı");
     encoder_.Stop();      // MFT flush + pompa durur
+    note("gönderci");
     sender_.reset();      // RTP günlükleri bırakılır (soket hâlâ açılı)
+    note("soket");
     CloseSocket();        // soket son
+    note("bitti");
 }
 
 double MirrorSession::encodeP50Ms() const { return encoder_.encodeP50Ms(); }

@@ -98,6 +98,7 @@ struct ScreenCapture::Impl {
     winrt::event_token closedToken {};
 
     std::mutex mu;
+    std::atomic<int> inCb { 0 };   // o anda koşan WGC geri çağrısı
     uint64_t seq = 0;      // mu altında artan kare no
     uint64_t servedSeq = 0;  // Latest'e verilen son kare no: dönüş ancak yeniyse
     bool stopReq = false;
@@ -197,13 +198,19 @@ ID3D11Device* OpenVideoDevice(const std::function<void(const std::string&)>& log
 ScreenCapture::ScreenCapture() = default;ScreenCapture::~ScreenCapture() = default;
 
 bool ScreenCapture::Start(HWND hwnd, ID3D11Device* dev, std::string* err) {
-    impl_ = std::make_unique<Impl>();
+    impl_ = std::make_shared<Impl>();
     impl_->dev = dev;   // AddRef yok — ömür MirrorSession (aynı sahibi yazar) aşar
     dev->GetImmediateContext(&impl_->ctx);
     if (!impl_->ctx) { impl_.reset(); if (err) *err = "device context yok"; return false; }
 
+    // Adım adı tutulur: "Could not capture the given window." Windows'un genel
+    // yakalama yazısı — hangi çağrının ve hangi HRESULT'in attığı olmadan ayırt
+    // edilemiyor (yükseltilmiş/DRM korumalı pencere ayrımı burada kayboluyordu).
+    const char* step = "?";
     try {
+        step = "D3D aygıtı";
         impl_->dxDev = MakeDirect3DDevice(dev);
+        step = "öğe";
         impl_->item = ItemForWindow(hwnd);
         {   // Teşhis: kare gelmemesinin en olası sebebi küçültülmüş/ölçüsü bozuk pencere.
             RECT wr {};
@@ -223,18 +230,29 @@ bool ScreenCapture::Start(HWND hwnd, ID3D11Device* dev, std::string* err) {
         // CreateFreeThreaded: Create() FrameArrived'ı kurucu iş parçacığının MESAJ POMPASINA
         // bağlar; yayın işçisi/pompa olmayan iş parçacığında kurulduğunda hiç kare
         // gelmiyordu (ölçüldü: `arrived=0 err=-`, istisna yok).
+        step = "kare havuzu";
         impl_->pool = wgcap::Direct3D11CaptureFramePool::CreateFreeThreaded(
             impl_->dxDev, wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2,  // havuz tampon sayısı: SDK örneğiyle aynı
             impl_->item.Size());
+        step = "oturum";
         impl_->session = impl_->pool.CreateCaptureSession(impl_->item);
 
         const wg::SizeInt32 baseSize = impl_->item.Size();
         Impl* self = impl_.get();
         self->maxDim = baseSize.Width > baseSize.Height ? baseSize.Width : baseSize.Height;
 
+        std::weak_ptr<Impl> weak = impl_;
         impl_->frameToken = impl_->pool.FrameArrived(
-            [self](wgcap::Direct3D11CaptureFramePool const&, wf::IInspectable const&) {
+            [weak](wgcap::Direct3D11CaptureFramePool const&, wf::IInspectable const&) {
+                auto keep = weak.lock();
+                if (!keep) return;                 // yayın çoktan kapatıldı
+                Impl* self = keep.get();
+                self->inCb.fetch_add(1);
+                struct Guard {
+                    Impl* p;
+                    ~Guard() { p->inCb.fetch_sub(1); }
+                } guard {self};
                 // Gerçek kare havuzdan alınır: event yalnız bildirim taşır.
                 try {
                     wgcap::Direct3D11CaptureFrame frame = self->pool.TryGetNextFrame();
@@ -275,7 +293,10 @@ bool ScreenCapture::Start(HWND hwnd, ID3D11Device* dev, std::string* err) {
             });
 
         impl_->closedToken = impl_->item.Closed(
-            [self](wf::IInspectable const&, wf::IInspectable const&) {
+            [weak](wf::IInspectable const&, wf::IInspectable const&) {
+                auto keep = weak.lock();
+                if (!keep) return;
+                Impl* self = keep.get();
                 std::lock_guard<std::mutex> lk(self->mu);
                 self->stopReq = true;   // pencere kapandı: MirrorSession Latest'te görür
             });
@@ -283,7 +304,9 @@ bool ScreenCapture::Start(HWND hwnd, ID3D11Device* dev, std::string* err) {
         impl_->session.StartCapture();
         return true;
     } catch (winrt::hresult_error const& e) {
-        if (err) *err = winrt::to_string(e.message()).c_str();
+        char code[24];
+        snprintf(code, sizeof(code), " (0x%08X)", static_cast<unsigned>(e.code().value));
+        if (err) *err = std::string(step) + ": " + winrt::to_string(e.message()) + code;
         impl_->TeardownSession();
         impl_->ctx->Release();
         impl_.reset();
@@ -298,7 +321,7 @@ bool ScreenCapture::Start(HWND hwnd, ID3D11Device* dev, std::string* err) {
 }
 
 bool ScreenCapture::StartSynthetic(int width, int height, ID3D11Device* dev, std::string* err) {
-    impl_ = std::make_unique<Impl>();
+    impl_ = std::make_shared<Impl>();
     impl_->dev = dev;
     dev->GetImmediateContext(&impl_->ctx);
     if (!impl_->ctx) { impl_.reset(); if (err) *err = "device context yok"; return false; }
@@ -342,6 +365,9 @@ bool ScreenCapture::StartSynthetic(int width, int height, ID3D11Device* dev, std
 
 void ScreenCapture::Stop() {
     if (!impl_) return;
+    // Bırakmadan önce o anda koşan kare/kapanma geri çağrısının bitmesi beklenir.
+    const ULONGLONG deadline = GetTickCount64() + 1000;
+    while (impl_->inCb.load() > 0 && GetTickCount64() < deadline) Sleep(2);
     impl_->TeardownSession();
     impl_->ReleaseTextures();
     impl_->ctx->Release();

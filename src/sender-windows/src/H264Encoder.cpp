@@ -221,6 +221,7 @@ struct H264Encoder::Impl {
     ICodecAPI* codec = nullptr;
     IMFAsyncCallback* callback = nullptr;  // Async callback (mftAsyncProbe kazananı)
     std::atomic<bool> running { false };
+    std::atomic<int> inCallback { 0 };   // olay pompasında o anda koşan geri çağrı
 
     // NV12 havuzu: VP hedef dokusu (blt) ve kodlayıcı girdi dokusu (kopya) ayrı;
     // girdi dokusunda D3D11_BIND_VIDEO_ENCODER şart (mftAsyncProbe kurulumu).
@@ -233,8 +234,12 @@ struct H264Encoder::Impl {
     ID3D11VideoProcessorOutputView* outViews[kPool] = {};
     LONGLONG frameTick = FrameTick(60);
 
-    std::mutex mu;
-    std::condition_variable cv;
+    /// YENİDEN-GİRİLEBİLİR: donanım MFT'si ProcessInput/ProcessOutput çağrısı sırasında
+    /// olay geri çağrısını AYNI iş parçacığında tetikleyebiliyor; std::mutex'te bu
+    /// "resource deadlock would occur" istisnası üretip süreci düşürüyordu (ölçüldü
+    /// 0.2.14, durdur→başlat döngülerinde). condition_variable_any bu kilit türüyle çalışır.
+    std::recursive_mutex mu;
+    std::condition_variable_any cv;
     int fed = 0;
     int accepted = 0;               // ProcessInput'i GERÇEKTEN geçen kare (fed ≠ accepted)
     int produced = 0;
@@ -256,10 +261,17 @@ struct H264Encoder::Impl {
     }
 
     /// MFT'i durdurur, sonra COM nesnelerini bırakır.
+    /// BIRAKMADAN ÖNCE: olay pompasının o anda koşan geri çağrısının bitmesi beklenir —
+    /// ölçülen çökme (0xc0000409, 0.2.14): durdur→yeniden başlat döngüsünde MF iş kuyruğu
+    /// geri çağrısı mft/gen bırakıldıktan sonra da içeri giriyordu.
     void Stop() {
         const bool wasRunning = running.exchange(false);
         cv.notify_all();                    // kredi bekleyen Encode uyansın
         if (wasRunning && mft) mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        const ULONGLONG deadline = GetTickCount64() + 1000;
+        while (inCallback.load() > 0 && GetTickCount64() < deadline) Sleep(2);
+        if (inCallback.load() > 0 && log)
+            log(codecName + ": geri çağrı 1 sn içinde boşalmadı — bırakma yine de yapılıyor");
         ReleaseAll();
     }
 
@@ -293,23 +305,40 @@ struct H264Encoder::Impl {
     /// (Kredi-token modeli Intel QSV'de kilitleniyordu — ölçüldü: evNeed=1, fed=15,
     /// produced=0, ProcessOutput MF_E_TRANSFORM_NEED_MORE_INPUT; NVIDIA baştan ~12
     /// kredi verdiği için aynı kod mediaProbe'ta çalışıyordu.)
-    /// mu TUTULURKEN çağrılır.
+    /// KİLİT TUTULARAK ÇAĞRILMAZ. Ölçülen çökme (0xc0000409, 0.2.14): MFT'ye girdi
+    /// verirken kilit tutuluyordu; QSV aynı iş parçacığında olay geri çağrısını
+    /// tetikleyince geri çağrı aynı kilidi tekrar istedi → std::system_error
+    /// "resource deadlock would occur" → yakalanmayan istisna → terminate → süreç düştü.
+    /// Bu yüzden örnek KİLİT ALTINDAN alınır, ProcessInput KİLİT DIŞINDA çağrılır.
     void PumpPending() {
-        while (!pending.empty() && running.load()) {
-            IMFSample* s = pending.front();
-            const HRESULT hr = mft->ProcessInput(0, s, 0);
-            if (hr == MF_E_NOTACCEPTING) break;          // örnek kuyrukta kalır
-            pending.erase(pending.begin());
-            s->Release();
-            if (FAILED(hr)) {
-                --fed;                                   // slot boş kaldı
-                if (log) log(HrOf("ProcessInput(kuyruk)", hr));
-            } else {
-                ++accepted;
-                if (needCredits > 0) --needCredits;
+        while (running.load()) {
+            IMFSample* s = nullptr;
+            {
+                std::lock_guard<std::recursive_mutex> lk(mu);
+                if (pending.empty()) return;
+                s = pending.front();
+                pending.erase(pending.begin());
             }
+            const HRESULT hr = mft->ProcessInput(0, s, 0);
+            if (hr == MF_E_NOTACCEPTING) {
+                std::lock_guard<std::recursive_mutex> lk(mu);
+                pending.insert(pending.begin(), s);      // örnek kuyrukta kalır
+                cv.notify_all();
+                return;
+            }
+            {
+                std::lock_guard<std::recursive_mutex> lk(mu);
+                if (FAILED(hr)) {
+                    --fed;                               // slot boş kaldı
+                } else {
+                    ++accepted;
+                    if (needCredits > 0) --needCredits;
+                }
+                cv.notify_all();
+            }
+            s->Release();
+            if (FAILED(hr) && log) log(HrOf("ProcessInput(kuyruk)", hr));
         }
-        cv.notify_all();
     }
 
     /// Donanım MFT'si akış değişikliği istediğinde (MF_E_TRANSFORM_STREAM_CHANGE ya da
@@ -359,7 +388,7 @@ struct H264Encoder::Impl {
                 // Ölçüldü 01.11.2026 Intel QSV: accepted=15 produced=0 evNeed=1 evHave=1.
                 if (log && outLogged < 10) {
                     ++outLogged;
-                    std::lock_guard<std::mutex> lk(mu);
+                    std::lock_guard<std::recursive_mutex> lk(mu);
                     char diag[160];
                     snprintf(diag, sizeof(diag),
                              "%s: NEED_MORE_INPUT accepted=%d fed=%d bekleyen=%zu produced=%d "
@@ -419,7 +448,7 @@ struct H264Encoder::Impl {
                     ToAnnexB(d, len, au);
                     LARGE_INTEGER at {};
                     {
-                        std::lock_guard<std::mutex> lk(mu);
+                        std::lock_guard<std::recursive_mutex> lk(mu);
                         ++produced;
                         const auto it = fedAt.find(idx);
                         if (it != fedAt.end()) { at = it->second; fedAt.erase(it); }
@@ -543,17 +572,34 @@ struct H264Encoder::Impl {
 // veriyor (ölçüldü 01.11.2026: C2027 + C2248).
 class H264Callback : public IMFAsyncCallback {
 public:
-    H264Encoder::Impl* impl = nullptr;
-    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
-    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    /// Zayıf referans: Impl yok edildiği anda geri çağrı sessizce düşer. Sayım GERÇEK:
+    /// sabit dönen AddRef/Release nesneyi hiç serbest bırakmıyor, ham Impl pointer'ı da
+    /// kullanılmamış belleğe dokanıyordu (ölçüldü 0.2.14: durdur→başlat döngüsünde çökme).
+    std::weak_ptr<H264Encoder::Impl> weak;
+    std::atomic<ULONG> refs { 1 };
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = --refs;
+        if (left == 0) delete this;
+        return left;
+    }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** pp) override {
         if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFAsyncCallback)) {
-            *pp = this; return S_OK;
+            *pp = this;
+            AddRef();
+            return S_OK;
         }
         *pp = nullptr; return E_NOINTERFACE;
     }
     HRESULT STDMETHODCALLTYPE GetParameters(DWORD*, DWORD*) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult* ar) override {
+        auto impl = weak.lock();
+        if (!impl) return S_OK;              // yayın çoktan kapandı: dokunulacak şey yok
+        impl->inCallback.fetch_add(1);
+        struct Guard {
+            H264Encoder::Impl* p;
+            ~Guard() { p->inCallback.fetch_sub(1); }
+        } guard {impl.get()};
         IMFMediaEvent* ev = nullptr;
         MediaEventType mt = MEUnknown;
         if (impl->gen && SUCCEEDED(impl->gen->EndGetEvent(ar, &ev)) && ev) {
@@ -571,21 +617,21 @@ public:
             impl->log(b);
         }
         if (mt == METransformNeedInput) {
-            std::lock_guard<std::mutex> lk(impl->mu);
-            ++impl->needCredits;
-            impl->PumpPending();   // kredi geldiği anda bekleyen örneği besle (olay içi)
+            {
+                std::lock_guard<std::recursive_mutex> lk(impl->mu);
+                ++impl->needCredits;
+            }
+            impl->PumpPending();   // kredi geldiği anda bekleyen örneği besle (KİLİT DIŞINDA)
         } else if (mt == METransformHaveOutput) {
             // Tam BİR ProcessOutput: mftAsyncProbe'un sözleşmesi bu. Olay başına döngüyle
             // (64'e dek) tekrar aramak E_UNEXPECTED üretiyor ve async sarmalayıcının durum
             // makinesini kilitliyor — ölçüldü: 12 kareden sonra kredi akışı kesildi.
             impl->ProcessOutputOnce();
-            std::lock_guard<std::mutex> lk(impl->mu);
             impl->PumpPending();   // çıktı alındı: boşalan yere hemen yeni girdi dene
         } else if (mt != METransformNeedInput && mt != METransformHaveOutput) {
             // Diğer olaylar yalnız sayılır/yazılır: SDK'da MFT akış-değişikliği olayı için
             // isim yok (grep ölçüldü) → akış değişikliği ProcessOutput'un dönüş kodundan
             // yakalanıyor. Beklenmedik bir olay tipi burada görünür.
-            std::lock_guard<std::mutex> lk(impl->mu);
             impl->PumpPending();
         }
         return S_OK;
@@ -630,7 +676,7 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
         if (err) *err = "MFStartup";
         return false;
     }
-    impl_ = std::make_unique<Impl>();
+    impl_ = std::make_shared<Impl>();
     impl_->profile = profile;
     impl_->onOutput = std::move(onOutput);
     impl_->log = log_;
@@ -664,6 +710,7 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
                            MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE |
                            MFT_ENUM_FLAG_SORTANDFILTER,
                            &inInfo, &outInfo, &acts, &count);
+    if (impl_->log) impl_->log("açılış: adaylar sayıldı (" + std::to_string(count) + ")");
     if (FAILED(hr) || !acts || count == 0) {
         if (err) *err = "async donanım H.264 kodlayıcı bulunamadı";
         impl_->ReleaseAll();
@@ -685,6 +732,7 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
         return false;
     }
     hr = mgr->ResetDevice(impl_->dev, token);
+    if (impl_->log) impl_->log("açılış: aygıt yöneticisi (" + HrOf("ResetDevice", hr) + ")");
     if (SUCCEEDED(hr)) {
         const UINT32 first = candidate >= 0 ? static_cast<UINT32>(candidate) : 0;
         const UINT32 last = candidate >= 0 ? static_cast<UINT32>(candidate) + 1 : count;
@@ -763,6 +811,7 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
         impl_->ReleaseAll();
         return false;
     }
+    if (impl_->log) impl_->log("açılış: video işlemci kuruldu");
     hr = impl_->CreateTextures();
     if (FAILED(hr)) {
         if (err) *err = HrOf("NV12 havuzu", hr);
@@ -855,7 +904,7 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
     // 12'si beslenebildi. İlk BeginGetEvent'i buradan kollarız; geri çağrı sıradakini ister.
     {
         auto* cb = new H264Callback();
-        cb->impl = impl_.get();
+        cb->weak = impl_;
         impl_->callback = cb;
         const HRESULT armed = impl_->gen->BeginGetEvent(cb, nullptr);
         if (FAILED(armed)) {
@@ -865,6 +914,7 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
         }
     }
 
+    if (impl_->log) impl_->log("açılış: olay pompası kolu, girdi tipi kuruluyor");
     IMFMediaType* inType = nullptr;
     if (FAILED(MakeType(&inType, false, profile))) {
         if (err) *err = "girdi medya tipi kurulamadı";
@@ -909,6 +959,7 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
         VariantClear(&bpics);
         VariantClear(&gop);
     }
+    if (impl_->log) impl_->log("açılış: akış mesajları");
     impl_->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     impl_->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     return true;
@@ -925,7 +976,7 @@ bool H264Encoder::Encode(ID3D11Texture2D* bgra, int bgraWidth, int bgraHeight, i
     // kredi bekleyerek beslemek 1080p60 hedefini 32 fps'e düşürüyordu (ölçüldü).
     int slot = 0;
     {
-        std::unique_lock<std::mutex> lk(impl_->mu);
+        std::unique_lock<std::recursive_mutex> lk(impl_->mu);
         if (!impl_->cv.wait_for(lk, std::chrono::milliseconds(50), [&] {
                 return impl_->fed - impl_->produced < Impl::kPool - 1 ||
                        !impl_->running.load();
@@ -941,7 +992,7 @@ bool H264Encoder::Encode(ID3D11Texture2D* bgra, int bgraWidth, int bgraHeight, i
     const HRESULT hr = impl_->ConvertAndFeed(bgra, bgraWidth, bgraHeight, slot);
     if (FAILED(hr)) {
         {
-            std::lock_guard<std::mutex> lk(impl_->mu);
+            std::lock_guard<std::recursive_mutex> lk(impl_->mu);
             impl_->fedAt.erase(frameIndex);
             --impl_->fed;              // slot boş kaldı: bir sonraki kare onu kullanabilir
         }
@@ -967,10 +1018,10 @@ bool H264Encoder::Encode(ID3D11Texture2D* bgra, int bgraWidth, int bgraHeight, i
     s->SetSampleTime(static_cast<LONGLONG>(frameIndex) * impl_->frameTick);
     s->SetSampleDuration(impl_->frameTick);
     {
-        std::lock_guard<std::mutex> lk(impl_->mu);
+        std::lock_guard<std::recursive_mutex> lk(impl_->mu);
         impl_->pending.push_back(s);   // sahiplik PumpPending'e devrolur (Release orada)
-        impl_->PumpPending();
     }
+    impl_->PumpPending();              // KİLİT DIŞINDA: MFT geri çağrıyı aynı sarmalda tetikleyebilir
     return true;
 }
 
@@ -1006,19 +1057,19 @@ double H264Encoder::encodeP95Ms() const {
 
 int H264Encoder::produced() const {
     if (!impl_) return 0;
-    std::lock_guard<std::mutex> lk(impl_->mu);
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     return impl_->produced;
 }
 
 int H264Encoder::fedCount() const {
     if (!impl_) return 0;
-    std::lock_guard<std::mutex> lk(impl_->mu);
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     return impl_->fed;
 }
 
 int H264Encoder::acceptedCount() const {
     if (!impl_) return 0;
-    std::lock_guard<std::mutex> lk(impl_->mu);
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     return impl_->accepted;
 }
 

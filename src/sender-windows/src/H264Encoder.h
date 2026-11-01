@@ -79,7 +79,10 @@ public:
 private:
     struct Impl;
     friend class H264Callback;   // özel iç türü Impl'e olay pompası erişir
-    std::unique_ptr<Impl> impl_;
+    // Paylasimli: olay geri cagrisi MF is kuyrugundan GEC cagrilabilir; cagri zayif
+    // tutar, Impl yok edildiyse sessizce duser (olculen cokme: durdur->yeniden baslat
+    // dongusunda 0xc0000409, ham Impl pointer'i kullanimdisi bellege dokunuyordu).
+    std::shared_ptr<Impl> impl_;
     std::function<void(const std::string&)> log_;
 };
 
