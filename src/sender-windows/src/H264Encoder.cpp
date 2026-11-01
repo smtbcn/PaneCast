@@ -102,10 +102,15 @@ bool HasIdrNal(const uint8_t* d, size_t len) {
     return false;
 }
 
-// NVENC çıkışı Annex-B'dir (mftAsyncProbe ölçümü: ANNEXB=1). 4 bayt BE uzunluk-önekli
-// sözleşme (yazılım MFT; ADR-005 gereği yayın yolu değil) rastlanırsa çevrilir.
+// NVENC çıkışı Annex-B'dir ve 4 BAYT başlangıç kodu kullanır (ölçüldü 01.11.2026:
+// ENC_OUT len=106796 nals=9,7,8,5 → ilk baytlar 00 00 00 01). Yalnız 3 baytluk kodu
+// tanıyan denetim, 4 baytluk kodlu birimi "uzunluk öneki" sanıyor (BE32(00 00 00 01)=1)
+// ve erişim birimini 5 bayta biçiyordu. Uzunluk-önekli sözleşme (yazılım MFT; ADR-005
+// gereği yayın yolu değil) yalnız başlangıç kodu yoksa çevrilir.
 void ToAnnexB(const uint8_t* src, size_t len, std::vector<uint8_t>& dst) {
-    if (len >= 3 && src[0] == 0 && src[1] == 0 && src[2] == 1) {
+    const bool sc3 = len >= 3 && src[0] == 0 && src[1] == 0 && src[2] == 1;
+    const bool sc4 = len >= 4 && src[0] == 0 && src[1] == 0 && src[2] == 0 && src[3] == 1;
+    if (sc3 || sc4) {
         dst.assign(src, src + len);
         return;
     }
@@ -177,7 +182,10 @@ struct H264Encoder::Impl {
 
     // NV12 havuzu: VP hedef dokusu (blt) ve kodlayıcı girdi dokusu (kopya) ayrı;
     // girdi dokusunda D3D11_BIND_VIDEO_ENCODER şart (mftAsyncProbe kurulumu).
-    static constexpr int kPool = 4;
+    // NV12 havuzu derinliği: kodlayıcının boru derinliği kadar olmalı, yoksa besleme
+    // üretime yetişemez. Ölçüldü 01.11.2026: kPool=4 @1080p60 → 180 kare 7,57 sn (23,8 fps);
+    // NVENC ilk anda 12 girdi kredisi veriyor. 16 = derinlik + pay (~100 MB VRAM).
+    static constexpr int kPool = 16;
     ID3D11Texture2D* vpTex[kPool] = {};
     ID3D11Texture2D* nv12[kPool] = {};
     ID3D11VideoProcessorOutputView* outViews[kPool] = {};
@@ -188,6 +196,7 @@ struct H264Encoder::Impl {
     int fed = 0;
     int produced = 0;
     int needCredits = 0;              // METransformNeedInput biriktirir; Encode bunu tüketir
+    std::vector<IMFSample*> pending;  // kredisi gelene dek bekleyen örnekler (havuz sınırlar)
     std::atomic<int> evNeed { 0 };
     std::atomic<int> evHave { 0 };
     int outLogged = 0;
@@ -216,6 +225,8 @@ struct H264Encoder::Impl {
             if (vpTex[i]) { vpTex[i]->Release(); vpTex[i] = nullptr; }
         }
         if (codec) { codec->Release(); codec = nullptr; }
+        for (IMFSample* s : pending) s->Release();   // kredi beklerken kalan örnekler
+        pending.clear();
         if (callback) { callback->Release(); callback = nullptr; }
         if (gen) { gen->Release(); gen = nullptr; }
         if (mft) {
@@ -229,6 +240,25 @@ struct H264Encoder::Impl {
         if (vdev) { vdev->Release(); vdev = nullptr; }
         if (ctx) { ctx->Release(); ctx = nullptr; }
         if (dev) { dev->Release(); dev = nullptr; }
+    }
+
+    /// Kredi varsa bekleyen örneği hemen kodlayıcıya verir. mu TUTULURKEN çağrılır:
+    /// beslemenin olay geri çağrısında yapılması mftAsyncProbe'un ölçülmüş sözleşmesi —
+    /// Encode ayrı iş parçacığında kredi beklerken 1080p60 hedefi 32 fps'e düşüyordu.
+    void PumpPending() {
+        while (needCredits > 0 && !pending.empty() && running.load()) {
+            IMFSample* s = pending.front();
+            pending.erase(pending.begin());
+            const HRESULT hr = mft->ProcessInput(0, s, 0);
+            s->Release();
+            if (FAILED(hr)) {
+                --fed;                      // slot boş kaldı: bir sonraki kare onu kullanabilir
+                if (log) log(HrOf("ProcessInput(kuyruk)", hr));
+            } else {
+                --needCredits;
+            }
+        }
+        cv.notify_all();
     }
 
     HRESULT ProcessOutputOnce() {
@@ -431,16 +461,17 @@ public:
             ev->Release();
         }
         if (impl->gen) impl->gen->BeginGetEvent(this, nullptr);
+        if (mt == METransformNeedInput) ++impl->evNeed;
+        if (mt == METransformHaveOutput) ++impl->evHave;
         if (mt == METransformNeedInput) {
             std::lock_guard<std::mutex> lk(impl->mu);
             ++impl->needCredits;
+            impl->PumpPending();   // kredi geldiği anda bekleyen örneği besle (olay içi)
         } else if (mt == METransformHaveOutput) {
-            int guard = 0;
-            while (impl->running.load() && guard++ < 64) {
-                const HRESULT hr = impl->ProcessOutputOnce();
-                if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) continue;
-                if (FAILED(hr)) break;
-            }
+            // Tam BİR ProcessOutput: mftAsyncProbe'un sözleşmesi bu. Olay başına döngüyle
+            // (64'e dek) tekrar aramak E_UNEXPECTED üretiyor ve async sarmalayıcının durum
+            // makinesini kilitliyor — ölçüldü: 12 kareden sonra kredi akışı kesildi.
+            impl->ProcessOutputOnce();
         }
         return S_OK;
     }
@@ -619,7 +650,19 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
         return false;
     }
     impl_->running.store(true);
-    // Olaylar BeginGetEvent ile asenkron gelir (ayrı pompa iş parçacığı yok).
+    // Olay pompası AKIŞ MESAJLARINDAN ÖNCE kollar: mftAsyncProbe'un kazanan sırası bu
+    // (startEvents() → BEGIN_STREAMING → START_OF_STREAM, satır 409). Bizde kollar en
+    // sondaydı ve METransformNeedInput hiç gelmedi — ölçüldü: evNeed=evHave=0, 180 karenin
+    // 12'si beslenebildi. İlk BeginGetEvent'i buradan kollarız; geri çağrı sıradakini ister.
+    auto* cb = new H264Callback();
+    cb->impl = impl_.get();
+    impl_->callback = cb;
+    const HRESULT armed = impl_->gen->BeginGetEvent(cb, nullptr);
+    if (FAILED(armed)) {
+        if (err) *err = HrOf("BeginGetEvent", armed);
+        impl_->ReleaseAll();
+        return false;
+    }
 
     IMFMediaType* inType = nullptr;
     if (FAILED(MakeType(&inType, false, profile))) {
@@ -658,14 +701,6 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
     }
     impl_->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     impl_->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-
-    // Olay pompası: ilk BeginGetEvent'i kollar, geri çağrının kendisi sıradakini ister.
-    // Üye IMFAsyncCallback* olarak duruyor (H264Callback tanımı Impl'den sonra).
-    auto* cb = new H264Callback();
-    cb->impl = impl_.get();
-    impl_->callback = cb;
-    impl_->gen->BeginGetEvent(cb, nullptr);
-
     return true;
 }
 
@@ -675,40 +710,30 @@ bool H264Encoder::Encode(ID3D11Texture2D* bgra, int bgraWidth, int bgraHeight, i
         if (err) *err = "kodlayıcı kapalı";
         return false;
     }
-    // Hattan taşma: fed - produced < kPool-1 belirlenene dek bekle (slot döngü güvenci).
-    // Async MFT: ProcessInput yalnız METransformNeedInput kredisi ile yapılabilir.
+    // Havuz kapısı: bir slot ancak o karenin ÇIKTISI alınınca serbest döner. Burada kredi
+    // BEKLENMEZ — örnek kuyruğa girer, krediyi olay geri çağrısı tüketir (PumpPending);
+    // kredi bekleyerek beslemek 1080p60 hedefini 32 fps'e düşürüyordu (ölçüldü).
+    int slot = 0;
     {
         std::unique_lock<std::mutex> lk(impl_->mu);
         if (!impl_->cv.wait_for(lk, std::chrono::milliseconds(50), [&] {
-                return (impl_->fed - impl_->produced < Impl::kPool - 1) &&
-                       (impl_->needCredits > 0 || !impl_->running.load());
+                return impl_->fed - impl_->produced < Impl::kPool - 1 ||
+                       !impl_->running.load();
             })) {
-            if (err) *err = "girdi havuzu tükendi veya kredi yok";
+            if (err) *err = "girdi havuzu tükendi (çıktı yetişmiyor)";
             return false;
         }
         if (!impl_->running.load()) return false;
-        if (impl_->needCredits <= 0) {
-            if (err) *err = "ProcessInput kredisi yok (METransformNeedInput beklemedi)";
-            return false;
-        }
-        --impl_->needCredits;
+        slot = impl_->fed % Impl::kPool;
         ++impl_->fed;
-    }
-    const int slot = (impl_->fed - 1) % Impl::kPool;
-    const LARGE_INTEGER now = NowQpc();
-    {
-        std::lock_guard<std::mutex> lk(impl_->mu);
-        impl_->fedAt[frameIndex] = now;
+        impl_->fedAt[frameIndex] = NowQpc();
     }
     const HRESULT hr = impl_->ConvertAndFeed(bgra, bgraWidth, bgraHeight, slot);
     if (FAILED(hr)) {
         {
             std::lock_guard<std::mutex> lk(impl_->mu);
             impl_->fedAt.erase(frameIndex);
-            --impl_->fed;
-            // Kodlayıcı ProcessInput reddettiyse kredi geri döner
-            ++impl_->needCredits;
-            impl_->cv.notify_all();
+            --impl_->fed;              // slot boş kaldı: bir sonraki kare onu kullanabilir
         }
         if (err) *err = HrOf("VideoProcessorBlt", hr);
         return false;
@@ -731,17 +756,10 @@ bool H264Encoder::Encode(ID3D11Texture2D* bgra, int bgraWidth, int bgraHeight, i
     buf->Release();
     s->SetSampleTime(static_cast<LONGLONG>(frameIndex) * impl_->frameTick);
     s->SetSampleDuration(impl_->frameTick);
-    h = impl_->mft->ProcessInput(0, s, 0);
-    s->Release();
-    if (FAILED(h)) {
-        {
-            std::lock_guard<std::mutex> lk(impl_->mu);
-            // ProcessInput başarısız oldu, kredi geri döner
-            ++impl_->needCredits;
-            impl_->cv.notify_all();
-        }
-        if (err) *err = HrOf("ProcessInput", h);
-        return false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->pending.push_back(s);   // sahiplik PumpPending'e devrolur (Release orada)
+        impl_->PumpPending();
     }
     return true;
 }
@@ -781,5 +799,8 @@ int H264Encoder::produced() const {
     std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->produced;
 }
+
+int H264Encoder::eventsNeed() const { return impl_ ? impl_->evNeed.load() : 0; }
+int H264Encoder::eventsHave() const { return impl_ ? impl_->evHave.load() : 0; }
 
 }  // namespace atvm

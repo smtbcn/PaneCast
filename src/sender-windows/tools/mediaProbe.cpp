@@ -230,6 +230,7 @@ int main(int argc, char** argv) {
     printf("AU_DUMP(nal:bayt:kilit)=");
     for (const auto& d : dump) printf(" %s", d.c_str());
     printf("\n");
+    printf("EV need=%d have=%d\n", enc.eventsNeed(), enc.eventsHave());
     printf("ENC_P50=%.2fms ENC_P95=%.2fms produced=%d fps=%.1f\n", enc.encodeP50Ms(),
            enc.encodeP95Ms(), enc.produced(), wall > 0 ? fed / wall : 0.0);
     if (rtp) printf("RTP_PKT=%u RTP_BYTES=%zu\n", rtp->packetsSent(), rtp->bytesSent());

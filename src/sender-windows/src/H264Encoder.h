@@ -64,6 +64,10 @@ public:
     double encodeP50Ms() const;
     double encodeP95Ms() const;
     int produced() const;
+    /// Olay pompasının tanısı: geri çağrıya kaç METransformNeedInput/HaveOutput düştü.
+    /// Sıfır kalıyorsa sorun kredi mantığında değil, olay tesliminde.
+    int eventsNeed() const;
+    int eventsHave() const;
 
 private:
     struct Impl;
