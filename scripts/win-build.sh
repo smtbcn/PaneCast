@@ -25,7 +25,7 @@ echo "# 2) kaynaklar kopyalaniyor"
 scp -q -r "$ROOT/src/sender-windows" "$HOST:panecast-src"
 scp -q "$ROOT/src/sender-windows/tools/build-win.ps1" "$HOST:build-win.ps1"
 # -File ile adlandırılmış parametreler: konumsal bağlama ilk kaynak yutuyordu (ölçüldü).
-LIBS="bcrypt.lib crypt32.lib ws2_32.lib iphlpapi.lib d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib mfreadwrite.lib ole32.lib oleaut32.lib user32.lib gdi32.lib windowscodecs.lib ksuser.lib dwmapi.lib windowsapp.lib runtimeobject.lib dnsapi.lib"
+LIBS="bcrypt.lib crypt32.lib ws2_32.lib iphlpapi.lib d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib mfreadwrite.lib ole32.lib oleaut32.lib user32.lib gdi32.lib windowscodecs.lib ksuser.lib dwmapi.lib windowsapp.lib runtimeobject.lib dnsapi.lib mmdevapi.lib winmm.lib"
 if [[ "${1:-}" == LIBS=* ]]; then LIBS="${1#LIBS=}"; shift; fi
 RUN=""
 if [[ "${1:-}" == RUN=* ]]; then RUN="${1#RUN=}"; shift; fi

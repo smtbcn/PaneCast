@@ -21,6 +21,7 @@
 #include <string>
 #include <thread>
 
+#include "AppAudioTap.h"
 #include "Capture.h"
 #include "H264Encoder.h"
 #include "Rtp.h"
@@ -39,6 +40,11 @@ struct MirrorSettings {
     bool synthetic = false;
     /// Donanım kodlayıcı adayının sıra numarası (-1: aygıtla açılan ilk). A/B ölçümü için.
     int codecCandidate = -1;
+    /// Yalnız bu sürecin (ve çocuklarının) sesi yakalanır — ADR-007. 0 = ses kapalı.
+    unsigned long audioPid = 0;
+    /// Yakalanan oturumları bu bilgisayarda susturur (Mac `muteLocally` karşılığı).
+    /// Ölçüm sonucuna göre açılır: susturma loopback verisini kesiyorsa TV sessiz kalır.
+    bool muteLocalAudio = false;
     std::function<void(const std::string&)> onLog;
 };
 
@@ -60,6 +66,13 @@ public:
     uint32_t videoRtpBase() const { return epoch_.videoBase(); }
     /// `start.ssrc`: alıcı bu değerle RTP akışını kilitler (0 = alıcı test moduna düşer).
     uint32_t videoSsrc() const { return ssrc_; }
+
+    // Ses (L16/PT97, 48 kHz stereo): alıcı `start` mesajındaki alanlarla kilitlenir.
+    bool audioEnabled() const { return audioOn_.load(); }
+    uint32_t audioSsrc() const { return audioSsrc_; }
+    uint32_t audioRtpBase() const { return epoch_.audioBase(); }
+    AppAudioTap::Snapshot audioStats() const { return audio_.snapshot(); }
+    uint32_t audioPacketsSent() const { return audioSender_ ? audioSender_->packetsSent() : 0; }
 
     // Telemetri: kodlama gecikmesi ve hattan geçen paketler.
     double encodeP50Ms() const;
@@ -91,6 +104,10 @@ private:
     ScreenCapture capture_;
     SOCKET sock_ = INVALID_SOCKET;
     std::unique_ptr<RtpVideoSender> sender_;
+    std::unique_ptr<RtpAudioSender> audioSender_;
+    AppAudioTap audio_;
+    uint32_t audioSsrc_ = 0;
+    std::atomic<bool> audioOn_ { false };
     std::atomic<int> rtpPackets_{0};
     std::atomic<size_t> rtpBytes_{0};
 };

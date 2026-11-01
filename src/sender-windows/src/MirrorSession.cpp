@@ -123,6 +123,29 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
     sender_ = std::make_unique<RtpVideoSender>(sock_, dst, ssrc_,
                                                RtpVideoSender::kVideoPayloadType, epoch_);
 
+    // Ses: yalnız yayındaki pencerenin süreç ağacının oturumları yakalanır (ADR-007).
+    // Oturum-çevrimiçi olamayabilir (sessiz uygulama) — o durumda hatayı sessiz geçmeyiz.
+    if (settings_.audioPid != 0) {
+        uint32_t as = rd();
+        if (as == ssrc_ || as == 0) as = rd() ^ 0x5EED0001u;
+        audioSsrc_ = as;
+        audioSender_ = std::make_unique<RtpAudioSender>(sock_, dst, audioSsrc_, epoch_);
+        audioSender_->SetLog(settings_.onLog);
+        std::string aerr;
+        const DWORD pid = static_cast<DWORD>(settings_.audioPid);
+        if (audio_.Start(pid,
+                         [this](const int16_t* pcm, size_t frames, double hostSeconds) {
+                             if (audioSender_) audioSender_->SendPcm(pcm, frames, hostSeconds);
+                         },
+                         settings_.onLog, &aerr, settings_.muteLocalAudio)) {
+            audioOn_.store(true);
+        } else {
+            if (settings_.onLog) settings_.onLog("ses yakalama açılamadı: " + aerr);
+            audioSender_.reset();
+            audioSsrc_ = 0;
+        }
+    }
+
     std::string encErr;
     auto onOut = [this](const uint8_t* au, size_t len, int idx, bool key) {
         OnEncodedAccessUnit(au, len, idx, key);
@@ -145,9 +168,12 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
     if (!capOk) {
         error_ = capErr;
         if (settings_.onLog) settings_.onLog("yakalama açılmadı: " + capErr);
+        audio_.Stop();
         encoder_.Stop();
         CloseSocket();
         sender_.reset();
+        audioSender_.reset();
+        audioOn_.store(false);
         if (err) *err = capErr;
         return false;
     }
@@ -262,12 +288,16 @@ void MirrorSession::Stop() {
             } else pace_.join();
         }
     }
+    note("ses");
+    audio_.Stop();        // yakalama iş parçacığı soketi kullanır: soketten önce durur
     note("yakalama");
     capture_.Stop();      // ADR sırası: yakalama önce biter
     note("kodlayıcı");
     encoder_.Stop();      // MFT flush + pompa durur
-    note("gönderci");
+    note("gönderici");
     sender_.reset();      // RTP günlükleri bırakılır (soket hâlâ açılı)
+    audioSender_.reset();
+    audioOn_.store(false);
     note("soket");
     CloseSocket();        // soket son
     note("bitti");

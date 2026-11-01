@@ -144,6 +144,12 @@ struct UiState {
     std::string search;
     int selWin = -1;
     int selTv = -1;
+    /// Satır seçimi liste SIRASINA bağlıysa tıklamadan saniyeler sonra listeye yeni bir
+    /// pencere girip sıralama kayınca kullanıcı Chrome'a tıklayıp başka bir uygulamayı
+    /// yayınlar (ölçüldü: Başlat cmd.exe'yi yayınladı). Kimlik tutulur, sıra her
+    /// tazelemede kimlikten yeniden bulunur.
+    HWND selHwnd = nullptr;
+    std::string selTvHost;
     int profile = 0;              // 0 1080p60/12, 1 1080p30/8, 2 720p60/6
     bool listening = false;
     bool advertised = false;
@@ -181,6 +187,8 @@ int g_codec = -1;
 /// basar. Uzak ölçüm için: SSH Session 0'da oturumun ekranına dokunulamıyor (ölçüldü),
 /// böylece tek tıkla uçtan uca sonuç günlüğe düşüyor.
 bool g_autocast = false;
+/// Ölçüm düğmesi: yakalanan oturum bu bilgisayarda susturulsun mu (Mac muteLocally).
+bool g_muteLocal = false;
 /// `--autofit GxY`: otomatik denemede hedef pencere tam çerçeve yerine bu boyuta taşınır.
 /// Mac ile eşit koşullu A/B için gerekli (aynı kodlama boyutu, aynı kare hızı).
 int g_autofitW = 0, g_autofitH = 0;
@@ -211,6 +219,11 @@ struct Hit {
     D2D1_RECT_F r;
     int kind;
     int index;
+    /// KARE ÇİZİLDİĞİ andaki satır kimliği. Liste sırası tıklama ile çizim arasında
+    /// kayabiliyor (yeni pencere en üste girer): index tek başına yanlış satırı seçtirirdi
+    /// (ölçüldü: Chrome'a tık → cmd.exe yayını). Tıklama bu kimliği kullanır.
+    HWND hwnd = nullptr;
+    std::string key;
 };
 /// Çizim sırasında yeniden kurulan isabet listesi: fare olayı GÖNDERİLDİĞİ andaki değil,
 /// son çizimdeki listeye göre çözülmeli: onClick → AddEvent → kRefresh → yeniden çizim →
@@ -593,7 +606,7 @@ void PaintWindowList(const Layout& L, float dy, const UiState& snap) {
             Line(dim, {row.left + 38, row.top + 21, row.right - 8, row.bottom}, fSmall,
                  static_cast<int>(i) == snap.selWin ? P().accent : P().faint);
         }
-        g_hits.push_back({row, H_WINROW, static_cast<int>(i)});
+        g_hits.push_back({row, H_WINROW, static_cast<int>(i), snap.wins[i].hwnd, {}});
         y += kRowWin;
         ++shown;
     }
@@ -625,7 +638,7 @@ void PaintTvList(const Layout& L, float dy, const UiState& snap) {
         second += paired ? TT(TextKey::cellOnline) : TT(TextKey::cellUnpairedLine);
         Line(second, {row.left + 10, row.top + 22, row.right - 8, row.bottom}, fSmall,
              paired ? P().ok : P().bad);
-        g_hits.push_back({row, H_TVROW, static_cast<int>(i)});
+        g_hits.push_back({row, H_TVROW, static_cast<int>(i), nullptr, snap.tvs[i].host});
     }
 }
 
@@ -911,13 +924,18 @@ void Paint(float wd, float hd) {
     const size_t hitSig = g_hits.size() * 1000 + static_cast<size_t>(GetTickCount64() / 2000);
     if (g_dumpHits && !g_hits.empty() && hitSig != g_hitsDumped) {
         g_hitsDumped = hitSig;
-        char line[96];
-        snprintf(line, sizeof(line), "isabet sayisi=%zu\n", g_hits.size());
-        Log(line);
+        Log("isabet sayisi=" + std::to_string(g_hits.size()) + "\n");
         for (const Hit& h : g_hits) {
-            snprintf(line, sizeof(line), "ISABET tur=%d nokta=%d x=%.0f,%.0f y=%.0f,%.0f\n",
-                     h.kind, h.index, h.r.left, h.r.right, h.r.top, h.r.bottom);
-            Log(line);
+            std::string extra;
+            if (h.kind == H_WINROW) {
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (h.index < static_cast<int>(g.wins.size())) extra = " ad=" + g.wins[h.index].title;
+            }
+            char head[96];
+            snprintf(head, sizeof(head), "ISABET tur=%d nokta=%d merkez=%d,%d", h.kind, h.index,
+                     static_cast<int>((h.r.left + h.r.right) / 2),
+                     static_cast<int>((h.r.top + h.r.bottom) / 2));
+            Log(std::string(head) + extra + "\n");
         }
     }
 }
@@ -998,12 +1016,61 @@ void WorkerBody() {
             g_sp[3].push(static_cast<double>(pkts));
             g_sp[4].push(t.issues);
         }
+        // Ses teşhisi: ÜRETİM hızı (blok/s) ile GÖNDERİM hızı (paket/s) ayrımı. Alıcı
+        // "geç paket gizlendi" diyorsa bunun ağ kaybından mı yoksa kaynaktan az
+        // üretimden mi geldiği ancak böyle bilinir (varsayım yerine ölçüm).
+        if (g_mirror.running()) {
+            static long long prevBlocks = 0;
+            static uint32_t prevAudioPkts = 0;
+            static double since = 0.0;
+            since += dt;
+            const auto as = g_mirror.audioStats();
+            const uint32_t ap = g_mirror.audioPacketsSent();
+            if (since >= 5.0) {
+                char b[160];
+                snprintf(b, sizeof(b),
+                         "SES üretilen=%.0f blk/s paketlenen=%.0f pkt/s oturum=%d tepe=%.2f "
+                         "sürekliks=%lld düşen=%lld",
+                         static_cast<double>(as.blocks - prevBlocks) / since,
+                         static_cast<double>(ap - prevAudioPkts) / since, as.sessions, as.peak,
+                         as.discontinuities, as.droppedFrames);
+                Log(b);
+                prevBlocks = as.blocks;
+                prevAudioPkts = ap;
+                since = 0.0;
+            }
+        }
         {
             std::lock_guard<std::mutex> lk(g_mu);
             g.tvs = std::move(tvs);
             g.wins = std::move(wins);
-            if (g.selWin >= static_cast<int>(g.wins.size())) g.selWin = -1;
-            if (g.selTv >= static_cast<int>(g.tvs.size())) g.selTv = -1;
+            // Satır seçimi liste SIRASINA bağlıysa, listeye yeni bir pencere girip sıra
+            // kayınca kullanıcı Chrome'a tıklayıp başka bir uygulamayı yayınlar (ölçüldü).
+            // Kimlik tutulur, sıra her tazelemede kimlikten yeniden bulunur.
+            // Boş listegeçici bir yoklama boşluğu olabilir: orada kimliği SİLME, yalnız
+            // sıra bulunamaz; yoksa "Başlat reddedildi: hedef TV yok" görünüyor (ölçüldü).
+            if (!g.wins.empty()) {
+                g.selWin = -1;
+                for (size_t i = 0; i < g.wins.size(); ++i)
+                    if (g.selHwnd && g.wins[i].hwnd == g.selHwnd) {
+                        g.selWin = static_cast<int>(i);
+                        break;
+                    }
+                if (g.selWin < 0) g.selHwnd = nullptr;   // pencere gerçekten kapandı
+            } else {
+                g.selWin = -1;
+            }
+            if (!g.tvs.empty()) {
+                g.selTv = -1;
+                for (size_t i = 0; i < g.tvs.size(); ++i)
+                    if (!g.selTvHost.empty() && g.tvs[i].host == g.selTvHost) {
+                        g.selTv = static_cast<int>(i);
+                        break;
+                    }
+                if (g.selTv < 0) g.selTvHost.clear();    // TV listeden tamamen düştü
+            } else {
+                g.selTv = -1;
+            }
             g.tel = t;
             if (g.casting) {
                 char b[128];
@@ -1066,6 +1133,12 @@ void StartCast() {
     m.hwnd = target;
     m.synthetic = g_synthetic;
     m.codecCandidate = g_codec;
+    {   // ADR-007: yalnız bu pencerenin sürecinin (ve çocuklarının) sesi yakalanır.
+        DWORD apid = 0;
+        GetWindowThreadProcessId(target, &apid);
+        m.audioPid = apid;
+    }
+    m.muteLocalAudio = g_muteLocal;
     m.mediaHost = tv.host;
     m.mediaPort = static_cast<uint16_t>(tv.mediaPort);
     m.fps = kProfileFps[profile];
@@ -1109,13 +1182,14 @@ void StartCast() {
     o.set("ssrc", static_cast<long long>(g_mirror.videoSsrc()));
     o.set("media_port", static_cast<long long>(tv.mediaPort));
     o.set("payload_type", static_cast<long long>(RtpVideoSender::kVideoPayloadType));
-    o.set("audio_ssrc", 0LL);
-    o.set("audio_payload_type", -1LL);
-    o.set("audio_sample_rate", 48000LL);
-    o.set("audio_channels", 2LL);
+    o.set("audio_ssrc", static_cast<long long>(g_mirror.audioSsrc()));
+    o.set("audio_payload_type",
+          g_mirror.audioEnabled() ? static_cast<long long>(RtpAudioSender::kAudioPayloadType) : -1LL);
+    o.set("audio_sample_rate", static_cast<long long>(AppAudioTap::kRate));
+    o.set("audio_channels", static_cast<long long>(AppAudioTap::kChannels));
     o.set("sync", 1LL);
     o.set("video_rtp_base", static_cast<long long>(g_mirror.videoRtpBase()));
-    o.set("audio_rtp_base", 0LL);
+    o.set("audio_rtp_base", static_cast<long long>(g_mirror.audioRtpBase()));
     if (!cli->sendLine(o.dump())) {
         Toast("start gönderilemedi");
         g_mirror.Stop();
@@ -1235,6 +1309,12 @@ void StartListener() {
             m.hwnd = target;
             m.synthetic = g_synthetic;
             m.codecCandidate = g_codec;
+            {   // ADR-007: yalnız bu pencerenin sürecinin (ve çocuklarının) sesi yakalanır.
+                DWORD apid = 0;
+                GetWindowThreadProcessId(target, &apid);
+                m.audioPid = apid;
+            }
+            m.muteLocalAudio = g_muteLocal;
             m.mediaHost = s->mediaHost();
             m.mediaPort = s->mediaPort();
             m.fps = kProfileFps[profile];
@@ -1258,7 +1338,13 @@ void StartListener() {
             si.payloadType = RtpVideoSender::kVideoPayloadType;
             si.sync = true;
             si.videoRtpBase = g_mirror.videoRtpBase();
-            si.audioPayloadType = -1;
+            si.audioSsrc = static_cast<long long>(g_mirror.audioSsrc());
+            si.audioPayloadType = g_mirror.audioEnabled()
+                                      ? RtpAudioSender::kAudioPayloadType
+                                      : -1;
+            si.audioSampleRate = AppAudioTap::kRate;
+            si.audioChannels = AppAudioTap::kChannels;
+            si.audioRtpBase = g_mirror.audioRtpBase();
             const bool ok = s->AnnounceStart(si);
             const std::string info = std::to_string(si.width) + "x" + std::to_string(si.height) +
                                      " · " + std::to_string(m.fps) + " fps · " +
@@ -1334,12 +1420,14 @@ void OnClick(LPARAM lp) {
             case H_REFRESH: g_scroll = g_scroll; break;
             case H_WINROW: {
                 std::lock_guard<std::mutex> lk(g_mu);
-                g.selWin = (g.selWin == h.index) ? -1 : h.index;
+                if (h.hwnd && g.selHwnd == h.hwnd) { g.selHwnd = nullptr; g.selWin = -1; }
+                else if (h.hwnd) { g.selHwnd = h.hwnd; g.selWin = h.index; }
                 break;
             }
             case H_TVROW: {
                 std::lock_guard<std::mutex> lk(g_mu);
-                g.selTv = (g.selTv == h.index) ? -1 : h.index;
+                if (!h.key.empty() && g.selTvHost == h.key) { g.selTvHost.clear(); g.selTv = -1; }
+                else if (!h.key.empty()) { g.selTvHost = h.key; g.selTv = h.index; }
                 break;
             }
             case H_PROFILE: g_openPopup = g_openPopup == 1 ? 0 : 1; break;
@@ -1591,7 +1679,9 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                             if (a > bestArea) { bestArea = a; best = static_cast<int>(i); }
                         }
                         g.selWin = best;
+                        g.selHwnd = g.wins[best].hwnd;
                         g.selTv = 0;
+                        g.selTvHost = g.tvs[0].host;
                         ready = true;
                     }
                 }
@@ -1678,6 +1768,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
                 }
             }
             if (_wcsicmp(av[i], L"--autocast") == 0) g_autocast = true;
+            if (_wcsicmp(av[i], L"--mutelocal") == 0) g_muteLocal = true;
             if (i + 1 < argc && _wcsicmp(av[i], L"--shot") == 0) g_shotPath = av[i + 1];
             if (_wcsicmp(av[i], L"--shotlive") == 0) g_shotLive = true;
             if (_wcsicmp(av[i], L"--hits") == 0) g_dumpHits = true;

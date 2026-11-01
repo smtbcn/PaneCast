@@ -14,6 +14,7 @@
 //
 // Etiketler ASCII, değerler UTF-8: konsol kod sayfası burada UTF-8'e çekiliyor.
 #include "../src/SenderServer.h"   // önce gelir: winsock2 → windows sırası burada korunur
+#include "../src/AppAudioTap.h"
 #include "../src/Capture.h"
 #include "../src/Discover.h"
 #include "../src/Host.h"
@@ -37,8 +38,10 @@
 #pragma comment(lib, "dwmapi.lib")
 
 #include <chrono>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -420,6 +423,84 @@ int main(int argc, char** argv) {
     if (cmd == "regtest") return RegisterProbe("ATVM-" + HostName());
     if (cmd == "list-windows") return ListWindows();
     if (cmd == "modem") return ModemProbe(argc > 2 ? atof(argv[2]) : 8.0);
+    if (cmd == "audiosessions") {
+        std::string e;
+        const auto list = AppAudioTap::ProbeSessions(&e);
+        printf("OTURUM_SAYISI=%zu%s\n", list.size(), e.empty() ? "" : (" hata=" + e).c_str());
+        for (const auto& p : list) {
+            char name[MAX_PATH] = "?";
+            const HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p.pid);
+            if (h) {
+                DWORD n = sizeof(name) - 1;
+                QueryFullProcessImageNameA(h, 0, name, &n);
+                CloseHandle(h);
+            }
+            printf("OTURUM pid=%u sistem=%d susturuldu=%d ad=%s\n", p.pid,
+                   p.systemSounds ? 1 : 0, p.muted ? 1 : 0,
+                   strrchr(name, '\\') ? strrchr(name, '\\') + 1 : name);
+        }
+        return 0;
+    }
+    if (cmd == "unmute") {
+        // Testte bırakılmış olabilecek susturmayı geri aç.
+        std::string e;
+        const int n = AppAudioTap::RestoreMute(argc > 2 ? static_cast<DWORD>(atol(argv[2])) : 0,
+                                               &e);
+        printf("SUSTURMA GERI ACILDI=%d%s\n", n, e.empty() ? "" : (" hata=" + e).c_str());
+        return n < 0 ? 1 : 0;
+    }
+    if (cmd == "audiodump") {
+        // Uygulama bazlı tap'in ÇIPLAK PCM'ini WAV'a yazar: TV'ye gerek olmadan örnek
+        // düzeyinde süreksizlik (tık) ölçülebilir — Mac'in `audio-tap-test --wav` karşılığı.
+        const long pid = argc > 2 ? atol(argv[2]) : 0;
+        const double secs = argc > 3 ? atof(argv[3]) : 5.0;
+        const std::string out = argc > 4 ? argv[4] : "audio-dump.wav";
+        if (pid <= 0) { printf("kullanım: winCore audiodump <pid> <saniye> <yol>\n"); return 2; }
+        std::mutex m;
+        std::vector<int16_t> pcm;
+        std::string logs, err;
+        AppAudioTap tap;
+        const bool muteIt = argc > 5 && std::string(argv[5]) == "mute";
+        if (!tap.Start(static_cast<DWORD>(pid),
+                       [&](const int16_t* p, size_t frames, double) {
+                           std::lock_guard<std::mutex> lk(m);
+                           pcm.insert(pcm.end(), p, p + frames * 2);
+                       },
+                       [&](const std::string& s) { logs += s + "\n"; }, &err, muteIt)) {
+            printf("AUDIODUMP=hata %s\n", err.c_str());
+            return 1;
+        }
+        Sleep(static_cast<DWORD>(secs * 1000));
+        tap.Stop();
+        const uint32_t bytes = static_cast<uint32_t>(pcm.size() * 2);
+        auto w32 = [](FILE* f, uint32_t v) {
+            fputc(v & 0xFF, f); fputc((v >> 8) & 0xFF, f);
+            fputc((v >> 16) & 0xFF, f); fputc((v >> 24) & 0xFF, f);
+        };
+        auto w16 = [](FILE* f, uint16_t v) { fputc(v & 0xFF, f); fputc((v >> 8) & 0xFF, f); };
+        FILE* f = nullptr;
+        fopen_s(&f, out.c_str(), "wb");
+        if (f) {
+            fwrite("RIFF", 1, 4, f); w32(f, 36 + bytes); fwrite("WAVEfmt ", 1, 8, f);
+            w32(f, 16); w16(f, 1); w16(f, 2); w32(f, 48000); w32(f, 48000 * 4);
+            w16(f, 4); w16(f, 16); fwrite("data", 1, 4, f); w32(f, bytes);
+            fwrite(pcm.data(), 2, pcm.size(), f);
+            fclose(f);
+        }
+        // Alıcının tık sayacıyla AYNI formül: |x[n]-x[n-1]| > max(2·iç ort., 2000).
+        long long jump = 0, peak = 0;
+        double inner = 0.0;
+        for (size_t i = 2; i < pcm.size(); ++i) {
+            const long long d = llabs(static_cast<long long>(pcm[i]) - pcm[i - 2]);
+            inner = inner * 0.999 + static_cast<double>(d) * 0.001;
+            if (d > std::max<long long>(static_cast<long long>(2 * inner), 2000)) ++jump;
+            peak = std::max(peak, llabs(static_cast<long long>(pcm[i])));
+        }
+        printf("AUDIODUMP=ok çerçeve=%zu tepe=%lld tik=%lld tik/sn=%.2f yol=%s\n",
+               pcm.size() / 2, peak, jump, jump / secs, out.c_str());
+        printf("%s", logs.c_str());
+        return 0;
+    }
     if (cmd == "capself") return CaptureSelfTest(argc > 2 ? atof(argv[2]) : 2.0, false);
     if (cmd == "capother") return CaptureSelfTest(argc > 2 ? atof(argv[2]) : 2.0, true);
 
