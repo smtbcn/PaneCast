@@ -8,7 +8,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Name,
     [Parameter(Mandatory = $true)][string[]]$Sources,
-    [string]$Libs = 'bcrypt.lib crypt32.lib',
+    [string]$Libs = 'bcrypt.lib crypt32.lib ws2_32.lib d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib mfreadwrite.lib ole32.lib oleaut32.lib user32.lib gdi32.lib windowscodecs.lib ksuser.lib dwmapi.lib windowsapp.lib runtimeobject.lib dnsapi.lib',
     [string]$RunArgs = ''
 )
 
@@ -33,8 +33,10 @@ Remove-Item (Join-Path $out "$Name.exe") -ErrorAction SilentlyContinue
 
 # Kitap listesi `-Libs` ile gelir; `-File` konumsal bağlamada ikinci parametre ilk kaynağı
 # yutuyordu (ölçüldü) — bu yüzden çağıran adlandırılmış parametre kullanmak zorunda.
+# /DNOMINMAX: windows.h'ın min/max makroları std::min({…})'yi parçalıyordu (ölçüldü
+# 31.10.2026: VideoGeometry.h'de C4002 + 'namespace' zinciri).
 $libs = $Libs -split ' '
-$clArgs = @('/nologo', '/std:c++17', '/EHsc', '/utf-8', '/W4')
+$clArgs = @('/nologo', '/std:c++17', '/EHsc', '/utf-8', '/W4', '/DNOMINMAX')
 # `-File` ile virgülle geçen liste TEK dize olarak gelir (diziye ayrılmaz — ölçüldü); burada bölüyoruz.
 $files = @($Sources | ForEach-Object { $_ -split ',' } | Where-Object { $_ -ne '' })
 foreach ($s in $files) { $clArgs += (Join-Path $src ($s -replace '/', '\')) }

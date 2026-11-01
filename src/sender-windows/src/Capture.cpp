@@ -1,0 +1,328 @@
+// PaneCast — Windows yayıncısı: Windows Graphics Capture (WGC) uygulaması.
+//
+// Akış: CreateDirect3D11DeviceFromDXGIDevice ile IDirect3DDevice (kodlayıcıyla aynı
+// D3D11 aygıt) → IGraphicsCaptureItemInterop::CreateForWindow → Direct3D11CaptureFramePool
+// (BGRA, 2 tampon). FrameArrived en son kareyi üçlü halkaya kopyalar; MirrorSession 60 Hz
+// döngüde Latest() ile boş "yaz/sun/kodla" rolü döndürür: kodlama sırasında WGC tampona
+// yazamaz (kopyalar ayırılmış slotlara gider, CopyResource ~0.1 ms).
+// Pencere boyutu değişirse slot o ölçüde yeniden yaratılır (ayrıntı: EnsureSlot).
+#include "Capture.h"
+
+#include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+
+#include <d3d11.h>
+#include <dxgi.h>
+#include <unknwn.h>
+
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+
+#include <mutex>
+#include <vector>
+
+namespace atvm {
+
+namespace {
+
+namespace wf = winrt::Windows::Foundation;
+namespace wg = winrt::Windows::Graphics;
+namespace wgcap = winrt::Windows::Graphics::Capture;
+namespace wgdx = winrt::Windows::Graphics::DirectX;
+
+// ID3D11Device → WinRT IDirect3DDevice (SDK'nın ara yüz köprüsü).
+wgdx::Direct3D11::IDirect3DDevice MakeDirect3DDevice(ID3D11Device* dev) {
+    IDXGIDevice* dxgi = nullptr;
+    dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi));
+    if (!dxgi) throw winrt::hresult_error(winrt::hresult(E_POINTER));
+    winrt::com_ptr<::IInspectable> insp;
+    winrt::check_hresult(::CreateDirect3D11DeviceFromDXGIDevice(dxgi, insp.put()));
+    dxgi->Release();
+    return insp.as<wgdx::Direct3D11::IDirect3DDevice>();
+}
+
+wgcap::GraphicsCaptureItem ItemForWindow(HWND hwnd) {
+    auto factory = winrt::get_activation_factory<wgcap::GraphicsCaptureItem>();
+    auto interop = factory.as<::IGraphicsCaptureItemInterop>();
+    winrt::com_ptr<::IUnknown> unknown;
+    winrt::check_hresult(interop->CreateForWindow(
+        hwnd, winrt::guid_of<wgcap::GraphicsCaptureItem>(),
+        reinterpret_cast<void**>(unknown.put())));
+    return unknown.as<wgcap::GraphicsCaptureItem>();
+}
+
+ID3D11Texture2D* TextureOfFrame(const wgcap::Direct3D11CaptureFrame& frame) {
+    auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+    winrt::com_ptr<ID3D11Texture2D> tex;
+    access->GetInterface(__uuidof(ID3D11Texture2D), tex.put_void());
+    return tex.detach();   // çağıran hemen kopyalar ve Release eder
+}
+
+}  // namespace
+
+struct ScreenCapture::Impl {
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    int maxDim = 0;
+
+    // Halka: [0] yaz (FrameArrived), [1] sun (son tamam), [2] kodla (Latest).
+    static constexpr int kSlots = 3;
+    ID3D11Texture2D* slots[kSlots] = {};
+    int slotW[kSlots] = { 0, 0, 0 };
+    int slotH[kSlots] = { 0, 0, 0 };
+    int iWrite = 0;
+    int iReady = 1;
+    int iEncode = 2;
+
+    // Teşhis kaynağı: hazır kareler sırayla döner (Mac'te de 4 kare, ölçüldü).
+    static constexpr int kSyntheticFrames = 4;
+    ID3D11Texture2D* synTex[kSyntheticFrames] = {};
+    int synW = 0;
+    int synH = 0;
+    uint64_t synIdx = 0;
+    bool synthetic = false;
+
+    wgdx::Direct3D11::IDirect3DDevice dxDev { nullptr };
+    wgcap::GraphicsCaptureItem item { nullptr };
+    wgcap::Direct3D11CaptureFramePool pool { nullptr };
+    wgcap::GraphicsCaptureSession session { nullptr };
+    winrt::event_token frameToken {};
+    winrt::event_token closedToken {};
+
+    std::mutex mu;
+    uint64_t seq = 0;      // mu altında artan kare no
+    bool stopReq = false;
+
+    ID3D11Texture2D* CreateSlot(int w, int h) {
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = static_cast<UINT>(w);
+        td.Height = static_cast<UINT>(h);
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        ID3D11Texture2D* tex = nullptr;
+        dev->CreateTexture2D(&td, nullptr, &tex);
+        return tex;
+    }
+
+    void EnsureSlot(int idx, int w, int h) {
+        if (slots[idx] && slotW[idx] == w && slotH[idx] == h) return;
+        if (slots[idx]) { slots[idx]->Release(); slots[idx] = nullptr; }
+        slots[idx] = CreateSlot(w, h);
+        slotW[idx] = slots[idx] ? w : 0;
+        slotH[idx] = slots[idx] ? h : 0;
+    }
+
+    void ReleaseTextures() {
+        for (auto& s : slots) { if (s) { s->Release(); s = nullptr; } }
+        for (auto& s : synTex) { if (s) { s->Release(); s = nullptr; } }
+    }
+
+    void TeardownSession() {
+        if (session) {
+            try { session.Close(); } catch (...) {}
+            session = nullptr;
+        }
+        if (pool) {
+            if (frameToken.value != 0) {
+                try { pool.FrameArrived(frameToken); } catch (...) {}   // token aşırı yükü kaydı kaldırır
+                frameToken = {};
+            }
+            try { pool.Close(); } catch (...) {}
+            pool = nullptr;
+        }
+        if (item) {
+            if (closedToken.value != 0) {
+                try { item.Closed(closedToken); } catch (...) {}
+                closedToken = {};
+            }
+            item = nullptr;
+        }
+        dxDev = nullptr;
+    }
+};
+
+ScreenCapture::ScreenCapture() = default;
+ScreenCapture::~ScreenCapture() = default;
+
+bool ScreenCapture::Start(HWND hwnd, ID3D11Device* dev, std::string* err) {
+    impl_ = std::make_unique<Impl>();
+    impl_->dev = dev;   // AddRef yok — ömür MirrorSession (aynı sahibi yazar) aşar
+    dev->GetImmediateContext(&impl_->ctx);
+    if (!impl_->ctx) { impl_.reset(); if (err) *err = "device context yok"; return false; }
+
+    try {
+        impl_->dxDev = MakeDirect3DDevice(dev);
+        impl_->item = ItemForWindow(hwnd);
+        impl_->pool = wgcap::Direct3D11CaptureFramePool::Create(
+            impl_->dxDev, wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,  // havuz tampon sayısı: SDK örneğiyle aynı
+            impl_->item.Size());
+        impl_->session = impl_->pool.CreateCaptureSession(impl_->item);
+
+        const wg::SizeInt32 baseSize = impl_->item.Size();
+        Impl* self = impl_.get();
+        self->maxDim = baseSize.Width > baseSize.Height ? baseSize.Width : baseSize.Height;
+
+        impl_->frameToken = impl_->pool.FrameArrived(
+            [self](wgcap::Direct3D11CaptureFramePool const&, wf::IInspectable const&) {
+                // Gerçek kare havuzdan alınır: event yalnız bildirim taşır.
+                try {
+                    wgcap::Direct3D11CaptureFrame frame = self->pool.TryGetNextFrame();
+                    ID3D11Texture2D* tex = TextureOfFrame(frame);
+                    if (tex) {
+                        D3D11_TEXTURE2D_DESC td;
+                        tex->GetDesc(&td);
+                        const int slot = self->iWrite;
+                        self->EnsureSlot(slot, static_cast<int>(td.Width),
+                                         static_cast<int>(td.Height));
+                        if (self->slots[slot]) {
+                            self->ctx->CopyResource(self->slots[slot], tex);
+                            const int next = self->iReady;
+                            self->iReady = slot;
+                            self->iWrite = next;
+                        }
+                        tex->Release();
+                    }
+                    // Havuz tamponu çabuk serbest: kareyi derhâl kapat.
+                    try { frame.Close(); } catch (...) {}
+                } catch (...) {}
+                std::lock_guard<std::mutex> lk(self->mu);
+                ++self->seq;
+            });
+
+        impl_->closedToken = impl_->item.Closed(
+            [self](wf::IInspectable const&, wf::IInspectable const&) {
+                std::lock_guard<std::mutex> lk(self->mu);
+                self->stopReq = true;   // pencere kapandı: MirrorSession Latest'te görür
+            });
+
+        impl_->session.StartCapture();
+        return true;
+    } catch (winrt::hresult_error const& e) {
+        if (err) *err = winrt::to_string(e.message()).c_str();
+        impl_->TeardownSession();
+        impl_->ctx->Release();
+        impl_.reset();
+        return false;
+    } catch (...) {
+        if (err) *err = "WGC başlatılamadı";
+        impl_->TeardownSession();
+        impl_->ctx->Release();
+        impl_.reset();
+        return false;
+    }
+}
+
+bool ScreenCapture::StartSynthetic(int width, int height, ID3D11Device* dev, std::string* err) {
+    impl_ = std::make_unique<Impl>();
+    impl_->dev = dev;
+    dev->GetImmediateContext(&impl_->ctx);
+    if (!impl_->ctx) { impl_.reset(); if (err) *err = "device context yok"; return false; }
+    if (width < 2 || height < 2) {
+        impl_->ctx->Release();
+        impl_.reset();
+        if (err) *err = "sentetik boyut geçersiz";
+        return false;
+    }
+    // Mac syntheticFrame deseni: yüksek frekanslı luma (kodlayıcıyı zorlar), 4 hazır kare.
+    std::vector<uint8_t> img(static_cast<size_t>(width) * height * 4);
+    for (int i = 0; i < Impl::kSyntheticFrames; ++i) {
+        ID3D11Texture2D* tex = impl_->CreateSlot(width, height);
+        if (!tex) {
+            impl_->ReleaseTextures();
+            impl_->ctx->Release();
+            impl_.reset();
+            if (err) *err = "sentetik doku oluşturulamadı";
+            return false;
+        }
+        const int seed = i * 61;
+        for (int y = 0; y < height; ++y) {
+            uint8_t* row = img.data() + static_cast<size_t>(y) * width * 4;
+            for (int x = 0; x < width; ++x) {
+                const uint8_t v = static_cast<uint8_t>((x + y * 3 + seed) & 0xFF);
+                row[x * 4 + 0] = v;
+                row[x * 4 + 1] = v;
+                row[x * 4 + 2] = v;
+                row[x * 4 + 3] = 0xFF;
+            }
+        }
+        impl_->ctx->UpdateSubresource(tex, 0, nullptr, img.data(),
+                                      static_cast<UINT>(width * 4), 0);
+        impl_->synTex[i] = tex;
+    }
+    impl_->synW = width;
+    impl_->synH = height;
+    impl_->synthetic = true;
+    return true;
+}
+
+void ScreenCapture::Stop() {
+    if (!impl_) return;
+    impl_->TeardownSession();
+    impl_->ReleaseTextures();
+    impl_->ctx->Release();
+    impl_.reset();
+}
+
+bool ScreenCapture::Latest(CapturedFrame* out, std::string* err) {
+    if (!impl_ || !out) {
+        if (err && !out) *err = "out yok";
+        else if (err) *err = "yakalama yok";
+        return false;
+    }
+    Impl* self = impl_.get();
+    if (self->synthetic) {
+        const int idx = static_cast<int>(self->synIdx % Impl::kSyntheticFrames);
+        ++self->synIdx;
+        out->bgra = self->synTex[idx];
+        out->width = self->synW;
+        out->height = self->synH;
+        out->seq = self->synIdx;
+        return true;
+    }
+    {
+        std::lock_guard<std::mutex> lk(self->mu);
+        if (self->stopReq) {
+            if (err) *err = "yakalama kaynak kapandı";
+            return false;
+        }
+    }
+    int eIdx = -1;
+    int w = 0;
+    int h = 0;
+    uint64_t s = 0;
+    {
+        std::lock_guard<std::mutex> lk(self->mu);
+        if (self->seq == 0) {
+            if (err) *err = "henüz çerçeve gelmedi";
+            return false;
+        }
+        // Rol döndürüşü: kodla ← hazır, hazır ← eski kodla (yazma slotuna dokunulmaz).
+        const int tmp = self->iEncode;
+        self->iEncode = self->iReady;
+        self->iReady = tmp;
+        eIdx = self->iEncode;
+        w = self->slotW[eIdx];
+        h = self->slotH[eIdx];
+        s = self->seq;
+    }
+    if (!self->slots[eIdx] || w == 0 || h == 0) {
+        if (err) *err = "çerçeve yüzeyi yok";
+        return false;
+    }
+    out->bgra = self->slots[eIdx];
+    out->width = w;
+    out->height = h;
+    out->seq = s;
+    return true;
+}
+
+}  // namespace atvm

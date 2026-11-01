@@ -25,9 +25,13 @@ echo "# 2) kaynaklar kopyalaniyor"
 scp -q -r "$ROOT/src/sender-windows" "$HOST:panecast-src"
 scp -q "$ROOT/src/sender-windows/tools/build-win.ps1" "$HOST:build-win.ps1"
 # -File ile adlandırılmış parametreler: konumsal bağlama ilk kaynak yutuyordu (ölçüldü).
-LIBS="bcrypt.lib crypt32.lib ws2_32.lib iphlpapi.lib"
+LIBS="bcrypt.lib crypt32.lib ws2_32.lib iphlpapi.lib d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib mfreadwrite.lib ole32.lib oleaut32.lib user32.lib gdi32.lib windowscodecs.lib ksuser.lib dwmapi.lib windowsapp.lib runtimeobject.lib dnsapi.lib"
 if [[ "${1:-}" == LIBS=* ]]; then LIBS="${1#LIBS=}"; shift; fi
 RUN=""
 if [[ "${1:-}" == RUN=* ]]; then RUN="${1#RUN=}"; shift; fi
 SRC="$(IFS=,; echo "$*")"
-ssh "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File \$env:USERPROFILE\\build-win.ps1 -Name $NAME -Sources $SRC -Libs \"$LIBS\" -RunArgs \"$RUN\""
+# `-File` çağrısında boş dize argüman "Missing an argument for parameter" veriyor (ölçüldü):
+# RUN boşsa -RunArgs hiç geçilmez, betikteki varsayılan ('') kullanılır.
+RUNARG=""
+[[ -n "$RUN" ]] && RUNARG=" -RunArgs \"$RUN\""
+ssh "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File \$env:USERPROFILE\\build-win.ps1 -Name $NAME -Sources $SRC -Libs \"$LIBS\"$RUNARG"

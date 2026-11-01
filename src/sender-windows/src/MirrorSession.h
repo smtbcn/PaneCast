@@ -1,0 +1,93 @@
+// PaneCast — Windows yayıncısı: yayın orkestrasyonu (Mac MirrorEngine MVP karşılığı).
+//
+// TV `resume` gönderdi → winCore bu sınıfı başlatır: pencere yakalama (WGC, ADR-003),
+// D3D11 NV12 donanım H.264 (ADR-005), RTP/UDP + TCP kontrol (ADR-002). Ses izlemede
+// MVP kapsamındadır (audio_payload_type=-1; TV bunu SessionParams.from ile bilir).
+//
+// Hızlandırıcı döngü 60 Hz'de Latest() çeker; yeni seqEncoded yoksa atlar (TV alıcıda
+// droppedNotKey davranışıyla uyumlu: soğuk çözücü ilk anahtar kareyi bekler).
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winsock2.h>
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <thread>
+
+#include "Capture.h"
+#include "H264Encoder.h"
+#include "Rtp.h"
+
+namespace atvm {
+
+struct MirrorSettings {
+    HWND hwnd = nullptr;
+    std::string mediaHost;
+    uint16_t mediaPort = 7602;
+    int fps = 60;
+    long long bitrate = 12000000;
+    int boxWidth = 1920;
+    int boxHeight = 1080;
+    /// true → pencere/WGC yerine hazır kareler (teşhis; Mac `--source synthetic`).
+    bool synthetic = false;
+    std::function<void(const std::string&)> onLog;
+};
+
+class MirrorSession {
+public:
+    MirrorSession() = default;
+    ~MirrorSession();
+    MirrorSession(const MirrorSession&) = delete;
+    MirrorSession& operator=(const MirrorSession&) = delete;
+
+    /// Yayınlama hattını kurar ve hızlandırıcı iş parçacığını koşar.
+    bool Start(ID3D11Device* dev, const MirrorSettings& settings, std::string* err);
+    /// TV'nin idr_request'i: sonraki kare anahtar kare.
+    void RequestKeyframe();
+    /// kaynak bırakma sırası (ADR kuralları): yakalama → kodlayıcı → soket.
+    void Stop();
+
+    bool running() const { return running_; }
+    uint32_t videoRtpBase() const { return epoch_.videoBase(); }
+    /// `start.ssrc`: alıcı bu değerle RTP akışını kilitler (0 = alıcı test moduna düşer).
+    uint32_t videoSsrc() const { return ssrc_; }
+
+    // Telemetri: kodlama gecikmesi ve hattan geçen paketler.
+    double encodeP50Ms() const;
+    double encodeP95Ms() const;
+    int encodedFrames() const;
+    uint32_t rtpPacketsSent() const;
+    size_t rtpBytesSent() const;
+
+    const EncodeProfile& profile() const { return profile_; }
+    std::string error() const { return error_; }
+
+private:
+    void PaceLoop();
+    void OnEncodedAccessUnit(const uint8_t* au, size_t len, int frameIndex, bool key);
+    void OpenSocket(std::string* err);
+    void CloseSocket();
+
+    MirrorSettings settings_;
+    EncodeProfile profile_;
+    SessionEpoch epoch_;
+    uint32_t ssrc_ = 0;
+    std::atomic<bool> running_{false};
+    std::thread pace_;
+    std::string error_;
+    H264Encoder encoder_;
+    ScreenCapture capture_;
+    SOCKET sock_ = INVALID_SOCKET;
+    std::unique_ptr<RtpVideoSender> sender_;
+    std::atomic<int> rtpPackets_{0};
+    std::atomic<size_t> rtpBytes_{0};
+};
+
+}  // namespace atvm

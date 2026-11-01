@@ -1,0 +1,785 @@
+// PaneCast — Windows yayıncısı: async donanım MFT uygulaması.
+// mftAsyncProbe.cpp'te ölçülen kazanan kurulum sırası: async kilidi (Activate öncesi +
+// GetAttributes üzerinden), SET_D3D_MANAGER, SetOutputType, olay pompası, SetInputType,
+// ICodecAPI (LowLatency, B=0, GOP=2sn), BEGIN/START_OF_STREAM. Constrained Baseline SPS
+// doğrulaması test aşamasında yapılır (ADR-005: donanım dışına çıkmıyoruz).
+#include "H264Encoder.h"
+
+#include <windows.h>
+#include <ole2.h>           // CoInitializeEx: MF async iş kuyruğu COM MTA ister
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfobjects.h>
+#include <mftransform.h>
+#include <icodecapi.h>
+#include <codecapi.h>
+#include <mediaobj.h>
+#include <d3d11.h>
+#include <d3d11_4.h>     // ID3D11Multithread: d3d11.h'de yok (ölçüldü, C2065)
+#include <dxgi.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+
+namespace atvm {
+
+namespace {
+
+std::mutex g_mfMu;
+int g_mfRefs = 0;
+
+bool MfStartupOnce() {
+    std::lock_guard<std::mutex> lk(g_mfMu);
+    if (g_mfRefs == 0) {
+        // MF'nin async olay kuyruğu geri çağrıları COM MTA olmadan HİÇ teslim edilmiyor
+        // (ölçüldü 01.11.2026: CoInitializeEx yokken evNeed/evHave=0, ProcessOutput
+        // E_UNEXPECTED; mftAsyncProbe kazananı da MTA ile başlıyor). CoUninitialize
+        // iş parçacığına bağlı olduğundan burada denemez: süreç boyunca kurulu kalır.
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(MFStartup(MF_VERSION))) return false;
+    }
+    ++g_mfRefs;
+    return true;
+}
+
+void MfShutdownOnce() {
+    std::lock_guard<std::mutex> lk(g_mfMu);
+    if (--g_mfRefs == 0) MFShutdown();
+}
+
+LONGLONG FrameTick(int fps) {
+    return fps > 0 ? 10000000 / fps : 166666;
+}
+
+LARGE_INTEGER NowQpc() {
+    LARGE_INTEGER c { 0 };
+    QueryPerformanceCounter(&c);
+    return c;
+}
+
+double QpcMs(LARGE_INTEGER a, LARGE_INTEGER b) {
+    static LARGE_INTEGER f = [] {
+        LARGE_INTEGER q { 0 };
+        QueryPerformanceFrequency(&q);
+        return q;
+    }();
+    return static_cast<double>(b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart;
+}
+
+// Start code 00 00 01 / 00 00 00 01 ile NAL başlarını bulur.
+std::vector<std::pair<size_t, size_t>> Nals(const uint8_t* d, size_t len) {
+    std::vector<std::pair<size_t, size_t>> out;
+    std::vector<size_t> starts;
+    size_t i = 0;
+    while (i + 2 < len) {
+        if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) { starts.push_back(i + 3); i += 3; }
+        else if (i + 3 < len && d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 0 && d[i + 3] == 1) {
+            starts.push_back(i + 4); i += 4;
+        } else {
+            ++i;
+        }
+    }
+    for (size_t k = 0; k < starts.size(); ++k) {
+        const size_t begin = starts[k];
+        const size_t end = (k + 1 < starts.size()) ? starts[k + 1] - 3 : len;
+        if (end > begin) out.push_back({ begin, end - begin });
+    }
+    return out;
+}
+
+bool HasIdrNal(const uint8_t* d, size_t len) {
+    for (const auto& n : Nals(d, len)) {
+        if (n.first < len && (d[n.first] & 0x1F) == 5) return true;
+    }
+    return false;
+}
+
+// NVENC çıkışı Annex-B'dir (mftAsyncProbe ölçümü: ANNEXB=1). 4 bayt BE uzunluk-önekli
+// sözleşme (yazılım MFT; ADR-005 gereği yayın yolu değil) rastlanırsa çevrilir.
+void ToAnnexB(const uint8_t* src, size_t len, std::vector<uint8_t>& dst) {
+    if (len >= 3 && src[0] == 0 && src[1] == 0 && src[2] == 1) {
+        dst.assign(src, src + len);
+        return;
+    }
+    dst.clear();
+    size_t pos = 0;
+    while (pos + 4 <= len) {
+        const size_t naluLen = (static_cast<size_t>(src[pos]) << 24) |
+                               (static_cast<size_t>(src[pos + 1]) << 16) |
+                               (static_cast<size_t>(src[pos + 2]) << 8) |
+                               static_cast<size_t>(src[pos + 3]);
+        if (naluLen < 1 || pos + 4 + naluLen > len) break;
+        static const uint8_t sc[4] = { 0, 0, 0, 1 };
+        dst.insert(dst.end(), sc, sc + 4);
+        dst.insert(dst.end(), src + pos + 4, src + pos + 4 + naluLen);
+        pos += 4 + naluLen;
+    }
+}
+
+template <typename T>
+T* Qi(IUnknown* from) {
+    T* p = nullptr;
+    from->QueryInterface(__uuidof(T), reinterpret_cast<void**>(&p));
+    return p;
+}
+
+std::string HrOf(const char* what, HRESULT h) {
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s hr=0x%08X", what, static_cast<unsigned>(h));
+    return std::string(buf);
+}
+
+HRESULT MakeType(IMFMediaType** out, bool isOutput, const EncodeProfile& p) {
+    IMFMediaType* t = nullptr;
+    HRESULT hr = MFCreateMediaType(&t);
+    if (FAILED(hr)) return hr;
+    t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    t->SetGUID(MF_MT_SUBTYPE, isOutput ? MFVideoFormat_H264 : MFVideoFormat_NV12);
+    t->SetUINT64(MF_MT_FRAME_SIZE, (static_cast<UINT64>(p.width) << 32) | p.height);
+    t->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    t->SetUINT64(MF_MT_FRAME_RATE, (static_cast<UINT64>(p.fps) << 32) | 1);
+    t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (static_cast<UINT64>(1) << 32) | 1);
+    t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+    if (isOutput) {
+        t->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(p.bitrate));
+        t->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);   // Baseline, test doğrular
+    }
+    *out = t;
+    return S_OK;
+}
+
+}  // namespace
+
+struct H264Encoder::Impl {
+    EncodeProfile profile;
+    OutputFn onOutput;
+
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    ID3D11VideoDevice* vdev = nullptr;
+    ID3D11VideoContext* vctx = nullptr;
+    ID3D11VideoProcessor* vp = nullptr;
+    ID3D11VideoProcessorEnumerator* vpe = nullptr;
+
+    IMFTransform* mft = nullptr;
+    IMFMediaEventGenerator* gen = nullptr;
+    ICodecAPI* codec = nullptr;
+    IMFAsyncCallback* callback = nullptr;  // Async callback (mftAsyncProbe kazananı)
+    std::atomic<bool> running { false };
+
+    // NV12 havuzu: VP hedef dokusu (blt) ve kodlayıcı girdi dokusu (kopya) ayrı;
+    // girdi dokusunda D3D11_BIND_VIDEO_ENCODER şart (mftAsyncProbe kurulumu).
+    static constexpr int kPool = 4;
+    ID3D11Texture2D* vpTex[kPool] = {};
+    ID3D11Texture2D* nv12[kPool] = {};
+    ID3D11VideoProcessorOutputView* outViews[kPool] = {};
+    LONGLONG frameTick = FrameTick(60);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    int fed = 0;
+    int produced = 0;
+    int needCredits = 0;              // METransformNeedInput biriktirir; Encode bunu tüketir
+    std::atomic<int> evNeed { 0 };
+    std::atomic<int> evHave { 0 };
+    int outLogged = 0;
+    std::function<void(const std::string&)> log;
+    std::unordered_map<int, LARGE_INTEGER> fedAt;
+    std::mutex latMu;
+    std::vector<double> latMs;
+
+    ~Impl() {
+        Stop();
+        MfShutdownOnce();
+    }
+
+    /// MFT'i durdurur, sonra COM nesnelerini bırakır.
+    void Stop() {
+        const bool wasRunning = running.exchange(false);
+        cv.notify_all();                    // kredi bekleyen Encode uyansın
+        if (wasRunning && mft) mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        ReleaseAll();
+    }
+
+    void ReleaseAll() {
+        for (int i = 0; i < kPool; ++i) {
+            if (outViews[i]) { outViews[i]->Release(); outViews[i] = nullptr; }
+            if (nv12[i]) { nv12[i]->Release(); nv12[i] = nullptr; }
+            if (vpTex[i]) { vpTex[i]->Release(); vpTex[i] = nullptr; }
+        }
+        if (codec) { codec->Release(); codec = nullptr; }
+        if (callback) { callback->Release(); callback = nullptr; }
+        if (gen) { gen->Release(); gen = nullptr; }
+        if (mft) {
+            mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            mft->Release();
+            mft = nullptr;
+        }
+        if (vp) { vp->Release(); vp = nullptr; }
+        if (vpe) { vpe->Release(); vpe = nullptr; }
+        if (vctx) { vctx->Release(); vctx = nullptr; }
+        if (vdev) { vdev->Release(); vdev = nullptr; }
+        if (ctx) { ctx->Release(); ctx = nullptr; }
+        if (dev) { dev->Release(); dev = nullptr; }
+    }
+
+    HRESULT ProcessOutputOnce() {
+        MFT_OUTPUT_DATA_BUFFER odb = {};
+        odb.dwStreamID = 0;                 // async MFT çıktı örneğini kendisi tahsis eder
+        ULONG status = 0;
+        const HRESULT hr = mft->ProcessOutput(0, 1, &odb, &status);
+        if (FAILED(hr)) {
+            // MF_E_TRANSFORM_NEED_MORE_INPUT hariç diğer hatalar: logla,release ve devam et
+            if (hr != MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                if (log && outLogged < 10) {
+                    ++outLogged;
+                    char diag[128];
+                    snprintf(diag, sizeof(diag), "ENC_PROCESS_OUTPUT_FAIL hr=0x%08X", static_cast<unsigned>(hr));
+                    log(diag);
+                }
+                // E_UNEXPECTED gibi hatalar için kısa bekleme yap
+                if (hr == E_UNEXPECTED || hr == E_FAIL) {
+                    Sleep(1);
+                }
+            }
+            if (odb.pSample) odb.pSample->Release();
+            if (odb.pEvents) odb.pEvents->Release();
+            // MF_E_TRANSFORM_NEED_MORE_INPUT hariç diğer hatalar için S_OK döndür
+            // ki PumpLoop döngüsü devam etsin (bir sonraki METransformHaveOutput'da yeniden dene)
+            return (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) ? hr : S_OK;
+        }
+        if (odb.pSample) {
+            IMFMediaBuffer* buf = nullptr;
+            if (SUCCEEDED(odb.pSample->GetBufferByIndex(0, &buf)) && buf) {
+                BYTE* d = nullptr;
+                DWORD len = 0;
+                if (SUCCEEDED(buf->Lock(&d, nullptr, &len)) && d && len > 0) {
+                    LONGLONG t = 0;
+                    odb.pSample->GetSampleTime(&t);
+                    if (log && outLogged < 10) {
+                        ++outLogged;
+                        DWORD nb = 0;
+                        odb.pSample->GetBufferCount(&nb);
+                        std::string nalList;
+                        for (const auto& n : Nals(d, len)) {
+                            char b[12];
+                            snprintf(b, sizeof(b), "%s%d", nalList.empty() ? "" : ",",
+                                     d[n.first] & 0x1F);
+                            nalList += b;
+                        }
+                        char diag[224];
+                        snprintf(diag, sizeof(diag),
+                                 "ENC_OUT #%d bufs=%u len=%u nals=%s pts=%lld evNeed=%d evHave=%d",
+                                 outLogged, static_cast<unsigned>(nb), static_cast<unsigned>(len),
+                                 nalList.empty() ? "-" : nalList.c_str(), static_cast<long long>(t),
+                                 evNeed.load(), evHave.load());
+                        log(diag);
+                    }
+                    const int idx = frameTick > 0 ? static_cast<int>(t / frameTick) : 0;
+                    const bool key = HasIdrNal(d, len);
+                    std::vector<uint8_t> au;
+                    ToAnnexB(d, len, au);
+                    LARGE_INTEGER at {};
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        ++produced;
+                        const auto it = fedAt.find(idx);
+                        if (it != fedAt.end()) { at = it->second; fedAt.erase(it); }
+                        cv.notify_all();
+                    }
+                    buf->Unlock();
+                    if (!au.empty() && running.load()) {
+                        if (at.QuadPart != 0) {
+                            std::lock_guard<std::mutex> lk(latMu);
+                            latMs.push_back(QpcMs(at, NowQpc()));
+                            if (latMs.size() > 4096)
+                                latMs.erase(latMs.begin(), latMs.begin() + 2048);
+                        }
+                        if (onOutput) onOutput(au.data(), au.size(), idx, key);
+                    }
+                }
+                buf->Release();
+            }
+            odb.pSample->Release();
+        }
+        if (odb.pEvents) odb.pEvents->Release();
+        return S_OK;
+    }
+
+    HRESULT CreateTextures() {
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = profile.width;
+        td.Height = profile.height;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_NV12;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        HRESULT hr = 0;
+        for (int i = 0; i < kPool; ++i) {
+            hr = dev->CreateTexture2D(&td, nullptr, &vpTex[i]);
+            if (FAILED(hr)) return hr;
+        }
+        // Siyah başlangıç: ilk karede hedef dikdörtgen dışındaki kenarlar boş kalmasın.
+        std::vector<uint8_t> zeros(static_cast<size_t>(profile.width) * profile.height * 3 / 2, 0);
+        D3D11_SUBRESOURCE_DATA sd = {};
+        sd.pSysMem = zeros.data();
+        sd.SysMemPitch = static_cast<UINT>(profile.width);
+        {
+            // VP hedefine bir kez Y=0 yaz: ilk frame'i tam yıkar.
+            D3D11_TEXTURE2D_DESC st = td;
+            st.Usage = D3D11_USAGE_STAGING;
+            st.BindFlags = 0;
+            st.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            ID3D11Texture2D* stage = nullptr;
+            hr = dev->CreateTexture2D(&st, &sd, &stage);
+            if (FAILED(hr)) return hr;
+            for (int i = 0; i < kPool; ++i) ctx->CopyResource(vpTex[i], stage);
+            stage->Release();
+        }
+        td.BindFlags = D3D11_BIND_VIDEO_ENCODER;    // kodlayıcı girdisi ayrı doku
+        for (int i = 0; i < kPool; ++i) {
+            hr = dev->CreateTexture2D(&td, nullptr, &nv12[i]);
+            if (FAILED(hr)) return hr;
+        }
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd = {};
+        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        for (int i = 0; i < kPool; ++i) {
+            hr = vdev->CreateVideoProcessorOutputView(vpTex[i], vpe, &ovd, &outViews[i]);
+            if (FAILED(hr)) return hr;
+        }
+        return S_OK;
+    }
+
+    HRESULT ConvertAndFeed(ID3D11Texture2D* bgra, int bw, int bh, int slot) {
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd = {};
+        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ID3D11VideoProcessorInputView* inView = nullptr;
+        HRESULT hr = vdev->CreateVideoProcessorInputView(bgra, vpe, &ivd, &inView);
+        if (FAILED(hr) || !inView) return FAILED(hr) ? hr : E_FAIL;
+
+        const RECT src { 0, 0, bw, bh };
+        // En-boy korumalı hedef dikdörtgen; köşeler çift (NV12 kromaya hizalı).
+        const double s = std::min(static_cast<double>(profile.width) / bw,
+                                  static_cast<double>(profile.height) / bh);
+        int dw = static_cast<int>(bw * s + 0.5);
+        int dh = static_cast<int>(bh * s + 0.5);
+        if (dw > profile.width) dw = profile.width;
+        if (dh > profile.height) dh = profile.height;
+        const int x = (profile.width - dw) & ~1;
+        const int y = (profile.height - dh) & ~1;
+        const RECT dst { x, y, x + dw, y + dh };
+
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE cs = {};
+        cs.Usage = 0;
+        cs.RGB_Range = 0;               // WGC kaynağı tam aralık RGB
+        cs.YCbCr_Matrix = 1;            // BT.709
+        cs.Nominal_Range = 1;           // çıkış 16-235 sınırlı (çözücü varsayımıyla eşleşir)
+        vctx->VideoProcessorSetStreamColorSpace(vp, 0, &cs);
+        vctx->VideoProcessorSetStreamFrameFormat(vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+        vctx->VideoProcessorSetStreamSourceRect(vp, 0, TRUE, &src);
+        vctx->VideoProcessorSetStreamDestRect(vp, 0, TRUE, &dst);
+        vctx->VideoProcessorSetOutputColorSpace(vp, &cs);
+        const RECT whole { 0, 0, profile.width, profile.height };
+        vctx->VideoProcessorSetOutputTargetRect(vp, TRUE, &whole);
+
+        D3D11_VIDEO_PROCESSOR_STREAM st = {};
+        st.Enable = TRUE;
+        // OutputIndex stereo işlem içindir; monoskopik çıktıda 0 olmak ZORUNDA. Kare
+        // numarası verilince ilk kare geçiyor, sonrası E_INVALIDARG (0x80070057) dönüyordu
+        // (ölçüldü 31.10.2026: mediaProbe FED=1 encFail=59).
+        st.OutputIndex = 0;
+        st.InputFrameOrField = 0;         // progresif girdi: tek kare
+        st.pInputSurface = inView;
+        hr = vctx->VideoProcessorBlt(vp, outViews[slot], 0, 1, &st);
+        inView->Release();
+        if (FAILED(hr)) return hr;
+        ctx->CopyResource(nv12[slot], vpTex[slot]);
+        return S_OK;
+    }
+};
+
+// Olay pompasının async geri çağrısı. Impl TAMAMLANDIKTAN sonra tanımlanmalı: gövde
+// impl->gen/mu/ProcessOutputOnce'a dokunuyor, önce tanımlanınca MSVC "tanımsız Impl"
+// veriyor (ölçüldü 01.11.2026: C2027 + C2248).
+class H264Callback : public IMFAsyncCallback {
+public:
+    H264Encoder::Impl* impl = nullptr;
+    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** pp) override {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFAsyncCallback)) {
+            *pp = this; return S_OK;
+        }
+        *pp = nullptr; return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE GetParameters(DWORD*, DWORD*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult* ar) override {
+        IMFMediaEvent* ev = nullptr;
+        MediaEventType mt = MEUnknown;
+        if (impl->gen && SUCCEEDED(impl->gen->EndGetEvent(ar, &ev)) && ev) {
+            ev->GetType(&mt);
+            ev->Release();
+        }
+        if (impl->gen) impl->gen->BeginGetEvent(this, nullptr);
+        if (mt == METransformNeedInput) {
+            std::lock_guard<std::mutex> lk(impl->mu);
+            ++impl->needCredits;
+        } else if (mt == METransformHaveOutput) {
+            int guard = 0;
+            while (impl->running.load() && guard++ < 64) {
+                const HRESULT hr = impl->ProcessOutputOnce();
+                if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) continue;
+                if (FAILED(hr)) break;
+            }
+        }
+        return S_OK;
+    }
+};
+
+std::vector<std::wstring> H264Encoder::EnumerateHardware() {
+    std::vector<std::wstring> names;
+    if (!MfStartupOnce()) return names;
+    MFT_REGISTER_TYPE_INFO inInfo = { MFMediaType_Video, MFVideoFormat_NV12 };
+    MFT_REGISTER_TYPE_INFO outInfo = { MFMediaType_Video, MFVideoFormat_H264 };
+    IMFActivate** acts = nullptr;
+    UINT32 count = 0;
+    const HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
+                                 MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE |
+                                 MFT_ENUM_FLAG_SORTANDFILTER,
+                                 &inInfo, &outInfo, &acts, &count);
+    if (SUCCEEDED(hr) && acts) {
+        for (UINT32 i = 0; i < count; ++i) {
+            WCHAR buf[256] = { 0 };
+            if (SUCCEEDED(acts[i]->GetString(MFT_FRIENDLY_NAME_Attribute, buf, 256, nullptr)))
+                names.push_back(buf);
+            acts[i]->Release();
+        }
+        CoTaskMemFree(acts);
+    }
+    MfShutdownOnce();
+    return names;
+}
+
+H264Encoder::H264Encoder() = default;
+H264Encoder::~H264Encoder() = default;
+
+void H264Encoder::SetLog(std::function<void(const std::string&)> log) {
+    log_ = std::move(log);
+    if (impl_) impl_->log = log_;
+}
+
+bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn onOutput,
+                       std::string* err) {
+    if (!MfStartupOnce()) {
+        if (err) *err = "MFStartup";
+        return false;
+    }
+    impl_ = std::make_unique<Impl>();
+    impl_->profile = profile;
+    impl_->onOutput = std::move(onOutput);
+    impl_->log = log_;
+    impl_->frameTick = FrameTick(profile.fps);
+
+    dev->AddRef();
+    impl_->dev = dev;
+    dev->GetImmediateContext(&impl_->ctx);
+    impl_->vdev = Qi<ID3D11VideoDevice>(dev);
+    // ID3D11VideoContext aygıttan DEĞİL aygıt bağlamından sorulur (ölçüldü 31.10.2026:
+    // dev'den QI boş döndü, "D3D11 video arabirimleri yok" ile kodlayıcı hiç açılmadı).
+    impl_->vctx = impl_->ctx ? Qi<ID3D11VideoContext>(impl_->ctx) : nullptr;
+    if (!impl_->vdev || !impl_->vctx) {
+        if (err) {
+            *err = std::string("D3D11 video arabirimleri yok vdev=") + (impl_->vdev ? "1" : "0") +
+                   " vctx=" + (impl_->vctx ? "1" : "0") + " ctx=" + (impl_->ctx ? "1" : "0");
+        }
+        impl_->ReleaseAll();
+        return false;
+    }
+
+    // Donanım async kodlayıcıyı yokla ve etkinleştir.
+    MFT_REGISTER_TYPE_INFO inInfo = { MFMediaType_Video, MFVideoFormat_NV12 };
+    MFT_REGISTER_TYPE_INFO outInfo = { MFMediaType_Video, MFVideoFormat_H264 };
+    IMFActivate** acts = nullptr;
+    UINT32 count = 0;
+    HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
+                           MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE |
+                           MFT_ENUM_FLAG_SORTANDFILTER,
+                           &inInfo, &outInfo, &acts, &count);
+    if (FAILED(hr) || !acts || count == 0) {
+        if (err) *err = "async donanım H.264 kodlayıcı bulunamadı";
+        impl_->ReleaseAll();
+        return false;
+    }
+    IMFActivate* act = acts[0];
+    for (UINT32 i = 1; i < count; ++i) acts[i]->Release();   // ilk seçilir
+    // Kilit-açma mftAsyncProbe ölçümü: ActivateObject öncesi Activate deposunda dene.
+    IMFAttributes* pre = nullptr;
+    if (SUCCEEDED(act->QueryInterface(__uuidof(IMFAttributes), reinterpret_cast<void**>(&pre))) &&
+        pre) {
+        pre->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+        pre->Release();
+    }
+    hr = act->ActivateObject(__uuidof(IMFTransform), reinterpret_cast<void**>(&impl_->mft));
+    CoTaskMemFree(acts);
+    if (FAILED(hr) || !impl_->mft) {
+        if (err) *err = HrOf("ActivateObject", hr);
+        impl_->ReleaseAll();
+        return false;
+    }
+    // Belgelenmiş kilit-açma yolu: GetAttributes deposu üzerine yaz (probe aynı).
+    IMFAttributes* at = nullptr;
+    if (SUCCEEDED(impl_->mft->GetAttributes(&at)) && at) {
+        at->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+        at->Release();
+    }
+    ID3D11Multithread* mt2 = nullptr;
+    if (SUCCEEDED(impl_->ctx->QueryInterface(__uuidof(ID3D11Multithread),
+                                             reinterpret_cast<void**>(&mt2))) && mt2) {
+        mt2->SetMultithreadProtected(TRUE);
+        mt2->Release();
+    }
+    UINT token = 0;
+    IMFDXGIDeviceManager* mgr = nullptr;
+    hr = MFCreateDXGIDeviceManager(&token, &mgr);
+    if (FAILED(hr) || !mgr) {
+        if (err) *err = HrOf("D3D aygıt yöneticisi", hr);
+        impl_->ReleaseAll();
+        return false;
+    }
+    hr = mgr->ResetDevice(impl_->dev, token);
+    if (SUCCEEDED(hr)) {
+        hr = impl_->mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
+                                        reinterpret_cast<ULONG_PTR>(mgr));
+    }
+    mgr->Release();
+    if (FAILED(hr)) {
+        if (err) *err = HrOf("D3D aygıt yöneticisi", hr);
+        impl_->ReleaseAll();
+        return false;
+    }
+
+    // Video işlemcisi önce: havuz dokuları çıktı görünümünü vpe ile yaratır.
+    // İçerik tanımı `_In_` (zorunlu): nullptr ile E_INVALIDARG dönüyor. Alan listesi
+    // SDK 10.0.26100 d3d11.h:10539'dan ölçüldü (sıra: format, hız, genişlik, yükseklik,
+    // çıktı hızı, çıktı genişlik/yükseklik, usage).
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd = {};
+    cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    cd.InputFrameRate.Numerator = static_cast<UINT>(profile.fps);
+    cd.InputFrameRate.Denominator = 1;
+    cd.InputWidth = static_cast<UINT>(profile.width);
+    cd.InputHeight = static_cast<UINT>(profile.height);
+    cd.OutputFrameRate = cd.InputFrameRate;
+    cd.OutputWidth = cd.InputWidth;
+    cd.OutputHeight = cd.InputHeight;
+    hr = impl_->vdev->CreateVideoProcessorEnumerator(&cd, &impl_->vpe);
+    if (SUCCEEDED(hr) && impl_->vpe) {
+        hr = impl_->vdev->CreateVideoProcessor(impl_->vpe, 0, &impl_->vp);
+    }
+    if (FAILED(hr) || !impl_->vp) {
+        if (err) *err = HrOf("video işlemcisi", hr);
+        impl_->ReleaseAll();
+        return false;
+    }
+    hr = impl_->CreateTextures();
+    if (FAILED(hr)) {
+        if (err) *err = HrOf("NV12 havuzu", hr);
+        impl_->ReleaseAll();
+        return false;
+    }
+
+    // mftAsyncProbe kazananı: çıkış tipi, olay pompası, girdi tipi.
+    IMFMediaType* outType = nullptr;
+    if (FAILED(MakeType(&outType, true, profile))) {
+        if (err) *err = "çıkış medya tipi kurulamadı";
+        impl_->ReleaseAll();
+        return false;
+    }
+    hr = impl_->mft->SetOutputType(0, outType, 0);
+    outType->Release();
+    if (FAILED(hr)) {
+        if (err) *err = HrOf("SetOutputType", hr);
+        impl_->ReleaseAll();
+        return false;
+    }
+    hr = impl_->mft->QueryInterface(__uuidof(IMFMediaEventGenerator),
+                                    reinterpret_cast<void**>(&impl_->gen));
+    if (FAILED(hr) || !impl_->gen) {
+        if (err) *err = HrOf("olay üretecine erişilemedi", hr);
+        impl_->ReleaseAll();
+        return false;
+    }
+    impl_->running.store(true);
+    // Olaylar BeginGetEvent ile asenkron gelir (ayrı pompa iş parçacığı yok).
+
+    IMFMediaType* inType = nullptr;
+    if (FAILED(MakeType(&inType, false, profile))) {
+        if (err) *err = "girdi medya tipi kurulamadı";
+        impl_->Stop();
+        return false;
+    }
+    hr = impl_->mft->SetInputType(0, inType, 0);
+    inType->Release();
+    if (FAILED(hr)) {
+        if (err) *err = HrOf("SetInputType", hr);
+        impl_->Stop();
+        return false;
+    }
+    hr = impl_->mft->QueryInterface(__uuidof(ICodecAPI),
+                                    reinterpret_cast<void**>(&impl_->codec));
+    if (SUCCEEDED(hr) && impl_->codec) {
+        VARIANT v;
+        VariantInit(&v);
+        v.vt = VT_BOOL;
+        v.boolVal = VARIANT_TRUE;
+        impl_->codec->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+        VariantClear(&v);
+        VARIANT n;
+        VariantInit(&n);
+        n.vt = VT_UI4;
+        n.ulVal = 0;   // B kare yok (ADR-005)
+        impl_->codec->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &n);
+        VariantClear(&n);
+        VARIANT g;
+        VariantInit(&g);
+        g.vt = VT_UI4;
+        g.ulVal = profile.fps * 2;   // GOP 2 sn (Mac GOP ile aynı)
+        impl_->codec->SetValue(&CODECAPI_AVEncMPVGOPSize, &g);
+        VariantClear(&g);
+    }
+    impl_->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+    impl_->mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+    // Olay pompası: ilk BeginGetEvent'i kollar, geri çağrının kendisi sıradakini ister.
+    // Üye IMFAsyncCallback* olarak duruyor (H264Callback tanımı Impl'den sonra).
+    auto* cb = new H264Callback();
+    cb->impl = impl_.get();
+    impl_->callback = cb;
+    impl_->gen->BeginGetEvent(cb, nullptr);
+
+    return true;
+}
+
+bool H264Encoder::Encode(ID3D11Texture2D* bgra, int bgraWidth, int bgraHeight, int frameIndex,
+                         std::string* err) {
+    if (!impl_ || !impl_->running.load()) {
+        if (err) *err = "kodlayıcı kapalı";
+        return false;
+    }
+    // Hattan taşma: fed - produced < kPool-1 belirlenene dek bekle (slot döngü güvenci).
+    // Async MFT: ProcessInput yalnız METransformNeedInput kredisi ile yapılabilir.
+    {
+        std::unique_lock<std::mutex> lk(impl_->mu);
+        if (!impl_->cv.wait_for(lk, std::chrono::milliseconds(50), [&] {
+                return (impl_->fed - impl_->produced < Impl::kPool - 1) &&
+                       (impl_->needCredits > 0 || !impl_->running.load());
+            })) {
+            if (err) *err = "girdi havuzu tükendi veya kredi yok";
+            return false;
+        }
+        if (!impl_->running.load()) return false;
+        if (impl_->needCredits <= 0) {
+            if (err) *err = "ProcessInput kredisi yok (METransformNeedInput beklemedi)";
+            return false;
+        }
+        --impl_->needCredits;
+        ++impl_->fed;
+    }
+    const int slot = (impl_->fed - 1) % Impl::kPool;
+    const LARGE_INTEGER now = NowQpc();
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->fedAt[frameIndex] = now;
+    }
+    const HRESULT hr = impl_->ConvertAndFeed(bgra, bgraWidth, bgraHeight, slot);
+    if (FAILED(hr)) {
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            impl_->fedAt.erase(frameIndex);
+            --impl_->fed;
+            // Kodlayıcı ProcessInput reddettiyse kredi geri döner
+            ++impl_->needCredits;
+            impl_->cv.notify_all();
+        }
+        if (err) *err = HrOf("VideoProcessorBlt", hr);
+        return false;
+    }
+    IMFMediaBuffer* buf = nullptr;
+    HRESULT h = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), impl_->nv12[slot], 0,
+                                          FALSE, &buf);
+    if (FAILED(h) || !buf) {
+        if (err) *err = HrOf("DXGI yüzey örneği", h);
+        return false;
+    }
+    IMFSample* s = nullptr;
+    h = MFCreateSample(&s);
+    if (FAILED(h) || !s) {
+        buf->Release();
+        if (err) *err = HrOf("örnek oluşturulamadı", h);
+        return false;
+    }
+    s->AddBuffer(buf);
+    buf->Release();
+    s->SetSampleTime(static_cast<LONGLONG>(frameIndex) * impl_->frameTick);
+    s->SetSampleDuration(impl_->frameTick);
+    h = impl_->mft->ProcessInput(0, s, 0);
+    s->Release();
+    if (FAILED(h)) {
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            // ProcessInput başarısız oldu, kredi geri döner
+            ++impl_->needCredits;
+            impl_->cv.notify_all();
+        }
+        if (err) *err = HrOf("ProcessInput", h);
+        return false;
+    }
+    return true;
+}
+
+void H264Encoder::ForceKeyframe() {
+    if (!impl_ || !impl_->codec) return;
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_BOOL;
+    v.boolVal = VARIANT_TRUE;
+    impl_->codec->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
+    VariantClear(&v);
+}
+
+void H264Encoder::Stop() {
+    if (!impl_) return;
+    impl_->Stop();      // tek bırakma yolu: kredi bekleyen Encode'u uyandırır, flush eder
+}
+
+double H264Encoder::encodeP50Ms() const {
+    if (!impl_ || impl_->latMs.empty()) return 0;
+    std::vector<double> v = impl_->latMs;
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
+
+double H264Encoder::encodeP95Ms() const {
+    if (!impl_ || impl_->latMs.empty()) return 0;
+    std::vector<double> v = impl_->latMs;
+    std::sort(v.begin(), v.end());
+    const size_t i = static_cast<size_t>(v.size() * 0.95);
+    return v[i < v.size() ? i : v.size() - 1];
+}
+
+int H264Encoder::produced() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->produced;
+}
+
+}  // namespace atvm

@@ -1,0 +1,55 @@
+// PaneCast — Windows yayıncısı: Windows Graphics Capture pencere yakalama.
+//
+// Yakalama, MirrorSession'ın sağladığı D3D11 aygıtın ÜZERİNDE oluşturulur (ADR-003
+// pencere-özel yakalama; Mac'deki gibi tam ekranı yakalayıp kırpmıyoruz). Çözünürlük
+// kopyalama yoluyla sunulur: FrameArrived en son kareyi iç dokuya kopyalar, Latest()
+// da MirrorSession'ın hızlandırıcı iş parçacığından çağrıldığında onu yerine atar —
+// birkaç mikro saniyelik kilit ile; kodlama kilitleme zincirine girmez.
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <d3d11.h>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace atvm {
+
+/// Latest() tarafından döndürülen ödünç işaretçi: bir sonraki Latest/Stop çağrısına
+/// değin geçerli (ara zincir halka slotu o ana dek korunur).
+struct CapturedFrame {
+    ID3D11Texture2D* bgra = nullptr;
+    int width = 0;
+    int height = 0;
+    uint64_t seq = 0;
+};
+
+class ScreenCapture {
+public:
+    ScreenCapture();
+    ~ScreenCapture();
+    ScreenCapture(const ScreenCapture&) = delete;
+    ScreenCapture& operator=(const ScreenCapture&) = delete;
+
+    /// Pencere yakalama oturumu başlatır; aygıt, kodlayıcı ile paylaşılan aygıttır.
+    bool Start(HWND hwnd, ID3D11Device* dev, std::string* err);
+    /// Teşhis kaynağı (Mac `mirror --source synthetic` karşılığı): WGC ve pencere yok,
+    /// hazır BGRA kareler döner. Etkileşimli oturum gerektirmediği için SSH'tan ölçülür.
+    bool StartSynthetic(int width, int height, ID3D11Device* dev, std::string* err);
+    /// Kum havuzu oturumunu durdurur (bloklamaz).
+    void Stop();
+
+    /// En son yakalanan çerçevenin ödünç BGRA yüzeyi; seq: kare no (artmazsa yeni kare
+    /// gelmemiştir — MirrorSession aynı seq'i yeniden kodlar veya atlar).
+    bool Latest(CapturedFrame* out, std::string* err);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace atvm

@@ -1,0 +1,214 @@
+// PaneCast — Windows yayıncısı: yayın orkestrasyonu uygulaması.
+#include "MirrorSession.h"
+
+#include <d3d11.h>
+
+#include <algorithm>
+#include <chrono>
+#include <random>
+#include <thread>
+
+#include <dwmapi.h>
+
+#include "Net.h"
+
+namespace atvm {
+
+namespace {
+
+// Yayın boyutu pencereden türetilir (kullanıcıya çözünürlük sorulmaz): kutuya oranı
+// bozmadan sığan en büyük boyut (Mac VideoGeometry.encodeSize birebir profili).
+// Pencere yoksa (sentetik kaynak) kutu boyutu kaynak sayılır.
+EncodeProfile ProfileForWindow(HWND hwnd, const MirrorSettings& s) {
+    int pw = s.boxWidth;
+    int ph = s.boxHeight;
+    if (hwnd) {
+        RECT r = {};
+        HRESULT h = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r));
+        if (FAILED(h) || (r.right - r.left) < 1 || (r.bottom - r.top) < 1) {
+            GetWindowRect(hwnd, &r);
+        }
+        pw = r.right - r.left;
+        ph = r.bottom - r.top;
+    }
+    const Size sz = VideoGeometry::EncodeSize(pw, ph, s.boxWidth, s.boxHeight);
+    EncodeProfile p;
+    p.width = sz.width;
+    p.height = sz.height;
+    p.fps = s.fps;
+    p.bitrate = s.bitrate;
+    return p;
+}
+
+LARGE_INTEGER NowQpc() {
+    LARGE_INTEGER c { 0 };
+    QueryPerformanceCounter(&c);
+    return c;
+}
+
+double HostSeconds() {
+    static const LARGE_INTEGER f = [] {
+        LARGE_INTEGER q { 0 };
+        QueryPerformanceFrequency(&q);
+        return q;
+    }();
+    return static_cast<double>(NowQpc().QuadPart) / f.QuadPart;
+}
+
+}  // namespace
+
+MirrorSession::~MirrorSession() {
+    Stop();
+}
+
+void MirrorSession::OpenSocket(std::string* err) {
+    EnsureWinsock();
+    sock_ = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock_ == INVALID_SOCKET) {
+        if (err) *err = "UDP soket açılamadı";
+        return;
+    }
+    int buf = 1 << 21;   // 2 MB gönderiş havuzu: 12 Mbps anlık sıçramalar sıkışmasın
+    setsockopt(sock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&buf), sizeof(buf));
+    sockaddr_in dst = {};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(settings_.mediaPort);
+    if (InetPtonA(AF_INET, settings_.mediaHost.c_str(), &dst.sin_addr) != 1) {
+        CloseSocket();
+        if (err) *err = "medya hedefi çözülemedi: " + settings_.mediaHost;
+        return;
+    }
+    // connect ile arayüz sabitlenir; kalan paket NO sutunlu olarak yazılır.
+    if (connect(sock_, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) != 0) {
+        CloseSocket();
+        if (err) *err = "UDP bağlanamadı";
+    }
+}
+
+void MirrorSession::CloseSocket() {
+    if (sock_ != INVALID_SOCKET) {
+        closesocket(sock_);
+        sock_ = INVALID_SOCKET;
+    }
+}
+
+void MirrorSession::OnEncodedAccessUnit(const uint8_t* au, size_t len, int frameIndex, bool key) {
+    (void)frameIndex;
+    (void)key;
+    if (!sender_) return;
+    const size_t sent = sender_->SendAnnexB(au, len, HostSeconds());
+    if (sent > 0) {
+        rtpPackets_ = sender_->packetsSent();
+        rtpBytes_ = sender_->bytesSent();
+    }
+}
+
+bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std::string* err) {
+    settings_ = settings;
+    profile_ = ProfileForWindow(settings_.hwnd, settings_);
+    epoch_ = SessionEpoch::Now(HostSeconds());
+
+    OpenSocket(err);
+    if (sock_ == INVALID_SOCKET) return false;   // OpenSocket hata açıklamasını yazdı
+    std::random_device rd;
+    const uint32_t r = rd();
+    ssrc_ = r == 0 ? 1u : r;   // 0 yasak: alıcı ssrc=0'ı "test modu" sayıp ilk pakete kilitlenir
+    const sockaddr_in dst = [&] {
+        sockaddr_in d = {};
+        d.sin_family = AF_INET;
+        d.sin_port = htons(settings_.mediaPort);
+        InetPtonA(AF_INET, settings_.mediaHost.c_str(), &d.sin_addr);
+        return d;
+    }();
+    sender_ = std::make_unique<RtpVideoSender>(sock_, dst, ssrc_,
+                                               RtpVideoSender::kVideoPayloadType, epoch_);
+
+    std::string encErr;
+    auto onOut = [this](const uint8_t* au, size_t len, int idx, bool key) {
+        OnEncodedAccessUnit(au, len, idx, key);
+    };
+    if (!encoder_.Open(dev, profile_, std::move(onOut), &encErr)) {
+        if (settings_.onLog) settings_.onLog("kodlayıcı açılmadı: " + encErr);
+        error_ = encErr;
+        CloseSocket();
+        sender_.reset();
+        if (err) *err = encErr;
+        return false;
+    }
+    std::string capErr;
+    const bool capOk = settings_.synthetic
+                           ? capture_.StartSynthetic(profile_.width, profile_.height, dev, &capErr)
+                           : capture_.Start(settings_.hwnd, dev, &capErr);
+    if (!capOk) {
+        error_ = capErr;
+        if (settings_.onLog) settings_.onLog("yakalama açılmadı: " + capErr);
+        encoder_.Stop();
+        CloseSocket();
+        sender_.reset();
+        if (err) *err = capErr;
+        return false;
+    }
+    running_.store(true);
+    pace_ = std::thread([this] { PaceLoop(); });
+    if (settings_.onLog) {
+        settings_.onLog("yayın hattı hazır: " + settings_.mediaHost + ":" +
+                        std::to_string(settings_.mediaPort) + " @" +
+                        std::to_string(profile_.width) + "x" + std::to_string(profile_.height));
+    }
+    return true;
+}
+
+void MirrorSession::PaceLoop() {
+    // 60 Hz döngü: yakalamadan en son kareyi çek, kodla, RTP yollar.
+    // frameIndex monotordin PTS iskeleti (90 kHz damgası RtpVideoSender bunu türetir).
+    const auto tick = std::chrono::microseconds(1000000 / (settings_.fps > 0 ? settings_.fps : 60));
+    int frameIndex = 0;
+    uint64_t lastSeq = 0;
+    std::string loopErr;
+    auto nextTick = std::chrono::steady_clock::now();
+    while (running_.load()) {
+        CapturedFrame cf;
+        if (capture_.Latest(&cf, &loopErr)) {
+            if (cf.seq != lastSeq) {
+                lastSeq = cf.seq;
+                if (!encoder_.Encode(cf.bgra, cf.width, cf.height, frameIndex, &loopErr)) {
+                    if (running_.load() && settings_.onLog)
+                        settings_.onLog("kare kodlanamadı: " + loopErr);
+                } else {
+                    ++frameIndex;
+                }
+            }
+        } else if (!loopErr.empty() && running_.load() && settings_.onLog) {
+            settings_.onLog("yakalama yok: " + loopErr);
+            loopErr.clear();
+        }
+        nextTick += tick;
+        std::this_thread::sleep_until(nextTick);
+        if (std::chrono::steady_clock::now() - nextTick > tick) {
+            // yavaş kalındıysa en son noktaya sıçra (geri birikme olmasın)
+            nextTick = std::chrono::steady_clock::now();
+        }
+    }
+}
+
+void MirrorSession::RequestKeyframe() {
+    encoder_.ForceKeyframe();
+}
+
+void MirrorSession::Stop() {
+    if (running_.exchange(false)) {
+        if (pace_.joinable()) pace_.join();
+    }
+    capture_.Stop();      // ADR sırası: yakalama önce biter
+    encoder_.Stop();      // MFT flush + pompa durur
+    sender_.reset();      // RTP günlükleri bırakılır (soket hâlâ açılı)
+    CloseSocket();        // soket son
+}
+
+double MirrorSession::encodeP50Ms() const { return encoder_.encodeP50Ms(); }
+double MirrorSession::encodeP95Ms() const { return encoder_.encodeP95Ms(); }
+int MirrorSession::encodedFrames() const { return encoder_.produced(); }
+uint32_t MirrorSession::rtpPacketsSent() const { return rtpPackets_; }
+size_t MirrorSession::rtpBytesSent() const { return rtpBytes_; }
+
+}  // namespace atvm
