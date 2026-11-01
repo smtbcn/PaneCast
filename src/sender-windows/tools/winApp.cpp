@@ -139,6 +139,7 @@ struct Telemetry {
     double p95 = 0, capture = 0;
     std::string nicName;
     double nicLinkMbps = 0;
+    std::string nicDiag;      // ad bulunamazsa neden: tahmin yerine ölçüm
     long long frames = 0, bytes = 0, pkts = 0;
     int issues = 0;
 };
@@ -1101,56 +1102,92 @@ void Paint(float wd, float hd) {
 
 // ---------- arka plan işi: yoklama + ölçüm ----------
 void NicCounters(unsigned long long& in, unsigned long long& out, std::string* name,
-                 double* linkMbps) {
+                 double* linkMbps, std::string* diag) {
     in = out = 0;
     if (name) name->clear();
     if (linkMbps) *linkMbps = 0.0;
+    if (diag) diag->clear();
+
+    // VARSAYILAN ROTA arayüzü seçilir, "en çok trafiği olan" değil: ölçüldü, trafik
+    // sayacı sanal bir arayüzü (IfIndex 30) gösteriyordu ve o arayüz GetAdaptersAddresses
+    // listesinde yok → kart adı ve bağlantı hızı boş, yüzde paydası yanlış.
+    NET_LUID egress {};
+    bool haveEgress = false;
+    MIB_IPFORWARD_TABLE2* ft = nullptr;
+    if (GetIpForwardTable2(AF_INET, &ft) == NO_ERROR && ft) {
+        for (ULONG i = 0; i < ft->NumEntries; ++i) {
+            const MIB_IPFORWARD_ROW2& r = ft->Table[i];
+            if (r.DestinationPrefix.PrefixLength != 0) continue;
+            egress = r.InterfaceLuid;
+            haveEgress = true;
+            break;
+        }
+        FreeMibTable(ft);
+    }
+
     MIB_IF_TABLE2* tbl = nullptr;
     if (GetIfTable2(&tbl) != NO_ERROR || !tbl) return;
     unsigned long long bestIn = 0, bestOut = 0;
-    NET_LUID bestLuid {};
-    bool haveLuid = false;
+    unsigned long bestIndex = 0;
+    bool haveIndex = false;
     for (ULONG i = 0; i < tbl->NumEntries; ++i) {
         const MIB_IF_ROW2& r = tbl->Table[i];
-        if (r.Type != IF_TYPE_ETHERNET_CSMACD && r.Type != IF_TYPE_IEEE80211) continue;
-        if (r.InOctets + r.OutOctets == 0) continue;   // bağıl bağlantı filtresi yerine trafik
-        if (r.InOctets + r.OutOctets > bestIn + bestOut) {
-            bestIn = r.InOctets;
-            bestOut = r.OutOctets;
-            bestLuid = r.InterfaceLuid;
-            haveLuid = true;
-            bestLuid = r.InterfaceLuid;
+        const bool egressRow = haveEgress && r.InterfaceLuid.Value == egress.Value;
+        if (!egressRow) {
+            // Rota bulunamazsa eski sezgi yedek kalır: Ethernet/Wi-Fi ve trafiği olan.
+            if (haveEgress) continue;
+            if (r.Type != IF_TYPE_ETHERNET_CSMACD && r.Type != IF_TYPE_IEEE80211) continue;
+            if (r.InOctets + r.OutOctets == 0) continue;
+            if (r.InOctets + r.OutOctets <= bestIn + bestOut) continue;
         }
+        bestIn = r.InOctets;
+        bestOut = r.OutOctets;
+        bestIndex = r.InterfaceIndex;
+        haveIndex = true;
+        if (egressRow) break;                    // rota arayüzü kesindir, aramayı bitir
     }
     in = bestIn;
     out = bestOut;
     FreeMibTable(tbl);
-    // Ad ve bağlantı hızı MIB'de değil GetAdaptersAddresses'ta (LUID ile eşleşir):
-    // Mac kart kartında "↓0,2 ↑0,0 · en0" ve "Wi-Fi 300 Mbps" paydasını gösteriyor.
-    if (!haveLuid) return;
-    // İki geçiş: önce gereken boy sorulur. Tek geçişli çağrı tampon yetmeyince
-    // ERROR_BUFFER_OVERFLOW dönüyor ve ad/hız sessizce kayboluyordu (ölçüldü:
-    // "kart: ad=(boş) bağlantıMbps=0").
+    if (!haveIndex) {
+        if (diag) *diag = "rota/arayüz bulunamadı";
+        return;
+    }
+
+    // Ad ve bağlantı hızı GetAdaptersAddresses'tan gelir (IfIndex ile eşleşir):
+    // Mac kart kartında "↓0,2 ↑0,0 · en0" ve "Wi-Fi 300 Mbps" paydası gösteriliyor.
     unsigned long size = 0;
     const ULONG want = GetAdaptersAddresses(AF_UNSPEC,
                                             GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
                                             nullptr, nullptr, &size);
-    if (want != ERROR_SUCCESS && want != ERROR_BUFFER_OVERFLOW) return;
+    if (want != ERROR_SUCCESS && want != ERROR_BUFFER_OVERFLOW) {
+        if (diag) *diag = "boy kodu=" + std::to_string(want);
+        return;
+    }
     if (size == 0) size = 16384;
     std::vector<char> buf(size);
-    if (GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
-                             nullptr, reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()),
-                             &size) != ERROR_SUCCESS)
+    const ULONG got = GetAdaptersAddresses(AF_UNSPEC,
+                                           GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+                                           nullptr,
+                                           reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()),
+                                           &size);
+    if (got != ERROR_SUCCESS) {
+        if (diag) *diag = "kod=" + std::to_string(got);
         return;
+    }
+    int n = 0;
     for (auto* a = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buf.data()); a; a = a->Next) {
-        if (a->Luid.Value != bestLuid.Value) continue;
+        ++n;
+        if (a->IfIndex != bestIndex) continue;
         if (name) name->assign(Narrow(a->FriendlyName));
         if (linkMbps) {
             const unsigned long long rx = a->ReceiveLinkSpeed, tx = a->TransmitLinkSpeed;
             *linkMbps = static_cast<double>(std::max(rx, tx)) / 1e6;
         }
-        break;
+        return;
     }
+    if (diag) *diag = "aday=" + std::to_string(n) + " idx=" + std::to_string(bestIndex) +
+                      " eşleşme=yok";
 }
 
 /// İşçi iş parçacığının gövdesi. Dışındaki sarmalayıcı istisnayı adıyla yazar:
@@ -1198,7 +1235,7 @@ void WorkerBody() {
             g_prevBytes = static_cast<long long>(bytes);
             g_prevPkts = pkts;
             unsigned long long in = 0, out = 0;
-            NicCounters(in, out, &t.nicName, &t.nicLinkMbps);
+            NicCounters(in, out, &t.nicName, &t.nicLinkMbps, &t.nicDiag);
             t.nicDl = std::max(0.0, (in - g_prevIn) * 8.0 / dt / 1e6);
             t.nicUl = std::max(0.0, (out - g_prevOut) * 8.0 / dt / 1e6);
             g_prevIn = in;
@@ -1211,7 +1248,8 @@ void WorkerBody() {
             if (sig != seenNic) {
                 seenNic = sig;
                 Log("kart: ad=" + (t.nicName.empty() ? "(boş)" : t.nicName) +
-                    " bağlantıMbps=" + Num(t.nicLinkMbps, 0) + "\n");
+                    " bağlantıMbps=" + Num(t.nicLinkMbps, 0) +
+                    (t.nicDiag.empty() ? "" : " " + t.nicDiag) + "\n");
             }
             g_sp[0].push(t.fps);
             g_sp[1].push(t.mbps);
