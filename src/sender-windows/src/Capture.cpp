@@ -97,6 +97,7 @@ struct ScreenCapture::Impl {
     std::mutex mu;
     uint64_t seq = 0;      // mu altında artan kare no
     bool stopReq = false;
+    std::string firstErr;  // FrameArrived'daki ilk istisna: "kare gelmiyor" sessiz kalmasın
 
     ID3D11Texture2D* CreateSlot(int w, int h) {
         D3D11_TEXTURE2D_DESC td = {};
@@ -209,7 +210,14 @@ bool ScreenCapture::Start(HWND hwnd, ID3D11Device* dev, std::string* err) {
                     }
                     // Havuz tamponu çabuk serbest: kareyi derhâl kapat.
                     try { frame.Close(); } catch (...) {}
-                } catch (...) {}
+                } catch (winrt::hresult_error const& e) {
+                    std::lock_guard<std::mutex> lk(self->mu);
+                    if (self->firstErr.empty())
+                        self->firstErr = "kare havuzu: " + winrt::to_string(e.message());
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(self->mu);
+                    if (self->firstErr.empty()) self->firstErr = "kare havuzu: bilinmeyen istisna";
+                }
                 std::lock_guard<std::mutex> lk(self->mu);
                 ++self->seq;
             });
@@ -318,7 +326,7 @@ bool ScreenCapture::Latest(CapturedFrame* out, std::string* err) {
     {
         std::lock_guard<std::mutex> lk(self->mu);
         if (self->seq == 0) {
-            if (err) *err = "henüz çerçeve gelmedi";
+            if (err) *err = self->firstErr.empty() ? "henüz çerçeve gelmedi" : self->firstErr;
             return false;
         }
         // Rol döndürüşü: kodla ← hazır, hazır ← eski kodla (yazma slotuna dokunulmaz).

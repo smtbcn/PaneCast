@@ -251,16 +251,21 @@ void AddEvent(const std::string& s, int level = 0) {
     char hh[8];
     const SYSTEMTIME t = Now();
     snprintf(hh, sizeof(hh), "%02u:%02u", t.wHour, t.wMinute);
+    const std::string hhmm(hh);
+    bool fresh = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g.events.empty() && g.events.back().text == s) {
-            ++g.events.back().count;
+            ++g.events.back().count;              // Mac'in ×N gruplaması
         } else {
-            g.events.push_back({s, 1, hh, level});
+            g.events.push_back({s, 1, hhmm, level});
             if (g.events.size() > 400) g.events.erase(g.events.begin(), g.events.begin() + 100);
+            fresh = true;
         }
     }
-    Log(s + "\n");
+    // Dosyaya yalnız YENİ satır yazılır: tekrar eden olay 60 Hz'de akıyorsa log şişip
+    // arayüzü kilitliyordu (ölçüldü: "yakalama yok" satırları binlerce kez yazılmıştı).
+    if (fresh) Log(s + "\n");
     if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
 }
 

@@ -1,0 +1,37 @@
+// PaneCast — Windows sürüm kaynağı: ikon + VERSIONINFO (ÜRETİLMİŞ DOSYA — elle düzenleme).
+//
+// Üreten: scripts/gen-win-res.py, tek kaynak kökteki VERSION. AGENTS.md kuralı: sürüm
+// basılmadan Windows artefaktı "etiketli" sayılmaz — bu dosya o eksiği kapatır.
+#include <windows.h>
+
+#define IDI_PANECAST 101
+
+IDI_PANECAST ICON "PaneCast.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,2,13,0
+ PRODUCTVERSION 0,2,13,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "Pane Cast"
+            VALUE "FileDescription",  "Pane Cast Windows sender"
+            VALUE "FileVersion",      "0.2.13"
+            VALUE "InternalName",     "PaneCast"
+            VALUE "OriginalFilename", "PaneCast.exe"
+            VALUE "ProductName",      "Pane Cast"
+            VALUE "ProductVersion",   "0.2.13"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

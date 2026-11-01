@@ -54,6 +54,16 @@ $clArgs += @($Defines -split ' ' | Where-Object { $_ -ne '' })
 # `-File` ile virgülle geçen liste TEK dize olarak gelir (diziye ayrılmaz — ölçüldü); burada bölüyoruz.
 $files = @($Sources | ForEach-Object { $_ -split ',' } | Where-Object { $_ -ne '' })
 foreach ($s in $files) { $clArgs += (Join-Path $src ($s -replace '/', '\')) }
+# Sürüm kaynağı (ikon + VERSIONINFO) varsa derleyip bağla: res\<ad>.rc → res\<ad>.res.
+$rcSrc = Join-Path $src "res\$Name.rc"
+if (Test-Path $rcSrc) {
+    Push-Location (Split-Path $rcSrc -Parent)
+    $rcLog = & rc /nologo /fo "$Name.res" "$Name.rc" 2>&1
+    $rcRc = $LASTEXITCODE
+    Pop-Location
+    if ($rcRc -ne 0) { Write-Output 'SONUC=rc_basarisiz'; $rcLog | ForEach-Object { Write-Output $_ }; exit 4 }
+    $clArgs += (Join-Path $src "res\$Name.res")
+}
 $clArgs += @('/Fe:' + (Join-Path $out "$Name.exe"))
 $clArgs += '/link'
 $clArgs += $libs
