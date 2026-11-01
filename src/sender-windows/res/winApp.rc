@@ -3,14 +3,13 @@
 // Üreten: scripts/gen-win-res.py, tek kaynak kökteki VERSION. AGENTS.md kuralı: sürüm
 // basılmadan Windows artefaktı "etiketli" sayılmaz — bu dosya o eksiği kapatır.
 #include <windows.h>
-
-#define IDI_PANECAST 101
+#include "appRes.h"
 
 IDI_PANECAST ICON "PaneCast.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,2,13,0
- PRODUCTVERSION 0,2,13,0
+ FILEVERSION 0,2,14,0
+ PRODUCTVERSION 0,2,14,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -23,11 +22,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Pane Cast"
             VALUE "FileDescription",  "Pane Cast Windows sender"
-            VALUE "FileVersion",      "0.2.13"
+            VALUE "FileVersion",      "0.2.14"
             VALUE "InternalName",     "PaneCast"
             VALUE "OriginalFilename", "PaneCast.exe"
             VALUE "ProductName",      "Pane Cast"
-            VALUE "ProductVersion",   "0.2.13"
+            VALUE "ProductVersion",   "0.2.14"
         END
     END
     BLOCK "VarFileInfo"
