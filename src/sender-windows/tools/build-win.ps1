@@ -47,7 +47,11 @@ try { Remove-Item $exe -Force -ErrorAction Stop } catch {
 # /DNOMINMAX: windows.h'ın min/max makroları std::min({…})'yi parçalıyordu (ölçüldü
 # 31.10.2026: VideoGeometry.h'de C4002 + 'namespace' zinciri).
 $libs = $Libs -split ' '
-$clArgs = @('/nologo', '/std:c++17', '/EHsc', '/utf-8', '/W4', '/DNOMINMAX')
+# NTDDI_WIN10_CO (0x0A0000B4 = 21H2): C++/WinRT projeksiyonu WinRT üyelerini NTDDI'e göre
+# filtreliyor; varsayılan hedefte GraphicsCaptureAccess::GetStatus görünmüyordu (ölçüldü
+# 01.11.2026: C2039 'GetStatus' üye değil) ve ekran kaydı izin durumu sorulamıyordu.
+$clArgs = @('/nologo', '/std:c++17', '/EHsc', '/utf-8', '/W4', '/DNOMINMAX',
+            '/DWINVER=0x0A00', '/D_WIN32_WINNT=0x0A00', '/DNTDDI_VERSION=0x0A0000B4')
 # Sürüm tek kaynaktan (kökteki VERSION) gelir: arayüz ve VERSIONINFO aynı sayıyı taşısın
 # (AGENTS.md: sürüm etiketsiz artefakt üretilmiş sayılmaz).
 $clArgs += @($Defines -split ' ' | Where-Object { $_ -ne '' })

@@ -165,6 +165,10 @@ void MirrorSession::PaceLoop() {
     int frameIndex = 0;
     uint64_t lastSeq = 0;
     int idleTicks = 0;
+    CapturedFrame last;      // son bilinen kare: WGC/SCK yalnız DEĞİŞİMDE kare verir,
+                             // sabit pencerede kare gelmez → kodlayıcıya eski kareyi
+                             // tekrar beslemek zorunlu (ölçüldü: sabit cmd penceresinde
+                             // arrived=1, sonra hiç; TV anahtar kare alamıyordu).
     std::string loopErr;
     auto nextTick = std::chrono::steady_clock::now();
     while (running_.load()) {
@@ -172,16 +176,19 @@ void MirrorSession::PaceLoop() {
         if (capture_.Latest(&cf, &loopErr)) {
             if (cf.seq != lastSeq) {
                 lastSeq = cf.seq;
-                if (!encoder_.Encode(cf.bgra, cf.width, cf.height, frameIndex, &loopErr)) {
-                    if (running_.load() && settings_.onLog)
-                        settings_.onLog("kare kodlanamadı: " + loopErr);
-                } else {
-                    ++frameIndex;
-                }
+                last = std::move(cf);
             }
         } else if (!loopErr.empty() && running_.load() && settings_.onLog) {
             settings_.onLog("yakalama yok: " + loopErr);
             loopErr.clear();
+        }
+        if (last.bgra) {
+            if (!encoder_.Encode(last.bgra, last.width, last.height, frameIndex, &loopErr)) {
+                if (running_.load() && settings_.onLog)
+                    settings_.onLog("kare kodlanamadı: " + loopErr);
+            } else {
+                ++frameIndex;
+            }
         }
         // WGC hiç kare vermezse bu tek satır ayrımı verir: "arrived=0" → havuz geri
         // çağrısı hiç tetiklenmedi (oturum/izin), "arrived=N" → kare geliyor ama Latest
@@ -190,7 +197,8 @@ void MirrorSession::PaceLoop() {
         if (lastSeq == 0 && ++idleTicks == 90 && settings_.onLog) {
             settings_.onLog("yakalama kare üretmedi: arrived=" +
                             std::to_string(capture_.framesArrived()) + " err=" +
-                            (capture_.lastError().empty() ? "-" : capture_.lastError()));
+                            (capture_.lastError().empty() ? "-" : capture_.lastError()) +
+                            " " + capture_.diagnostics());
         }
         nextTick += tick;
         std::this_thread::sleep_until(nextTick);

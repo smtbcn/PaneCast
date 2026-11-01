@@ -29,6 +29,8 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <d3d11.h>
+#include <winrt/base.h>
+#include <winrt/Windows.Graphics.Capture.h>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -170,7 +172,16 @@ LRESULT CALLBACK CapSelfProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
-int CaptureSelfTest(double secs) {
+int CaptureSelfTest(double secs, bool otherWindow) {
+    // SDK'da GraphicsCaptureAccessKind yalnız Borderless/Programmatic sunuyor ve GetStatus
+    // yok (ölçüldü) — "izin reddedildi" hipotezi elendi. Bu deney kendi penceresini kurup
+    // yakalıyor: sıfır kare ise sorun bizim WGC kurulumumuzda, kare varsa hedef pencerede.
+    try {
+        printf("SESSION_SUPPORTED=%d\n",
+               winrt::Windows::Graphics::Capture::GraphicsCaptureSession::IsSupported() ? 1 : 0);
+    } catch (winrt::hresult_error const& e) {
+        printf("SESSION_SUPPORTED=0 hr=0x%08X\n", static_cast<unsigned>(e.code().value));
+    }
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = &CapSelfProc;
@@ -192,9 +203,31 @@ int CaptureSelfTest(double secs) {
 
     ID3D11Device* dev = OpenVideoDevice([](const std::string& s) { printf("LOG %s\n", s.c_str()); });
     if (!dev) { printf("DEVICE=0\n"); return 1; }
+
+    // `capother`: kendi penceremiz değil, oturumdaki EN BÜYÜK yabancı pencere. Ayrım için:
+    // kendi penceremiz kare veriyor (ölçüldü 119/119), kullanıcı seçimi Chrome vermiyordu.
+    HWND target = h;
+    std::string targetName = "kendi-pencere";
+    if (otherWindow) {
+        const DWORD selfPid = GetCurrentProcessId();
+        long long best = -1;
+        for (const WinItem& wi : ShareableWindows(h)) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(wi.hwnd, &pid);
+            if (pid == selfPid) continue;
+            RECT r {};
+            GetWindowRect(wi.hwnd, &r);
+            const long long area = 1LL * (r.right - r.left) * (r.bottom - r.top);
+            if (area > best) { best = area; target = wi.hwnd; targetName = wi.title; }
+        }
+        if (target == h) { printf("OTHER=0 liste boş\n"); dev->Release(); return 1; }
+    }
+    printf("TARGET=%s hwnd=%llu\n", targetName.c_str(),
+           static_cast<unsigned long long>(reinterpret_cast<ULONG_PTR>(target)));
+
     ScreenCapture cap;
     std::string err;
-    const bool ok = cap.Start(h, dev, &err);
+    const bool ok = cap.Start(target, dev, &err);
     printf("CAP_START=%d %s\n", ok ? 1 : 0, err.empty() ? "" : err.c_str());
     if (!ok) { dev->Release(); return 1; }
 
@@ -358,7 +391,8 @@ int main(int argc, char** argv) {
 
     if (cmd == "regtest") return RegisterProbe("ATVM-" + HostName());
     if (cmd == "list-windows") return ListWindows();
-    if (cmd == "capself") return CaptureSelfTest(argc > 2 ? atof(argv[2]) : 2.0);
+    if (cmd == "capself") return CaptureSelfTest(argc > 2 ? atof(argv[2]) : 2.0, false);
+    if (cmd == "capother") return CaptureSelfTest(argc > 2 ? atof(argv[2]) : 2.0, true);
 
     const std::string note = KeyStore::Prepare();
     if (!note.empty()) printf("MIGRATED=%s\n", note.c_str());

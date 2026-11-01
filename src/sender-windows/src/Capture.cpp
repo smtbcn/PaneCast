@@ -17,7 +17,10 @@
 
 #include <d3d11.h>
 #include <dxgi.h>
+#include <dwmapi.h>
 #include <unknwn.h>
+
+#include <cstdio>
 
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -98,6 +101,7 @@ struct ScreenCapture::Impl {
     uint64_t seq = 0;      // mu altında artan kare no
     bool stopReq = false;
     std::string firstErr;  // FrameArrived'daki ilk istisna: "kare gelmiyor" sessiz kalmasın
+    std::string diag;      // item/rect/iconic/cloaked — kare gelmeme sebeplerini ayırır
 
     ID3D11Texture2D* CreateSlot(int w, int h) {
         D3D11_TEXTURE2D_DESC td = {};
@@ -178,7 +182,25 @@ bool ScreenCapture::Start(HWND hwnd, ID3D11Device* dev, std::string* err) {
     try {
         impl_->dxDev = MakeDirect3DDevice(dev);
         impl_->item = ItemForWindow(hwnd);
-        impl_->pool = wgcap::Direct3D11CaptureFramePool::Create(
+        {   // Teşhis: kare gelmemesinin en olası sebebi küçültülmüş/ölçüsü bozuk pencere.
+            RECT wr {};
+            GetWindowRect(hwnd, &wr);
+            const wg::SizeInt32 sz = impl_->item.Size();
+            char b[192];
+            snprintf(b, sizeof(b),
+                     "item=%dx%d rect=%ldx%ld iconic=%d cloaked=%d", sz.Width, sz.Height,
+                     static_cast<long>(wr.right - wr.left), static_cast<long>(wr.bottom - wr.top),
+                     IsIconic(hwnd) ? 1 : 0, [&] {
+                         int c = 0;
+                         DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &c, sizeof(c));
+                         return c;
+                     }());
+            impl_->diag = b;
+        }
+        // CreateFreeThreaded: Create() FrameArrived'ı kurucu iş parçacığının MESAJ POMPASINA
+        // bağlar; yayın işçisi/pompa olmayan iş parçacığında kurulduğunda hiç kare
+        // gelmiyordu (ölçüldü: `arrived=0 err=-`, istisna yok).
+        impl_->pool = wgcap::Direct3D11CaptureFramePool::CreateFreeThreaded(
             impl_->dxDev, wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2,  // havuz tampon sayısı: SDK örneğiyle aynı
             impl_->item.Size());
@@ -313,6 +335,12 @@ std::string ScreenCapture::lastError() const {
     if (!impl_) return {};
     std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->firstErr;
+}
+
+std::string ScreenCapture::diagnostics() const {
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->diag;
 }
 
 bool ScreenCapture::Latest(CapturedFrame* out, std::string* err) {

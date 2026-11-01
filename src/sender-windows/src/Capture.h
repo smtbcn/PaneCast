@@ -41,6 +41,14 @@ struct CapturedFrame {
     CapturedFrame& operator=(const CapturedFrame&) = delete;
     CapturedFrame(CapturedFrame&& o) noexcept
         : bgra(o.bgra), width(o.width), height(o.height), seq(o.seq) { o.bgra = nullptr; }
+    CapturedFrame& operator=(CapturedFrame&& o) noexcept {
+        if (this != &o) {
+            if (bgra) bgra->Release();
+            bgra = o.bgra; width = o.width; height = o.height; seq = o.seq;
+            o.bgra = nullptr;
+        }
+        return *this;
+    }
 };
 
 class ScreenCapture {
@@ -67,6 +75,8 @@ public:
     uint64_t framesArrived() const;
     /// Havuz geri çağrısında yakalanan ilk istisnanın metni (boş = istisna yok).
     std::string lastError() const;
+    /// item/rect/iconic/cloaked özeti — "kare yok"un sebebini ayırmak için.
+    std::string diagnostics() const;
 
 private:
     struct Impl;
