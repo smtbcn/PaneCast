@@ -59,16 +59,24 @@ bool RowCenter(int kind, const char* titleSub, int* cx, int* cy) {
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0) all.append(buf, n);
     fclose(f);
     const std::string needle = "tur=" + std::to_string(kind) + " ";
-    size_t at = all.rfind(needle);
-    if (at == std::string::npos) return false;
-    const std::string tail = all.substr(at, 600);
-    int idx = -1, mx = 0, my = 0;
-    if (sscanf(tail.c_str(), "tur=%d nokta=%d merkez=%d,%d", &idx, &idx, &mx, &my) != 4)
-        return false;
-    if (titleSub && *titleSub && tail.find(titleSub) == std::string::npos) return false;
-    *cx = mx;
-    *cy = my;
-    return true;
+    // Son bloğu baştan değil SONDAN arayıp başlık süzgeciyle gez: yalnız son satıra
+    // bakmak, hedef listede son sırada değilse hiçbir şey bulamıyordu (ölçüldü).
+    size_t limit = all.size();
+    for (;;) {
+        const size_t at = all.rfind(needle, limit);
+        if (at == std::string::npos) return false;
+        const std::string tail = all.substr(at, 600);
+        int idx = -1, mx = 0, my = 0;
+        const bool parsed =
+            sscanf(tail.c_str(), "tur=%d nokta=%d merkez=%d,%d", &idx, &idx, &mx, &my) == 4;
+        if (parsed && (!titleSub || !*titleSub || tail.find(titleSub) != std::string::npos)) {
+            *cx = mx;
+            *cy = my;
+            return true;
+        }
+        if (at == 0) return false;
+        limit = at - 1;
+    }
 }
 
 }  // namespace

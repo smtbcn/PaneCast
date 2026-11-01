@@ -28,6 +28,7 @@
 #include "../src/Text.h"
 #include "../src/WindowList.h"
 
+#include <mmsystem.h>
 #include <windows.h>
 #include <dwmapi.h>
 #include <d3d11.h>
@@ -41,6 +42,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -439,6 +441,25 @@ int main(int argc, char** argv) {
                    p.systemSounds ? 1 : 0, p.muted ? 1 : 0,
                    strrchr(name, '\\') ? strrchr(name, '\\') + 1 : name);
         }
+        return 0;
+    }
+    if (cmd == "playtone") {
+        // Ölçüm kaynağı: bilinen bir WAV'ı bu süreçten çalar. Böylece susturmanın
+        // yakalama verisini kesip kesmediği dışarıdan gelen seslere muhtaç olmadan
+        // A/B edilabilir (Chrome'un o an çalmaması ölçümü anlamsız kılıyordu).
+        const std::string path = argc > 2 ? argv[2] : "";
+        const double secs = argc > 3 ? atof(argv[3]) : 20.0;
+        std::ifstream in(path, std::ios::binary);
+        if (!in) { printf("TON=açılmadı %s\n", path.c_str()); return 2; }
+        std::vector<char> data((std::istreambuf_iterator<char>(in)),
+                               std::istreambuf_iterator<char>());
+        PlaySoundA(data.data(), nullptr,
+                   SND_ASYNC | SND_MEMORY | SND_NODEFAULT);
+        printf("TON_PID=%u bayt=%zu sn=%.0f\n", GetCurrentProcessId(), data.size(), secs);
+        fflush(stdout);
+        Sleep(static_cast<DWORD>(secs * 1000));
+        PlaySoundA(nullptr, nullptr, 0);
+        printf("TON=bitti\n");
         return 0;
     }
     if (cmd == "unmute") {

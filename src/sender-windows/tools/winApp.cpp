@@ -187,8 +187,8 @@ int g_codec = -1;
 /// basar. Uzak ölçüm için: SSH Session 0'da oturumun ekranına dokunulamıyor (ölçüldü),
 /// böylece tek tıkla uçtan uca sonuç günlüğe düşüyor.
 bool g_autocast = false;
-/// Ölçüm düğmesi: yakalanan oturum bu bilgisayarda susturulsun mu (Mac muteLocally).
-bool g_muteLocal = false;
+/// Yerel susturma varsayılan açık (Mac paritesi); A/B için `--nomutelocal` ile kapanır.
+bool g_muteLocal = true;
 /// `--autofit GxY`: otomatik denemede hedef pencere tam çerçeve yerine bu boyuta taşınır.
 /// Mac ile eşit koşullu A/B için gerekli (aynı kodlama boyutu, aynı kare hızı).
 int g_autofitW = 0, g_autofitH = 0;
@@ -1768,7 +1768,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
                 }
             }
             if (_wcsicmp(av[i], L"--autocast") == 0) g_autocast = true;
-            if (_wcsicmp(av[i], L"--mutelocal") == 0) g_muteLocal = true;
+            if (_wcsicmp(av[i], L"--nomutelocal") == 0) g_muteLocal = false;
             if (i + 1 < argc && _wcsicmp(av[i], L"--shot") == 0) g_shotPath = av[i + 1];
             if (_wcsicmp(av[i], L"--shotlive") == 0) g_shotLive = true;
             if (_wcsicmp(av[i], L"--hits") == 0) g_dumpHits = true;

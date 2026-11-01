@@ -42,9 +42,12 @@ struct MirrorSettings {
     int codecCandidate = -1;
     /// Yalnız bu sürecin (ve çocuklarının) sesi yakalanır — ADR-007. 0 = ses kapalı.
     unsigned long audioPid = 0;
-    /// Yakalanan oturumları bu bilgisayarda susturur (Mac `muteLocally` karşılığı).
-    /// Ölçüm sonucuna göre açılır: susturma loopback verisini kesiyorsa TV sessiz kalır.
-    bool muteLocalAudio = false;
+    /// Yakalanan oturumları bu bilgisayarda susturur (Mac `muteLocally` karşılığı): ses
+    /// yalnız TV'den gelir. Ölçüldü: susturulmuş oturumun loopback'i SUSMUYOR (bilinen ton
+    /// kaynağında tepe 32304 → 25529, her iki vaka da dolu ses), yani yayın etkilenmez.
+    /// Varsayılan açık; süreç öldürülürse susturma oturumda kalabilir (Windows'ta tap
+    /// ölünce kendiliğinden açılmaz) — `winCore unmute <pid>` geri açar.
+    bool muteLocalAudio = true;
     std::function<void(const std::string&)> onLog;
 };
 
