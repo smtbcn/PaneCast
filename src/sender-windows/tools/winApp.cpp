@@ -1,29 +1,38 @@
-// PaneCast — Windows yayıncısı: arayüz penceresi (Mac Dashboard'ın Win32 karşılığı).
+// PaneCast — Windows yayıncısı: arayüz (Mac Dashboard'ın birebir karşılığı).
 //
-// Bu sürümde çalışan: TV listesi (UDP 7611 yoklama), pencere listesi ve seçimi, TCP 7610
-// dinleyici + `_atvm-sender._tcp` kaydı, canlı olay günlüğü, TR/EN, tek örnek kilidi.
-// Çalışmayan (gizlenmiyor): resume olayı TV'ye nedenli reddediliyor — kodlayıcının async
-// olay yolu henüz ölçülemedi (görev #14), bu yüzden yayını bağlı göstermek yalan olurdu.
+// Yerleşim Mac'in ölçülmüş sabitlerinden kopyalandı (Dashboard.swift `enum Grid`):
+// içerik 1180x760, başlık 46 px, pad 16, gap 16, maxContent 1240, sol kolon
+// (usable-16)*0,58, satır yükseklikleri 28/30/34, liste satırı 40, kutu 104, yarıçap 9.
+// Metinler elle yazılmadı: Strings.swift'den scripts/gen-strings-win.py üretiyor (StringsGen.h),
+// yani iki dilli katalog Mac ile aynı anahtar ve aynı değer.
 //
-// Çizim: kendi ince Direct2D + DirectWrite katmanımız (üçüncü taraf framework yok, ADR-001).
-// Renkler Mac'in koyu temasının çözülmüş karşılığı: kart = zemine %7 beyaz, ayıraç = ayraç.
+// Windows'ta OLMAYAN şey sahte gösterilmez: TV-ekranı modu (sanal ekran) ve modem yoklaması
+// bu sürümde yok — düğme solda/pasif, modem kartı "yoklama kapalı" durumunda. Yayın bugün
+// TV'nin bu bilgisayarı seçmesiyle başlıyor; Başlat düğmesi o dinleyiciyi kurar/kapatır.
 #include "../src/SenderServer.h"   // winsock2 → windows sırası bu başlıkla korunuyor
+#include "../src/Capture.h"
 #include "../src/Discover.h"
 #include "../src/Host.h"
 #include "../src/KeyStore.h"
 #include "../src/MirrorSession.h"
-#include "../src/Capture.h"
 #include "../src/Presence.h"
+#include "../src/StringsGen.h"
 #include "../src/Text.h"
 #include "../src/WindowList.h"
 
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <iphlpapi.h>
 #include <d2d1.h>
 #include <dwrite.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -31,12 +40,9 @@
 
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
-#pragma comment(lib, "user32.lib")
-#pragma comment(lib, "gdi32.lib")
-#pragma comment(lib, "dwmapi.lib")
-#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "shell32.lib")
 
-// Sürüm build-win.ps1'in eklediği /DPANCAST_VERSION'dan gelir; tek kaynak kökteki VERSION.
 #ifndef PANCAST_VERSION
 #define PANCAST_VERSION 0.0.0-dev
 #endif
@@ -48,47 +54,97 @@ using namespace atvm;
 
 namespace {
 
-constexpr float kMargin = 24.0f;
-constexpr int kWinW = 1120;
-constexpr int kWinH = 760;
+// ---------- Mac'in Grid sabitleri ----------
+constexpr float kPad = 16.f, kGap = 16.f, kMaxContent = 1240.f;
+constexpr float kHeaderH = 46.f, kToolbarH = 28.f, kSectionH = 16.f;
+constexpr float kListMinH = 170.f, kBand1H = 30.f, kBand2H = 34.f, kHintH = 34.f;
+constexpr float kTileH = 104.f, kChipH = 24.f, kRowWin = 40.f, kRowTv = 44.f;
+constexpr int kWinW = 1180, kWinH = 760;
 constexpr UINT kRefresh = WM_APP + 1;
 
+// ---------- palet (koyu = referans ekran görüntüsünden) ----------
+struct Palette {
+    D2D1_COLOR_F page, card, cardAlt, stroke, text, dim, faint, ok, warn, bad, accent, sel, led;
+    bool light;
+};
+int g_theme = 0;                  // 0 sistem, 1 açık, 2 koyu
+Palette P() {
+    // Ad `C` değildi: windows.h ortamında tek argümanlı çağrı C2064 veriyor (ölçüldü).
+    auto Col = [](int r, int g, int b, float a) {
+        return D2D1_COLOR_F{r / 255.f, g / 255.f, b / 255.f, a};
+    };
+    const float O = 1.f;
+    if (g_theme == 1) {   // açık
+        return {Col(0xF2, 0xF2, 0xF2, O), Col(0xFF, 0xFF, 0xFF, O), Col(0xE9, 0xE9, 0xE9, O),
+                Col(0x00, 0x00, 0x00, 0.12f), Col(0x1A, 0x1A, 0x1A, O), Col(0x55, 0x55, 0x55, O),
+                Col(0x8A, 0x8A, 0x8A, O), Col(0x24, 0x8A, 0x3B, O), Col(0xB2, 0x5E, 0x00, O),
+                Col(0xC0, 0x2A, 0x22, O), Col(0x0A, 0x64, 0xC8, O), Col(0x0A, 0x84, 0xFF, 0.18f),
+                Col(0xB9, 0xB9, 0xB9, O), true};
+    }
+    return {Col(0x26, 0x26, 0x28, O), Col(0x2E, 0x2E, 0x31, O), Col(0x29, 0x29, 0x2C, O),
+            Col(0x44, 0x44, 0x48, O), Col(0xF2, 0xF3, 0xF5, O), Col(0xA8, 0xAD, 0xB6, O),
+            Col(0x7E, 0x84, 0x8E, O), Col(0x34, 0xC7, 0x57, O), Col(0xFF, 0x9F, 0x0A, O),
+            Col(0xFF, 0x45, 0x3A, O), Col(0x0A, 0x84, 0xFF, O), Col(0x0A, 0x84, 0xFF, 0.22f),
+            Col(0x60, 0x66, 0x70, O), false};
+}
+
+// ---------- COM/D2D nesneleri ----------
 ID2D1Factory* g_d2d = nullptr;
 ID2D1RenderTarget* g_rt = nullptr;
-ID2D1HwndRenderTarget* g_hwndRt = nullptr;   // yalnız yeniden boyutlandırma için
+ID2D1HwndRenderTarget* g_hwndRt = nullptr;
 IDWriteFactory* g_dw = nullptr;
 ID2D1SolidColorBrush* g_brush = nullptr;
-IDWriteTextFormat* fTitle = nullptr;
-IDWriteTextFormat* fHead = nullptr;
-IDWriteTextFormat* fBody = nullptr;
-IDWriteTextFormat* fSmall = nullptr;
-IDWriteTextFormat* fRow = nullptr;      // tek satır, taşarsa üç nokta
-IDWriteTextFormat* fMono = nullptr;
+IDWriteTextFormat* fTitle = nullptr;    // 17 yarı kalın
+IDWriteTextFormat* fSb = nullptr;       // 13 yarı kalın
+IDWriteTextFormat* fMed = nullptr;      // 12 orta
+IDWriteTextFormat* fBody = nullptr;     // 12
+IDWriteTextFormat* fSmall = nullptr;    // 10, tek satır kırpma
+IDWriteTextFormat* fTiny = nullptr;     // 9,5 yarı kalın, kırpma
+IDWriteTextFormat* fBig = nullptr;      // 21 yarı kalın, eşit aralıklı rakam
+IDWriteTextFormat* fUnit = nullptr;     // 11 orta
+IDWriteTextFormat* fMono = nullptr;     // 10,5 eşit aralıklı
+IDWriteTextFormat* fWrap = nullptr;     // 11, iki satır sarma
 
-namespace t {
-const D2D1_COLOR_F page { 0x11 / 255.f, 0x13 / 255.f, 0x17 / 255.f, 1.f };
-const D2D1_COLOR_F card { 0x1E / 255.f, 0x21 / 255.f, 0x28 / 255.f, 1.f };
-const D2D1_COLOR_F stroke { 0x3A / 255.f, 0x3F / 255.f, 0x4A / 255.f, 1.f };
-const D2D1_COLOR_F text { 0xF2 / 255.f, 0xF3 / 255.f, 0xF5 / 255.f, 1.f };
-const D2D1_COLOR_F dim { 0x9A / 255.f, 0xA1 / 255.f, 0xAC / 255.f, 1.f };
-const D2D1_COLOR_F ok { 0x34 / 255.f, 0xC7 / 255.f, 0x57 / 255.f, 1.f };
-const D2D1_COLOR_F warn { 0xFF / 255.f, 0x9F / 255.f, 0x0A / 255.f, 1.f };
-const D2D1_COLOR_F bad { 0xFF / 255.f, 0x45 / 255.f, 0x3A / 255.f, 1.f };
-const D2D1_COLOR_F sel { 0x0A / 255.f, 0x84 / 255.f, 0xFF / 255.f, 0.22f };
-}  // namespace t
+// ---------- durum ----------
+struct EventRow {
+    std::string text;
+    int count = 1;
+    std::string hhmm;
+    int level = 0;   // 0 bilgi, 1 uyarı, 2 hata, 3 iyi
+};
+
+struct Spark {
+    std::deque<double> v;
+    void push(double x) {
+        v.push_back(x);
+        if (v.size() > 60) v.pop_front();
+    }
+};
+
+struct Telemetry {
+    double fps = 0, mbps = 0, latency = 0, packets = 0, nicDl = 0, nicUl = 0;
+    double p95 = 0, capture = 0;
+    long long frames = 0, bytes = 0, pkts = 0;
+    int issues = 0;
+};
 
 struct UiState {
     std::vector<TvReply> tvs;
     std::vector<WinItem> wins;
-    std::vector<std::string> events;
+    std::vector<EventRow> events;
+    std::string manualIp;
+    std::string search;
     int selWin = -1;
     int selTv = -1;
+    int profile = 0;              // 0 1080p60/12, 1 1080p30/8, 2 720p60/6
     bool listening = false;
     bool advertised = false;
     bool casting = false;
-    std::string castInfo;
     bool en = false;
-    std::string lastError;
+    bool showEvents = false;
+    bool modemProbe = false;
+    std::string castInfo, codec, hint;
+    Telemetry tel;
 };
 
 UiState g;
@@ -99,49 +155,61 @@ std::thread g_worker;
 SenderServer* g_srv = nullptr;
 MirrorSession g_mirror;
 ID3D11Device* g_dev = nullptr;
-/// `--synthetic`: pencere listesi olmayan bir oturumda (SSH = Session 0) yayın hattını
-/// pencere olmadan sınamak için; kullanıcı akışında pencere seçilir.
 bool g_synthetic = false;
+std::wstring g_shotPath;
+float g_scroll = 0.f, g_contentH = 0.f;
+int g_openPopup = 0;              // 0 yok, 1 profil, 2 tema, 3 dil
+int g_focus = 0;                  // 0 yok, 1 arama, 2 elle adres
+ULONGLONG g_focusTick = 0;
 
-// Boyama geçirdinde doldurulan tıklanabilir bölgeler: yerleşim hesabı bir kez yazılır,
-// vuruş denetimi aynı dikdörtgenleri kullanır (iki kopya sapmasın).
-enum HitKind { HIT_LANG, HIT_START, HIT_STOP, HIT_WINDOW, HIT_TV };
+// zincirleme ölçüm için önceki sayaçlar (işçi iş parçacığı yazar)
+long long g_prevFrames = 0, g_prevBytes = 0, g_prevPkts = 0;
+unsigned long long g_prevIn = 0, g_prevOut = 0;
+Spark g_sp[5];
+
 struct Hit {
     D2D1_RECT_F r;
-    HitKind kind;
+    int kind;
     int index;
+};
+enum {
+    H_NONE, H_MODE_WIN, H_MODE_TV, H_THEME, H_LANG, H_SEARCH, H_IP, H_REFRESH, H_ADD,
+    H_WINROW, H_TVROW, H_PROFILE, H_START, H_FIND, H_FORGET, H_EVENTS, H_EBACK, H_ECLEAR,
+    H_EOPEN, H_MODEM, H_POPUP_ITEM, H_SCROLLBAR
 };
 std::vector<Hit> g_hits;
 
-std::wstring W(const std::string& s);
-void Log(const std::string& line);
+// ---------- yardımcılar ----------
+std::wstring W(const std::string& s) { return Wide(s); }
+std::wstring W(const char* s) { return Wide(s); }
+std::string S(const std::wstring& s) { return Narrow(s); }
+std::string S(const char* s) { return std::string(s); }   // T() düz const char* döner
 
-void AddEvent(const std::string& s) {
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        g.events.push_back(s);
-        if (g.events.size() > 60) g.events.erase(g.events.begin(), g.events.begin() + 20);
+/// Türkçe büyük harf: 'i' → 'İ', 'ı' → 'I'. CharUpper/ towupper bunu yanlış yapar
+/// (Mac L10n.caps aynı kuralı koyuyor), bu yüzden elle çözülüyor.
+std::wstring Caps(const std::wstring& s, bool en) {
+    std::wstring o;
+    o.reserve(s.size());
+    for (wchar_t ch : s) {
+        if (!en && ch == L'i') { o.push_back(0x0130); continue; }      // i → İ
+        if (!en && ch == 0x0131) { o.push_back(L'I'); continue; }      // ı → I
+        if (!en && ch == 0x011F) { o.push_back(0x011E); continue; }    // ğ → Ğ
+        o.push_back(towupper(ch));
     }
-    if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
+    return o;
 }
 
-/// Başlatma hatası: %TEMP%\PaneCast-ui.log + kutu. SSH'tan (Session 0) koşarken ekran
-/// görünmediği için tek kalıcı tanık bu dosya; masaüstünde kullanıcı kutuyu görür.
-[[noreturn]] void Fail(const std::string& where, HRESULT hr) {
-    char line[256];
-    snprintf(line, sizeof(line), "%s hr=0x%08X\n", where.c_str(), static_cast<unsigned>(hr));
-    Log(line);
-    // Kutu yalnız görünebilir oturumda: Session 0'da (SSH) kimse kapatamaz, ölçümü kilitler
-    // (ölçüldü: iki test de görünmez modalyla takılı kald).
-    DWORD sid = 0;
-    ProcessIdToSessionId(GetCurrentProcessId(), &sid);
-    if (sid != 0)
-        MessageBoxW(nullptr, (L"Pane Cast başlatılamadı:\n" + W(line)).c_str(), L"Pane Cast",
-                    MB_OK | MB_ICONERROR);
-    ExitProcess(1);
+/// Metin dili: Paint tek iş parçacığında snapshot'tan doldurur, çizim yardıcıları buradan okur.
+bool g_themeEnCache = false;
+bool g_themeEn() { return g_themeEnCache; }
+
+std::string Tstr(TextKey k) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    return T(k, g.en);
 }
 
-/// Satırı %TEMP%\PaneCast-ui.log'e ekler: SSH'tan koşarken tek kalıcı tanık.
+std::wstring TT(TextKey k) { return W(T(k, g_themeEn())); }
+
 void Log(const std::string& line) {
     char path[MAX_PATH] = {};
     const DWORD n = GetTempPathA(MAX_PATH, path);
@@ -154,282 +222,717 @@ void Log(const std::string& line) {
     CloseHandle(f);
 }
 
+[[noreturn]] void Fail(const std::string& where, HRESULT hr) {
+    char line[256];
+    snprintf(line, sizeof(line), "%s hr=0x%08X\n", where.c_str(), static_cast<unsigned>(hr));
+    Log(line);
+    DWORD sid = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &sid);
+    if (sid != 0)
+        MessageBoxW(nullptr, (L"Pane Cast başlatılamadı:\n" + W(line)).c_str(), L"Pane Cast",
+                    MB_OK | MB_ICONERROR);
+    ExitProcess(1);
+}
+
+SYSTEMTIME Now() {
+    SYSTEMTIME st {};
+    GetLocalTime(&st);
+    return st;
+}
+
+void AddEvent(const std::string& s, int level = 0) {
+    char hh[8];
+    const SYSTEMTIME t = Now();
+    snprintf(hh, sizeof(hh), "%02u:%02u", t.wHour, t.wMinute);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g.events.empty() && g.events.back().text == s) {
+            ++g.events.back().count;
+        } else {
+            g.events.push_back({s, 1, hh, level});
+            if (g.events.size() > 400) g.events.erase(g.events.begin(), g.events.begin() + 100);
+        }
+    }
+    Log(s + "\n");
+    if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
+}
+
+// ---------- çizim ----------
 void SetBrush(const D2D1_COLOR_F& c) {
     if (!g_brush) g_rt->CreateSolidColorBrush(c, &g_brush);
     if (g_brush) g_brush->SetColor(c);
 }
 
-std::wstring W(const std::string& s) { return Wide(s); }
-
-void Line(const std::wstring& s, const D2D1_RECT_F& r, IDWriteTextFormat* fmt,
-          const D2D1_COLOR_F& c) {
-    if (s.empty() || !fmt) return;
-    SetBrush(c);
-    g_rt->DrawText(s.c_str(), static_cast<UINT32>(s.size()), fmt, &r, g_brush,
-                   D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-}
-
-void Line(const wchar_t* s, const D2D1_RECT_F& r, IDWriteTextFormat* fmt,
-          const D2D1_COLOR_F& c) {
-    Line(std::wstring(s), r, fmt, c);
-}
-
-// d2d1.h'nin C++ söz dizimi (geçerli referans) bir yardım yazımıdır: gerçek COM üyeleri
-// işaretçi ister ve adlar Rectangle ile biter (ölçüldü: C2039 'FillRoundedRect' üyesi değil;
-// d2d1.h:2543/2550).
 void FillRR(const D2D1_RECT_F& r, float rad) {
     const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, rad, rad);
     g_rt->FillRoundedRectangle(&rr, g_brush);
 }
 
-void StrokeRR(const D2D1_RECT_F& r, float rad) {
+void StrokeRR(const D2D1_RECT_F& r, float rad, float w = 1.f) {
     const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, rad, rad);
-    g_rt->DrawRoundedRectangle(&rr, g_brush, 1.f);
+    g_rt->DrawRoundedRectangle(&rr, g_brush, w);
 }
 
-void FillCard(const D2D1_RECT_F& r, bool stroke) {
-    SetBrush(t::card);
-    FillRR(r, 10.f);
-    if (stroke) {
-        SetBrush(t::stroke);
-        StrokeRR(r, 10.f);
+void Line(const std::wstring& s, D2D1_RECT_F r, IDWriteTextFormat* fmt, const D2D1_COLOR_F& c,
+          DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) {
+    if (s.empty() || !fmt) return;
+    if (fmt == fMed || fmt == fBody) r.top += 2;
+    SetBrush(c);
+    fmt->SetTextAlignment(align);
+    g_rt->DrawText(s.c_str(), static_cast<UINT32>(s.size()), fmt, &r, g_brush,
+                   D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+}
+
+void Line(const wchar_t* s, D2D1_RECT_F r, IDWriteTextFormat* fmt, const D2D1_COLOR_F& c,
+          DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING) {
+    Line(std::wstring(s), r, fmt, c, align);
+}
+
+D2D1_RECT_F Off(D2D1_RECT_F r, float dy) {
+    return {r.left, r.top + dy, r.right, r.bottom + dy};
+}
+
+void Panel(D2D1_RECT_F r, bool alt = false) {
+    SetBrush(alt ? P().cardAlt : P().card);
+    FillRR(r, 9.f);
+    SetBrush(P().stroke);
+    StrokeRR(r, 9.f);
+}
+
+void Led(D2D1_RECT_F r, const D2D1_COLOR_F& c) {
+    SetBrush(c);
+    const D2D1_POINT_2F ctr {(r.left + r.right) / 2.f, (r.top + r.bottom) / 2.f};
+    g_rt->FillEllipse({ctr.x, ctr.y, 4.f, 4.f}, g_brush);
+}
+
+float MeasureW(const std::wstring& s, IDWriteTextFormat* fmt) {
+    IDWriteTextLayout* l = nullptr;
+    if (FAILED(g_dw->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, 4000.f, 400.f,
+                                      &l)) || !l)
+        return 0.f;
+    DWRITE_TEXT_METRICS m {};
+    l->GetMetrics(&m);
+    const float w = m.widthIncludingTrailingWhitespace;
+    l->Release();
+    return w;
+}
+
+void Button(D2D1_RECT_F r, const std::wstring& label, int kind, const D2D1_COLOR_F& fill,
+            bool enabled = true, int index = 0) {
+    D2D1_COLOR_F fc = fill;
+    if (!enabled) fc = D2D1_COLOR_F {fill.r * 0.55f + 0.2f, fill.g * 0.55f + 0.2f,
+                                     fill.b * 0.55f + 0.2f, 1.f};
+    SetBrush(fc);
+    FillRR(r, 8.f);
+    SetBrush(P().stroke);
+    StrokeRR(r, 8.f);
+    D2D1_RECT_F t = r;
+    t.top += (r.bottom - r.top - 18.f) / 2.f;
+    t.left += 8;
+    t.right -= 8;
+    Line(label, t, fSb, enabled ? (P().light ? P().text : D2D1_COLOR_F {1, 1, 1, 1}) : P().faint,
+         DWRITE_TEXT_ALIGNMENT_CENTER);
+    if (enabled) g_hits.push_back({r, kind, index});
+}
+
+/// Etiket + değer + LED: Mac'in durum çipi (etiket yerelin büyük harfiyle basılır).
+void Chip(D2D1_RECT_F r, const std::wstring& key, const std::wstring& value,
+          const D2D1_COLOR_F& led) {
+    const std::wstring k = Caps(key, g_themeEn());
+    Panel(r);
+    D2D1_RECT_F kr {r.left + 10, r.top + 5, r.left + 10 + MeasureW(k, fTiny) + 6, r.bottom - 4};
+    Line(k, kr, fTiny, P().dim);
+    D2D1_RECT_F v {kr.right + 2, r.top + 3, r.right - 24, r.bottom - 3};
+    Line(value, v, fMed, P().text);
+    Led({r.right - 18, r.top + 8, r.right - 10, r.top + 16}, led);
+}
+
+/// Ölçü kutusu: başlık, büyük değer + birim, ayrıntı satırı, sparkline.
+void Tile(D2D1_RECT_F r, const std::wstring& title, const std::wstring& value,
+          const std::wstring& unit, const std::wstring& detail, const Spark& sp,
+          const D2D1_COLOR_F& line) {
+    Panel(r);
+    Line(Caps(title, g_themeEn()), {r.left + 10, r.top + 8, r.right - 10, r.top + 21}, fTiny,
+         P().dim);
+    const float vw = MeasureW(value, fBig);
+    Line(value, {r.left + 10, r.top + 24, r.left + 10 + vw + 2, r.top + 50}, fBig, P().text);
+    if (!unit.empty())
+        Line(unit, {r.left + 12 + vw, r.top + 33, r.right - 10, r.top + 47}, fUnit, P().dim);
+    Line(detail, {r.left + 10, r.top + 54, r.right - 10, r.top + 67}, fSmall, P().faint);
+    const D2D1_RECT_F gr {r.left + 10, r.top + 70, r.right - 10, r.bottom - 8};
+    if (gr.bottom - gr.top > 10.f) {
+        SetBrush(P().stroke);
+        g_rt->DrawLine({gr.left, (gr.top + gr.bottom) / 2.f}, {gr.right, (gr.top + gr.bottom) / 2.f},
+                       g_brush, 1.f);
+        if (sp.v.size() > 1) {
+            double lo = sp.v.front(), hi = lo;
+            for (double x : sp.v) { lo = std::min(lo, x); hi = std::max(hi, x); }
+            const double span = hi - lo < 1e-6 ? 1.0 : hi - lo;
+            const size_t n = sp.v.size();
+            SetBrush(line);
+            for (size_t i = 1; i < n; ++i) {
+                const float x0 = gr.left + (gr.right - gr.left) * (i - 1) / (float)(n - 1);
+                const float x1 = gr.left + (gr.right - gr.left) * i / (float)(n - 1);
+                const float y0 = gr.bottom - (gr.bottom - gr.top) * ((float)sp.v[i - 1] - lo) / span;
+                const float y1 = gr.bottom - (gr.bottom - gr.top) * ((float)sp.v[i] - lo) / span;
+                g_rt->DrawLine({x0, y0}, {x1, y1}, g_brush, 1.7f);
+            }
+        }
     }
 }
 
-/// Kart: zemin + ayıraç + başlık; iç alan başlık satırı düşülerek döner.
-D2D1_RECT_F Card(const wchar_t* title, const D2D1_RECT_F& r) {
-    FillCard(r, true);
-    Line(title, D2D1_RECT_F { r.left + 14, r.top + 10, r.right - 14, r.top + 34 }, fHead, t::dim);
-    return { r.left + 14, r.top + 42, r.right - 14, r.bottom - 12 };
-}
-
-void Selection(const D2D1_RECT_F& r) {
-    SetBrush(t::sel);
+/// Alan (arama / elle adres): çerçeve + yer tutucu + imleç.
+void Field(D2D1_RECT_F r, const std::wstring& text, const std::wstring& placeholder, int kind) {
+    SetBrush(P().light ? D2D1_COLOR_F {1, 1, 1, 1} : D2D1_COLOR_F {0, 0, 0, 0.22f});
     FillRR(r, 6.f);
-}
-
-void Button(const wchar_t* label, const D2D1_RECT_F& r, HitKind kind, const D2D1_COLOR_F& fill,
-            bool enabled) {
-    const D2D1_COLOR_F fc = enabled
-                                ? fill
-                                : D2D1_COLOR_F { fill.r * 0.45f, fill.g * 0.45f, fill.b * 0.45f,
-                                                 0.8f };
-    SetBrush(fc);
-    FillRR(r, 7.f);
-    D2D1_RECT_F txt = r;
-    txt.left += 10;
-    txt.right -= 10;
-    txt.top += 6;
-    Line(label, txt, fBody, enabled ? t::text : t::dim);
+    SetBrush(P().stroke);
+    StrokeRR(r, 6.f);
+    D2D1_RECT_F t {r.left + 8, r.top + 5, r.right - 8, r.bottom - 3};
+    if (text.empty()) Line(placeholder, t, fBody, P().faint);
+    else {
+        std::wstring shown = text;
+        Line(shown, t, fBody, P().text);
+        if (g_focus == kind) {
+            const float cw = MeasureW(shown, fBody);
+            SetBrush(P().text);
+            g_rt->FillRectangle({std::min(t.left + cw + 1, t.right - 1), r.top + 6,
+                                 std::min(t.left + cw + 3, t.right), r.bottom - 6},
+                                g_brush);
+        }
+    }
     g_hits.push_back({r, kind, 0});
 }
 
-void Chip(const wchar_t* name, const std::wstring& value, bool good, const D2D1_RECT_F& r) {
-    SetBrush(t::page);
-    FillRR(r, 5.f);
-    const float mid = r.left + (r.right - r.left) * 0.42f;
-    Line(name, D2D1_RECT_F { r.left + 8, r.top + 3, mid - 4, r.bottom - 2 }, fSmall, t::dim);
-    Line(value, D2D1_RECT_F { mid, r.top + 3, r.right - 8, r.bottom - 2 }, fSmall,
-         good ? t::ok : t::warn);
+/// Mac'in açılır düğme metni katalogda zaten önekiyle duruyor ("Tema · Sistem"),
+/// ikinci bir önek eklenmez (ölçüldü: "Tema · Tema · Sistem" çizilmişti).
+std::wstring ThemeLabel() {
+    return g_theme == 0 ? TT(TextKey::uiThemeSystem)
+           : g_theme == 1 ? TT(TextKey::uiThemeLight) : TT(TextKey::uiThemeDark);
 }
 
-/// Süreç yolundan yalnız ad (.exe düşük): satırda alan dar, tam yol gürültü.
-std::wstring ProcessName(const std::string& path) {
-    const size_t slash = path.find_last_of("\\/");
-    std::string name = (slash == std::string::npos) ? path : path.substr(slash + 1);
-    if (name.size() > 4 && name.compare(name.size() - 4, 4, ".exe") == 0)
-        name.erase(name.size() - 4);
-    return W(name);
+std::wstring LangLabel() {
+    return g.en ? TT(TextKey::uiLangEnglish) : TT(TextKey::uiLangTurkish);
+}
+
+// ---------- hesaplama ----------
+const char* kProfileNames[] = {"1080p60 (12 Mbps)", "1080p30 (8 Mbps)", "720p60 (6 Mbps)"};
+const int kProfileFps[] = {60, 30, 60};
+const int kProfileW[] = {1920, 1920, 1280};
+const int kProfileH[] = {1080, 1080, 720};
+const long long kProfileBps[] = {12000000, 8000000, 6000000};
+
+struct Layout {
+    float inset, usable, leftW, rightW, listH;
+    D2D1_RECT_F body;
+};
+
+Layout ComputeLayout(float wd, float hd) {
+    Layout L {};
+    L.inset = std::max(kPad, (wd - kMaxContent) / 2.f);
+    L.usable = std::max(360.f, wd - 2 * L.inset);
+    L.leftW = std::max(300.f, static_cast<float>(std::lround((L.usable - kGap) * 0.58f)));
+    L.rightW = std::max(230.f, L.usable - kGap - L.leftW);
+    const float fixed = 76.f + 142.f + kGap;            // Mac Grid.fixedH
+    L.listH = std::max(kListMinH, hd - kHeaderH - fixed - 260.f);
+    L.body = {0, kHeaderH, wd, hd};
+    return L;
+}
+
+float ContentHeight(const Layout& L, float hd) {
+    return kHeaderH + 16.f + kToolbarH + 10.f + kSectionH + 6.f + L.listH + 12.f + kBand1H + 8.f +
+           kBand2H + 12.f + kHintH + 14.f + kChipH + 12.f + kTileH + 16.f + 74.f + 12.f + 40.f +
+           24.f;
+}
+
+// ---------- boyama ----------
+void PaintHeader(float wd) {
+    Line(L"Pane Cast", {kPad, 10, kPad + 130, 36}, fTitle, P().text);
+    const float tw = MeasureW(L"Pane Cast", fTitle);
+    // mod denetimi: TV ekranı modu Windows'ta yok → ikinci dilim pasif
+    const std::wstring mWin = TT(TextKey::uiModeWindow), mTv = TT(TextKey::uiModeTvScreen);
+    const float segW = 32.f + MeasureW(mWin, fBody) + MeasureW(mTv, fBody);
+    const D2D1_RECT_F seg {kPad + tw + 22, 10, kPad + tw + 22 + segW, 36};
+    Panel(seg, true);
+    const float split = seg.left + 16.f + MeasureW(mWin, fBody);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        const bool tvMode = false;
+        D2D1_RECT_F a {seg.left + 2, seg.top + 2, split - 2, seg.bottom - 2};
+        D2D1_RECT_F b {split + 2, seg.top + 2, seg.right - 2, seg.bottom - 2};
+        if (!tvMode) {
+            SetBrush(P().stroke);
+            FillRR(a, 6.f);
+        }
+        Line(TT(TextKey::uiModeWindow), {a.left + 8, a.top + 3, a.right - 4, a.bottom}, fBody,
+             P().text);
+        Line(TT(TextKey::uiModeTvScreen), {b.left + 8, b.top + 3, b.right - 4, b.bottom}, fBody,
+             P().faint);
+        g_hits.push_back({a, H_MODE_WIN, 0});
+        g_hits.push_back({b, H_MODE_TV, 0});
+    }
+    // sağ yığın: tema, dil, durum rozeti
+    const D2D1_RECT_F pill {wd - kPad - 180, 12, wd - kPad, 36};
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        const bool running = g.casting;
+        SetBrush(running ? P().ok : P().bad);
+        FillRR(pill, 12.f);
+        const std::wstring s = running ? TT(TextKey::statusOnAir) : TT(TextKey::uiStatusReady);
+        Line(s, {pill.left + 8, pill.top + 4, pill.right - 8, pill.bottom}, fSb,
+             D2D1_COLOR_F {1, 1, 1, 1}, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    const D2D1_RECT_F lang {pill.left - 158, 10, pill.left - 8, 36};
+    const D2D1_RECT_F theme {lang.left - 158, 10, lang.left - 8, 36};
+    Button(theme, ThemeLabel(), H_THEME, P().cardAlt);
+    Button(lang, LangLabel(), H_LANG, P().cardAlt);
+}
+
+void PaintWindowList(const Layout& L, float dy, const UiState& snap) {
+    const D2D1_RECT_F box {L.inset, 0, L.inset + L.leftW, L.listH};
+    D2D1_RECT_F b = Off(box, dy);
+    Panel(b, true);
+    float y = b.top + 4;
+    std::string filt;
+    { filt = snap.search; }
+    int shown = 0;
+    for (size_t i = 0; i < snap.wins.size(); ++i) {
+        std::wstring title = W(snap.wins[i].title);
+        if (!filt.empty() && S(title).find(filt) == std::string::npos) continue;
+        if (y + kRowWin > b.bottom - 2) break;
+        const D2D1_RECT_F row {b.left + 4, y, b.right - 4, y + kRowWin - 4};
+        if (static_cast<int>(i) == snap.selWin) {
+            SetBrush(P().sel);
+            FillRR(row, 6.f);
+        }
+        SetBrush(P().light ? D2D1_COLOR_F {0, 0, 0, 0.08f} : D2D1_COLOR_F {1, 1, 1, 0.08f});
+        FillRR({row.left + 6, row.top + 8, row.left + 30, row.top + 32}, 5.f);
+        RECT rc {static_cast<LONG>(row.left), static_cast<LONG>(row.top),
+                 static_cast<LONG>(row.right), static_cast<LONG>(row.bottom)};
+        Line(title, {row.left + 38, row.top + 4, row.right - 8, row.top + 21}, fMed, P().text);
+        RECT wr {};
+        if (GetWindowRect(snap.wins[i].hwnd, &wr)) {
+            const std::wstring dim = std::to_wstring(wr.right - wr.left) + L"x" +
+                                     std::to_wstring(wr.bottom - wr.top);
+            Line(dim, {row.left + 38, row.top + 21, row.right - 8, row.bottom}, fSmall,
+                 static_cast<int>(i) == snap.selWin ? P().accent : P().faint);
+        }
+        g_hits.push_back({row, H_WINROW, static_cast<int>(i)});
+        y += kRowWin;
+        ++shown;
+    }
+    if (shown == 0)
+        Line(TT(TextKey::hintNoWindow), {b.left + 12, b.top + 12, b.right - 12, b.top + 32}, fBody,
+             P().faint);
+}
+
+void PaintTvList(const Layout& L, float dy, const UiState& snap) {
+    const float x0 = L.inset + L.leftW + kGap;
+    D2D1_RECT_F b = Off({x0, 0, x0 + L.rightW, L.listH}, dy);
+    Panel(b, true);
+    float y = b.top + 4;
+    if (snap.tvs.empty()) {
+        Line(TT(TextKey::hintNoTv), {b.left + 12, b.top + 12, b.right - 12, b.top + 32}, fBody,
+             P().faint);
+        return;
+    }
+    for (size_t i = 0; i < snap.tvs.size() && y + kRowTv < b.bottom - 2; ++i, y += kRowTv) {
+        const D2D1_RECT_F row {b.left + 4, y, b.right - 4, y + kRowTv - 4};
+        if (static_cast<int>(i) == snap.selTv) {
+            SetBrush(P().sel);
+            FillRR(row, 6.f);
+        }
+        const bool paired = snap.tvs[i].paired || KeyStore::IsPaired(snap.tvs[i].host);
+        std::wstring primary = (paired ? L"✓ " : L"○ ") + W(snap.tvs[i].name);
+        Line(primary, {row.left + 10, row.top + 4, row.right - 8, row.top + 21}, fMed, P().text);
+        std::wstring second = W(snap.tvs[i].host + ":" + std::to_string(snap.tvs[i].controlPort));
+        second += paired ? TT(TextKey::cellOnline) : TT(TextKey::cellUnpairedLine);
+        Line(second, {row.left + 10, row.top + 22, row.right - 8, row.bottom}, fSmall,
+             paired ? P().ok : P().bad);
+        g_hits.push_back({row, H_TVROW, static_cast<int>(i)});
+    }
+}
+
+void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
+    const float dy = -g_scroll + kHeaderH + 16.f;
+    g_hits.reserve(64);
+
+    // ---- araç satırı: arama + yenile | elle adres + ekle
+    {
+        const D2D1_RECT_F search {L.inset, dy, L.inset + L.leftW - 96, dy + kToolbarH};
+        Field(search, W(snap.search), TT(TextKey::uiSearchPlaceholder), H_SEARCH);
+        Button({search.right + 8, dy, L.inset + L.leftW, dy + kToolbarH}, TT(TextKey::uiBtnRefresh),
+               H_REFRESH, P().cardAlt);
+        const float x0 = L.inset + L.leftW + kGap;
+        const D2D1_RECT_F ip {x0, dy, x0 + L.rightW - 100, dy + kToolbarH};
+        Field(ip, W(snap.manualIp), TT(TextKey::uiManualIp), H_IP);
+        Button({ip.right + 8, dy, x0 + L.rightW, dy + kToolbarH}, TT(TextKey::uiBtnAdd), H_ADD,
+               P().cardAlt);
+    }
+    // ---- bölüm etiketleri
+    {
+        const float sy = dy + kToolbarH + 10.f;
+        Line(TT(TextKey::uiSectionWindows), {L.inset, sy, L.inset + L.leftW, sy + kSectionH}, fTiny,
+             P().dim);
+        std::wstring tvs = TT(TextKey::uiSectionTv);
+        Line(tvs, {L.inset + L.leftW + kGap, sy, wd - kPad, sy + kSectionH}, fTiny, P().dim);
+    }
+    PaintWindowList(L, dy + kToolbarH + 10.f + kSectionH + 6.f, snap);
+    PaintTvList(L, dy + kToolbarH + 10.f + kSectionH + 6.f, snap);
+
+    // ---- bant satırları
+    const float bandY = dy + kToolbarH + 10.f + kSectionH + 6.f + L.listH + 12.f;
+    {
+        const D2D1_RECT_F prof {L.inset, bandY, L.inset + std::min(220.f, L.leftW),
+                                bandY + kBand1H};
+        Button(prof, W(kProfileNames[snap.profile]), H_PROFILE, P().cardAlt);
+        const float x0 = L.inset + L.leftW + kGap;
+        Button({x0, bandY, x0 + L.rightW, bandY + kBand1H}, TT(TextKey::uiBtnFindTv), H_FIND,
+               P().cardAlt);
+        const std::wstring go = snap.casting ? TT(TextKey::uiBtnStop) : TT(TextKey::uiBtnStart);
+        Button({L.inset, bandY + kBand1H + 8.f, L.inset + L.leftW, bandY + kBand1H + 8.f + kBand2H},
+               go, H_START, snap.casting ? P().bad : P().ok);
+        Button({x0, bandY + kBand1H + 8.f, x0 + L.rightW, bandY + kBand1H + 8.f + kBand2H},
+               TT(TextKey::uiBtnForget), H_FORGET, P().cardAlt);
+    }
+    // ---- ipucu satırı
+    {
+        const float hy = bandY + kBand1H + 8.f + kBand2H + 12.f;
+        Line(W(snap.hint), {L.inset, hy, wd - kPad, hy + kHintH}, fBody, P().dim);
+        const float cy = hy + kHintH + 14.f;
+        const std::wstring k1 = TT(TextKey::chipSource), k2 = TT(TextKey::chipTarget),
+                             k3 = TT(TextKey::chipChannel), k4 = TT(TextKey::chipDiscovery);
+        std::wstring v1 = snap.selWin >= 0 && snap.selWin < static_cast<int>(snap.wins.size())
+                              ? W(snap.wins[snap.selWin].title)
+                              : TT(TextKey::chipSourceNoWindow);
+        std::wstring v2 = snap.selTv >= 0 && snap.selTv < static_cast<int>(snap.tvs.size())
+                              ? W(snap.tvs[snap.selTv].name + " · " + snap.tvs[snap.selTv].host)
+                              : TT(TextKey::chipTargetNoAddress);
+        std::wstring v3 = W(std::string(kProfileNames[snap.profile]) + " · " +
+                            S(T(snap.casting ? TextKey::chipChannelOnAir : TextKey::chipChannelIdle,
+                                snap.en)));
+        long long pairedCnt = 0;
+        for (const auto& t : snap.tvs) if (t.paired) ++pairedCnt;
+        std::wstring v4 = std::to_wstring(snap.tvs.size()) + L" TV · " + std::to_wstring(pairedCnt) +
+                          L" eşleşmiş";
+        float cx = L.inset;
+        // Genişlik, ÇİPİN ÇİZDİĞİ büyük harfli etikete göre ölçülür: ham haliyle ölçülünce
+        // değer geç başlıyor ve kırpılıyordu (ölçüldü: "pencere seçil…", "bo…").
+        auto chipW = [&](const std::wstring& k, const std::wstring& v) {
+            return 10.f + MeasureW(Caps(k, g_themeEn()), fTiny) + 6 + MeasureW(v, fMed) + 30;
+        };
+        const float cw[4] = {chipW(k1, v1), chipW(k2, v2), chipW(k3, v3), chipW(k4, v4)};
+        Chip({cx, cy, cx + std::min(420.f, std::max(90.f, cw[0])), cy + kChipH}, k1, v1,
+             snap.selWin >= 0 ? P().ok : P().warn);
+        cx += cw[0] + 8;
+        Chip({cx, cy, cx + std::min(420.f, std::max(90.f, cw[1])), cy + kChipH}, k2, v2,
+             snap.selTv >= 0 ? P().ok : P().warn);
+        cx += cw[1] + 8;
+        Chip({cx, cy, cx + std::min(420.f, std::max(90.f, cw[2])), cy + kChipH}, k3, v3,
+             snap.casting ? P().ok : P().led);
+        cx += cw[2] + 8;
+        Chip({cx, cy, cx + std::min(420.f, std::max(90.f, cw[3])), cy + kChipH}, k4, v4,
+             snap.tvs.empty() ? P().led : P().ok);
+        // ---- ölçü kutuları
+        const float ty = cy + kChipH + 12.f;
+        const int cols = L.usable < 620 ? 2 : L.usable < 820 ? 3 : 5;
+        const float tw = (L.usable - kGap * (cols - 1)) / cols;
+        const Telemetry& t = snap.tel;
+        const bool live = snap.casting;
+        auto tile = [&](int i, const std::wstring& title, const std::wstring& val,
+                        const std::wstring& unit, const std::wstring& det,
+                        const D2D1_COLOR_F& col) {
+            Tile({L.inset + i * (tw + kGap), ty, L.inset + i * (tw + kGap) + tw, ty + kTileH},
+                 title, live ? val : L"—", live ? unit : L"",
+                 live ? det : TT(TextKey::tileNoBroadcast), g_sp[i], col);
+        };
+        char b[64];
+        snprintf(b, sizeof(b), "%.0f", t.fps);
+        tile(0, TT(TextKey::tileFps), W(b), L"fps", TT(TextKey::tileFpsHint), P().accent);
+        snprintf(b, sizeof(b), "%.1f", t.mbps);
+        tile(1, TT(TextKey::tileBitrate), W(b), L"Mbps", TT(TextKey::tileBitrateHint), P().ok);
+        snprintf(b, sizeof(b), "%.1f", t.latency);
+        tile(2, TT(TextKey::tileLatency), W(b), L"ms", TT(TextKey::tileLatencyHint), P().warn);
+        snprintf(b, sizeof(b), "%llu", static_cast<unsigned long long>(t.pkts));
+        tile(3, TT(TextKey::tilePackets), W(b), L"RTP", TT(TextKey::tilePacketsHint), P().accent);
+        tile(4, TT(TextKey::tileHealth), live && t.issues == 0 ? TT(TextKey::tileHealthOk)
+                                                               : TT(TextKey::tileHealthIssues),
+             L"", TT(TextKey::tileHealthHint), P().ok);
+        // ---- ağ şeridi
+        const float ny = ty + kTileH + 16.f;
+        const float nw = (L.usable - 2 * kGap) / 3.f;
+        auto netCard = [&](int i, const std::wstring& title, const std::wstring& val,
+                           const std::wstring& unit, const std::wstring& sub) {
+            const D2D1_RECT_F r {L.inset + i * (nw + kGap), ny,
+                                 L.inset + i * (nw + kGap) + nw, ny + 74.f};
+            Panel(r, true);
+            Line(Caps(title, g_themeEn()), {r.left + 10, r.top + 8, r.right - 60, r.top + 21}, fTiny,
+                 P().dim);
+            Line(val, {r.left + 10, r.top + 28, r.left + 10 + MeasureW(val, fBig) + 2, r.top + 54},
+                 fBig, P().text);
+            if (!unit.empty())
+                Line(unit, {r.left + 12 + MeasureW(val, fBig), r.top + 37, r.right - 60, r.top + 51},
+                     fUnit, P().dim);
+            Line(sub, {r.left + 10, r.top + 55, r.right - 10, r.bottom - 4}, fSmall, P().faint);
+            if (i == 2) {
+                const D2D1_RECT_F chk {r.right - 110, r.top - 16, r.right, r.top - 2};
+                SetBrush(P().card);
+                FillRR(chk, 5.f);
+                // İşaret Unicode glifine bırakılmıyor (Segoe UI'da kutu olarak çizildi): kutu
+                // kendimiz çiziyoruz, işaret doluysa köşegen çifti.
+                const D2D1_RECT_F box {chk.left + 6, chk.top + 6, chk.left + 18, chk.bottom - 6};
+                SetBrush(P().stroke);
+                g_rt->DrawRectangle(&box, g_brush, 1.f);
+                if (snap.modemProbe) {
+                    SetBrush(P().ok);
+                    g_rt->DrawLine({box.left + 3, box.top + 6}, {box.left + 7, box.bottom - 2},
+                                   g_brush, 2.f);
+                    g_rt->DrawLine({box.left + 7, box.bottom - 2}, {box.right - 2, box.top + 2},
+                                   g_brush, 2.f);
+                }
+                Line(TT(TextKey::netModemToggle), {box.right + 6, chk.top + 1, chk.right - 6,
+                                                   chk.bottom}, fSmall, P().dim);
+                g_hits.push_back({chk, H_MODEM, 0});
+            }
+            Line(L"—", {r.right - 52, r.top + 37, r.right - 10, r.top + 51}, fUnit, P().faint);
+        };
+        snprintf(b, sizeof(b), "%.1f", t.mbps);
+        netCard(0, TT(TextKey::netCellCast), live ? W(b) : L"—", live ? L"Mbps" : L"",
+                TT(TextKey::netCastWifiUnknown));
+        snprintf(b, sizeof(b), "%.1f", (t.nicDl + t.nicUl) / 2.0);
+        char b2[96];
+        snprintf(b2, sizeof(b2), "↓%.1f ↑%.1f", t.nicDl, t.nicUl);
+        netCard(1, TT(TextKey::netCellMac), W(b), L"Mbps", W(b2));
+        netCard(2, TT(TextKey::netCellWan), L"—", L"", TT(TextKey::netWanProbeOff));
+        // ---- özet + olaylar düğmesi
+        const float sy2 = ny + 74.f + 12.f;
+        const D2D1_RECT_F sum {L.inset, sy2, wd - kPad - 232, sy2 + 40.f};
+        Panel(sum, true);
+        Led({sum.left + 10, sum.top + 14, sum.left + 26, sum.bottom - 14},
+            live ? P().ok : P().led);
+        const std::wstring summary = live ? W(snap.hint) : TT(TextKey::summaryReady);
+        Line(summary, {sum.left + 32, sum.top + 10, sum.right - 10, sum.bottom - 6}, fSb, P().text);
+        std::wstring ebtn = TT(TextKey::eventsTitle) + L" — " +
+                            std::to_wstring(snap.events.size()) + L" satır";
+        Button({sum.right + 8, sy2, wd - kPad, sy2 + 40.f}, ebtn, H_EVENTS, P().cardAlt);
+        g_contentH = sy2 + 40.f + 24.f + g_scroll;
+    }
+}
+
+void PaintEvents(float wd, float hd, const UiState& snap) {
+    const float top = kHeaderH + 12.f;
+    Line(TT(TextKey::eventsTitle), {12, top, wd - 400, top + 22}, fSb, P().text);
+    Button({wd - 12 - 84, top - 2, wd - 12 - 100 + 84, top + 24}, TT(TextKey::eventsOpenLog),
+           H_EOPEN, P().cardAlt);
+    Button({wd - 12 - 196, top - 2, wd - 12 - 112, top + 24}, TT(TextKey::eventsClear), H_ECLEAR,
+           P().cardAlt);
+    Button({wd - 12 - 292, top - 2, wd - 12 - 208, top + 24}, TT(TextKey::eventsBack), H_EBACK,
+           P().cardAlt);
+    const D2D1_RECT_F status {12, top + 34, wd - 24, top + 64};
+    Panel(status, true);
+    Led({status.left + 8, status.top + 7, status.left + 20, status.bottom - 7},
+        snap.casting ? P().ok : P().led);
+    Line(W(snap.hint), {status.left + 28, status.top + 6, status.right - 10, status.bottom - 4},
+         fSb, P().text);
+    Line(TT(TextKey::eventsStatusLine), {12, top + 72, wd - 24, top + 88}, fBody, P().dim);
+    const D2D1_RECT_F list {12, top + 96, wd - 12, hd - 16};
+    Panel(list, true);
+    float y = list.top + 6;
+    const size_t first = snap.events.size() > 24 ? snap.events.size() - 24 : 0;
+    for (size_t i = first; i < snap.events.size() && y + 22 < list.bottom - 4; ++i, y += 22) {
+        const EventRow& e = snap.events[i];
+        const D2D1_COLOR_F c = e.level == 2 ? P().bad : e.level == 1 ? P().warn
+                                                  : e.level == 3 ? P().ok : P().dim;
+        Led({list.left + 8, y + 6, list.left + 16, y + 14}, c);
+        Line(W(e.hhmm), {list.left + 20, y, list.left + 58, y + 18}, fMono, P().faint);
+        Line(W(e.text), {list.left + 62, y, list.right - 60, y + 18}, fBody, P().text);
+        if (e.count > 1)
+            Line(L"×" + std::to_wstring(e.count), {list.right - 56, y, list.right - 8, y + 18},
+                 fMono, P().faint, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
+}
+
+void PaintPopup(const UiState& snap) {
+    if (!g_openPopup) return;
+    const int n = g_openPopup == 1 ? 3 : 3;
+    const float w = 240.f, h = 26.f * n + 8.f;
+    const D2D1_RECT_F box {kPad + 8, kHeaderH + 40, kPad + 8 + w, kHeaderH + 40 + h};
+    Panel(box);
+    for (int i = 0; i < n; ++i) {
+        const D2D1_RECT_F it {box.left + 4, box.top + 4 + 26.f * i, box.right - 4,
+                              box.top + 4 + 26.f * (i + 1)};
+        std::wstring label;
+        if (g_openPopup == 1) label = W(kProfileNames[i]);
+        else if (g_openPopup == 2)
+            label = i == 0 ? TT(TextKey::uiThemeSystem)
+                           : i == 1 ? TT(TextKey::uiThemeLight) : TT(TextKey::uiThemeDark);
+        else label = i == 0 ? TT(TextKey::uiLangSystem)
+                            : i == 1 ? TT(TextKey::uiLangEnglish) : TT(TextKey::uiLangTurkish);
+        Line(label, {it.left + 8, it.top + 4, it.right - 8, it.bottom}, fBody, P().text);
+        g_hits.push_back({it, H_POPUP_ITEM, g_openPopup * 10 + i});
+    }
 }
 
 void Paint(float wd, float hd) {
-    if (wd < 640 || hd < 520) return;
-
+    if (wd < 320 || hd < 260) return;
     UiState snap;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         snap = g;
     }
-    const bool en = snap.en;
+    g_themeEnCache = snap.en;
 
     g_rt->BeginDraw();
-    g_rt->Clear(t::page);
+    g_rt->Clear(P().page);
     g_hits.clear();
-
-    // ---------- başlık ----------
-    Line(L"Pane Cast", D2D1_RECT_F { kMargin, 12, kMargin + 170, 48 }, fTitle, t::text);
-    Line(W(kVersion), D2D1_RECT_F { kMargin + 156, 26, kMargin + 260, 48 }, fSmall, t::dim);
-    Line(en ? (std::wstring(L"Windows sender  ·  ") + W(HostName()))
-            : (std::wstring(L"Windows yayıncısı  ·  ") + W(HostName())),
-         D2D1_RECT_F { kMargin, 50, wd - kMargin - 170, 68 }, fSmall, t::dim);
-    Button(en ? L"Türkçe" : L"English", D2D1_RECT_F { wd - kMargin - 132, 16, wd - kMargin, 46 },
-           HIT_LANG, t::card, true);
-
-    const float col2 = kMargin + (wd - 2 * kMargin) * 0.47f;
-    const float top = 78.f;
-
-    // ---------- yayın kaynağı ----------
-    const D2D1_RECT_F srcArea = Card(
-        en ? L"Capture source" : L"Yayın kaynağı",
-        D2D1_RECT_F { kMargin, top, col2 - 12, hd - 176 });
-    if (snap.wins.empty()) {
-        Line(en ? L"No window found" : L"Pencere bulunamadı",
-             D2D1_RECT_F { srcArea.left, srcArea.top, srcArea.right, srcArea.top + 24 }, fBody,
-             t::dim);
-    }
-    float y = srcArea.top;
-    for (size_t i = 0; i < snap.wins.size() && y + 34 < srcArea.bottom; ++i, y += 34) {
-        const D2D1_RECT_F row { srcArea.left, y, srcArea.right, y + 30 };
-        if (static_cast<int>(i) == snap.selWin) Selection(row);
-        Line(W(snap.wins[i].title),
-             D2D1_RECT_F { row.left + 10, row.top + 4, row.right - 128, row.bottom }, fRow,
-             t::text);
-        Line(ProcessName(snap.wins[i].process),
-             D2D1_RECT_F { row.right - 122, row.top + 7, row.right - 6, row.bottom }, fSmall,
-             t::dim);
-        g_hits.push_back({row, HIT_WINDOW, static_cast<int>(i)});
-    }
-
-    // ---------- TV'ler ----------
-    const D2D1_RECT_F tvArea = Card(en ? L"Televisions" : L"TV'ler",
-                                    D2D1_RECT_F { col2, top, wd - kMargin, top + 216 });
-    if (snap.tvs.empty()) {
-        Line(en ? L"Looking for TVs on the network..." : L"Ağda TV aranıyor...",
-             D2D1_RECT_F { tvArea.left, tvArea.top, tvArea.right, tvArea.top + 24 }, fBody, t::dim);
-    }
-    y = tvArea.top;
-    for (size_t i = 0; i < snap.tvs.size() && y + 34 < tvArea.bottom; ++i, y += 34) {
-        const D2D1_RECT_F row { tvArea.left, y, tvArea.right, y + 30 };
-        if (static_cast<int>(i) == snap.selTv) Selection(row);
-        Line(W(snap.tvs[i].name), D2D1_RECT_F { row.left + 10, row.top + 4, row.right - 210,
-                                                row.bottom }, fRow, t::text);
-        Line(W(snap.tvs[i].host), D2D1_RECT_F { row.right - 204, row.top + 7, row.right - 112,
-                                                row.bottom }, fSmall, t::dim);
-        Line(snap.tvs[i].paired ? (en ? L"paired" : L"eşleşmiş")
-                                : (en ? L"not paired" : L"eşleşmemiş"),
-             D2D1_RECT_F { row.right - 106, row.top + 7, row.right - 4, row.bottom }, fSmall,
-             snap.tvs[i].paired ? t::ok : t::warn);
-        g_hits.push_back({row, HIT_TV, static_cast<int>(i)});
-    }
-
-    // ---------- durum ----------
-    const float stTop = top + 228;
-    const D2D1_RECT_F stArea = Card(en ? L"Status" : L"Durum",
-                                    D2D1_RECT_F { col2, stTop, wd - kMargin, stTop + 206 });
-    const float half = (stArea.right - stArea.left) * 0.5f;
-    const std::string inst = "ATVM-" + HostName();
-    Chip(en ? L"Listener" : L"Dinleyici", snap.listening ? L"7610 · açık" : L"kapalı",
-         snap.listening, { stArea.left, stArea.top, stArea.left + half - 4, stArea.top + 24 });
-    Chip(en ? L"Broadcast" : L"Yayın kaydı", snap.advertised ? W(inst) : L"yok",
-         snap.advertised, { stArea.left + half + 4, stArea.top, stArea.right, stArea.top + 24 });
-    Chip(en ? L"TV count" : L"TV sayısı", std::to_wstring(snap.tvs.size()), !snap.tvs.empty(),
-         { stArea.left, stArea.top + 28, stArea.left + half - 4, stArea.top + 52 });
-    const std::string srcName = (snap.selWin >= 0 && snap.selWin < static_cast<int>(snap.wins.size()))
-                                    ? snap.wins[snap.selWin].title
-                                    : std::string(en ? "none selected" : "seçilmedi");
-    Chip(en ? L"Source" : L"Kaynak", W(srcName), snap.selWin >= 0,
-         { stArea.left + half + 4, stArea.top + 28, stArea.right, stArea.top + 52 });
-    Chip(en ? L"Casting" : L"Yayın", snap.casting ? W(snap.castInfo) : L"kapalı", snap.casting,
-         { stArea.left, stArea.top + 56, stArea.left + half - 4, stArea.top + 80 });
-    Chip(en ? L"Frames" : L"Kare", std::to_wstring(g_mirror.encodedFrames()),
-         snap.casting && g_mirror.encodedFrames() > 0,
-         { stArea.left + half + 4, stArea.top + 56, stArea.right, stArea.top + 80 });
-
-    Button(en ? L"Start listener" : L"Dinleyiciyi başlat",
-           D2D1_RECT_F { stArea.left, stArea.bottom - 44, stArea.left + 164,
-                         stArea.bottom - 12 }, HIT_START, t::ok, !snap.listening);
-    Button(en ? L"Stop" : L"Durdur",
-           D2D1_RECT_F { stArea.left + 172, stArea.bottom - 44, stArea.left + 268,
-                         stArea.bottom - 12 }, HIT_STOP, t::bad, snap.listening);
-    if (!snap.lastError.empty())
-        Line(W("hata: " + snap.lastError),
-             D2D1_RECT_F { stArea.left, stArea.bottom - 70, stArea.right, stArea.bottom - 50 },
-             fSmall, t::bad);
-
-    // ---------- olaylar ----------
-    const D2D1_RECT_F evArea = Card(en ? L"Events" : L"Olaylar",
-                                    D2D1_RECT_F { kMargin, hd - 164, wd - kMargin, hd - kMargin });
-    float ey = evArea.top;
-    const size_t first = snap.events.size() > 4 ? snap.events.size() - 4 : 0;
-    for (size_t i = first; i < snap.events.size() && ey + 22 < evArea.bottom; ++i, ey += 21)
-        Line(W(snap.events[i]), D2D1_RECT_F { evArea.left, ey, evArea.right, ey + 20 }, fMono,
-             t::dim);
-
+    const Layout L = ComputeLayout(wd, hd);
+    PaintHeader(wd);
+    if (snap.showEvents) PaintEvents(wd, hd, snap);
+    else PaintBody(L, wd, hd, snap);
+    PaintPopup(snap);
     g_rt->EndDraw();
 }
 
-std::wstring g_shotPath;   // boş değilse: pencere açmadan bellekte çiz ve BMP yaz
-
-/// `--shot <dosya>`: arayüzü bellekte çizip BMP yazıyor. Session 0'da (SSH'tan başlatma)
-/// pencere kullanıcının ekranında görünmediği için görsel doğrulamayı kendi kendime
-/// yapabilmemin tek yolu; PNG'ye Mac'te çevrilip bakılıyor.
-int Shot() {
-    BITMAPINFO bi = {};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = kWinW;
-    bi.bmiHeader.biHeight = -kWinH;          // üstten alta satır sırası
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    const HDC screen = GetDC(nullptr);
-    const HDC dc = CreateCompatibleDC(screen);
-    const HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!bmp || !bits) Fail("CreateDIBSection", HRESULT_FROM_WIN32(GetLastError()));
-    SelectObject(dc, bmp);
-
-    const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.f, 96.f);
-    ID2D1DCRenderTarget* dcRt = nullptr;
-    HRESULT hr = g_d2d->CreateDCRenderTarget(&props, &dcRt);
-    if (FAILED(hr) || !dcRt) Fail("CreateDCRenderTarget", hr);
-    const RECT rc { 0, 0, kWinW, kWinH };
-    hr = dcRt->BindDC(dc, &rc);
-    if (FAILED(hr)) Fail("BindDC", hr);
-    g_rt = dcRt;
-    Paint(static_cast<float>(kWinW), static_cast<float>(kWinH));
-
-    BITMAPFILEHEADER fh = {};
-    fh.bfType = 0x4D42;                                   // "BM"
-    fh.bfOffBits = static_cast<DWORD>(sizeof(fh) + sizeof(bi.bmiHeader));
-    fh.bfSize = fh.bfOffBits + static_cast<DWORD>(kWinW) * kWinH * 4u;
-    const HANDLE f = CreateFileW(g_shotPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                 FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) Fail("CreateFile(shot)", HRESULT_FROM_WIN32(GetLastError()));
-    DWORD wrote = 0;
-    WriteFile(f, &fh, sizeof(fh), &wrote, nullptr);
-    WriteFile(f, &bi.bmiHeader, sizeof(bi.bmiHeader), &wrote, nullptr);
-    WriteFile(f, bits, static_cast<DWORD>(kWinW) * kWinH * 4u, &wrote, nullptr);
-    CloseHandle(f);
-
-    dcRt->Release();
-    if (g_brush) g_brush->Release();
-    g_brush = nullptr;
-    g_rt = nullptr;
-    DeleteObject(bmp);
-    DeleteDC(dc);
-    ReleaseDC(nullptr, screen);
-    return 0;
+// ---------- arka plan işi: yoklama + ölçüm ----------
+void NicCounters(unsigned long long& in, unsigned long long& out) {
+    in = out = 0;
+    MIB_IF_TABLE2* tbl = nullptr;
+    if (GetIfTable2(&tbl) != NO_ERROR || !tbl) return;
+    unsigned long long bestIn = 0, bestOut = 0;
+    for (ULONG i = 0; i < tbl->NumEntries; ++i) {
+        const MIB_IF_ROW2& r = tbl->Table[i];
+        if (r.Type != IF_TYPE_ETHERNET_CSMACD && r.Type != IF_TYPE_IEEE80211) continue;
+        if (r.InOctets + r.OutOctets == 0) continue;   // bağıl bağlantı filtresi yerine trafik
+        if (r.InOctets + r.OutOctets > bestIn + bestOut) {
+            bestIn = r.InOctets;
+            bestOut = r.OutOctets;
+        }
+    }
+    in = bestIn;
+    out = bestOut;
+    FreeMibTable(tbl);
 }
 
 void Worker() {
     const std::string host = HostName();
     const std::string id = KeyStore::DeviceId();
+    auto last = std::chrono::steady_clock::now();
     while (!g_quit.load()) {
-        std::vector<TvReply> tvs = QueryPresence(host, id, 1.2);
+        std::vector<TvReply> tvs = QueryPresence(host, id, 1.0);
         std::vector<WinItem> wins = ShareableWindows(g_hwnd);
+        std::string hint;
+        Telemetry t {};
+        double dt = 1.0;
+        {
+            const auto now = std::chrono::steady_clock::now();
+            dt = std::chrono::duration<double>(now - last).count();
+            last = now;
+            if (dt <= 0) dt = 1.0;
+            const long long frames = g_mirror.encodedFrames();
+            const size_t bytes = g_mirror.rtpBytesSent();
+            const uint32_t pkts = g_mirror.rtpPacketsSent();
+            t.frames = frames;
+            t.bytes = static_cast<long long>(bytes);
+            t.pkts = pkts;
+            t.fps = std::max(0.0, (frames - g_prevFrames) / dt);
+            t.mbps = std::max(0.0, (bytes - g_prevBytes) * 8.0 / dt / 1e6);
+            t.latency = g_mirror.encodeP50Ms();
+            t.p95 = g_mirror.encodeP95Ms();
+            g_prevFrames = frames;
+            g_prevBytes = static_cast<long long>(bytes);
+            g_prevPkts = pkts;
+            unsigned long long in = 0, out = 0;
+            NicCounters(in, out);
+            t.nicDl = std::max(0.0, (in - g_prevIn) * 8.0 / dt / 1e6);
+            t.nicUl = std::max(0.0, (out - g_prevOut) * 8.0 / dt / 1e6);
+            g_prevIn = in;
+            g_prevOut = out;
+            g_sp[0].push(t.fps);
+            g_sp[1].push(t.mbps);
+            g_sp[2].push(t.latency);
+            g_sp[3].push(static_cast<double>(pkts));
+            g_sp[4].push(t.issues);
+        }
         {
             std::lock_guard<std::mutex> lk(g_mu);
-            const bool sameCount = g.wins.size() == wins.size();
             g.tvs = std::move(tvs);
             g.wins = std::move(wins);
-            if (g.selWin >= static_cast<int>(g.wins.size()) || !sameCount) g.selWin = -1;
+            if (g.selWin >= static_cast<int>(g.wins.size())) g.selWin = -1;
             if (g.selTv >= static_cast<int>(g.tvs.size())) g.selTv = -1;
+            g.tel = t;
+            if (g.casting) {
+                char b[128];
+                snprintf(b, sizeof(b), "%.0f fps · %.1f Mbps · p50 %.1f ms", t.fps, t.mbps,
+                         t.latency);
+                g.hint = std::string(b) + (g.codec.empty() ? "" : " · " + g.codec);
+            } else {
+                g.hint = S(T(g.selWin >= 0 ? TextKey::hintPickWindow : TextKey::hintPickWindow,
+                             g.en));
+            }
         }
         if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
-        for (int i = 0; i < 15 && !g_quit.load(); ++i) Sleep(200);
+        for (int i = 0; i < 10 && !g_quit.load(); ++i) Sleep(100);
     }
+}
+
+// ---------- eylemler ----------
+void StartListener();
+void StopListener();
+
+void StartCast() {
+    HWND target = nullptr;
+    int profile = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size()))
+            target = g.wins[g.selWin].hwnd;
+        profile = g.profile;
+    }
+    if (!target && !g_synthetic) {
+        AddEvent(S(T(TextKey::evtStartRefusedNoWindow, g.en ? true : false)), 1);
+        return;
+    }
+    if (!g_dev) g_dev = OpenVideoDevice([](const std::string& m) { AddEvent(m, 1); });
+    if (!g_dev) {
+        AddEvent("D3D11 aygıtı açılamadı", 2);
+        return;
+    }
+    MirrorSettings m;
+    m.hwnd = target;
+    m.synthetic = g_synthetic;
+    m.fps = kProfileFps[profile];
+    m.bitrate = kProfileBps[profile];
+    m.boxWidth = kProfileW[profile];
+    m.boxHeight = kProfileH[profile];
+    m.onLog = [](const std::string& x) { AddEvent(x); };
+    // Hedef TV: seçili satır varsa ona, yoksa dinleyici TV'nin seçimini bekler.
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g.selTv >= 0 && g.selTv < static_cast<int>(g.tvs.size())) {
+            m.mediaHost = g.tvs[g.selTv].host;
+            m.mediaPort = g.tvs[g.selTv].mediaPort;
+        }
+    }
+    std::string err;
+    if (m.mediaHost.empty()) {
+        StartListener();
+        AddEvent(S(T(TextKey::evtTvWantsNoWindow, false)) + " — TV'nin seçmesi bekleniyor", 1);
+        return;
+    }
+    if (!g_mirror.Start(g_dev, m, &err)) {
+        AddEvent("yayın açılamadı: " + err, 2);
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_mu);
+    g.casting = true;
+    g.codec = g_mirror.codecName();
+}
+
+void StopCast() {
+    g_mirror.Stop();
+    std::lock_guard<std::mutex> lk(g_mu);
+    g.casting = false;
+    AddEvent(S(T(TextKey::evtStopped, g.en)), 1);
 }
 
 void StartListener() {
@@ -438,36 +941,36 @@ void StartListener() {
         g_srv->onLog = [](const std::string& s) { AddEvent(s); };
         g_srv->onResume = [](const std::shared_ptr<TvSession>& s) {
             HWND target = nullptr;
-            std::string title;
+            int profile = 0;
             {
                 std::lock_guard<std::mutex> lk(g_mu);
-                if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size())) {
+                if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size()))
                     target = g.wins[g.selWin].hwnd;
-                    title = g.wins[g.selWin].title;
-                }
+                profile = g.profile;
             }
             if (!target && !g_synthetic) {
-                AddEvent("yayın reddedildi: önce bir pencere seç");
+                AddEvent(S(T(TextKey::evtStartRefusedNoWindow, false)), 1);
                 s->Reject("cap_error: pencere seçilmedi");
                 return;
             }
-            if (!g_dev) g_dev = OpenVideoDevice([](const std::string& m) { AddEvent(m); });
+            if (!g_dev) g_dev = OpenVideoDevice([](const std::string& m) { AddEvent(m, 1); });
             if (!g_dev) {
                 s->Reject("cap_error: D3D11 aygıtı yok");
                 return;
             }
-            AddEvent("yayın istendi: " + s->name() + " → " + title);
             MirrorSettings m;
             m.hwnd = target;
             m.synthetic = g_synthetic;
             m.mediaHost = s->mediaHost();
             m.mediaPort = s->mediaPort();
-            m.fps = 60;
-            m.bitrate = 12000000;
+            m.fps = kProfileFps[profile];
+            m.bitrate = kProfileBps[profile];
+            m.boxWidth = kProfileW[profile];
+            m.boxHeight = kProfileH[profile];
             m.onLog = [](const std::string& x) { AddEvent(x); };
             std::string err;
             if (!g_mirror.Start(g_dev, m, &err)) {
-                AddEvent("yayın hattı açılamadı: " + err);
+                AddEvent("yayın hattı açılamadı: " + err, 2);
                 s->Reject("cap_error: " + err);
                 return;
             }
@@ -481,7 +984,7 @@ void StartListener() {
             si.payloadType = RtpVideoSender::kVideoPayloadType;
             si.sync = true;
             si.videoRtpBase = g_mirror.videoRtpBase();
-            si.audioPayloadType = -1;          // ses yolu henüz Windows'ta yok (ADR-007 izi)
+            si.audioPayloadType = -1;
             const bool ok = s->AnnounceStart(si);
             const std::string info = std::to_string(si.width) + "x" + std::to_string(si.height) +
                                      " · " + std::to_string(m.fps) + " fps · " +
@@ -490,31 +993,32 @@ void StartListener() {
                 std::lock_guard<std::mutex> lk(g_mu);
                 g.casting = ok;
                 g.castInfo = info;
+                g.codec = g_mirror.codecName();
             }
-            AddEvent(ok ? ("yayın açık: " + info) : "TV yayını onaylamadı ya da süre doldu");
+            AddEvent(ok ? (S(T(TextKey::evtStarted, false)) + ": " + info)
+                        : S(T(TextKey::statusStartFailed, false)), ok ? 3 : 2);
             if (!ok) g_mirror.Stop();
             if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
         };
         g_srv->onIdrRequest = [](const std::string& h) {
-            AddEvent("IDR isteği: " + h);
             g_mirror.RequestKeyframe();
         };
         g_srv->onTvStop = [](const std::string& h) {
-            AddEvent("TV yayını durdurdu: " + h);
             g_mirror.Stop();
             std::lock_guard<std::mutex> lk(g_mu);
             g.casting = false;
+            AddEvent(S(T(TextKey::evtStoppedByTv, g.en)), 1);
         };
     }
     const bool ok = g_srv->Start(7610, true);
     std::lock_guard<std::mutex> lk(g_mu);
     g.listening = g_srv->listening();
     g.advertised = g_srv->advertised();
-    g.lastError = ok ? std::string() : g_srv->lastError();
+    if (!ok) g.hint = g_srv->lastError();
 }
 
 void StopListener() {
-    g_mirror.Stop();       // kaynak bırakma sırası: yayın hattı dinleyiciden önce
+    g_mirror.Stop();
     if (g_srv) g_srv->Stop();
     std::lock_guard<std::mutex> lk(g_mu);
     g.listening = false;
@@ -522,37 +1026,125 @@ void StopListener() {
     g.casting = false;
 }
 
+void ForgetPairing() {
+    std::string host;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g.selTv >= 0 && g.selTv < static_cast<int>(g.tvs.size())) host = g.tvs[g.selTv].host;
+    }
+    if (host.empty()) {
+        AddEvent(S(T(TextKey::evtForgetNoTarget, g.en)), 1);
+        return;
+    }
+    KeyStore::Remove(host);
+    KeyStore::DropName(host);
+    AddEvent("eşleşme silindi: " + host, 1);
+}
+
 void OnClick(LPARAM lp) {
     const float x = static_cast<float>(GET_X_LPARAM(lp));
-    const float yy = static_cast<float>(GET_Y_LPARAM(lp));
+    const float y = static_cast<float>(GET_Y_LPARAM(lp));
+    const D2D1_POINT_2F p {x, y};
+    bool casting = false;
+    { std::lock_guard<std::mutex> lk(g_mu); casting = g.casting; }
     for (const Hit& h : g_hits) {
-        if (x < h.r.left || x > h.r.right || yy < h.r.top || yy > h.r.bottom) continue;
+        if (p.x < h.r.left || p.x > h.r.right || p.y < h.r.top || p.y > h.r.bottom) continue;
         switch (h.kind) {
-            case HIT_LANG: {
-                std::lock_guard<std::mutex> lk(g_mu);
-                g.en = !g.en;
-                break;
-            }
-            case HIT_WINDOW: {
+            case H_SEARCH: g_focus = H_SEARCH; break;
+            case H_IP: g_focus = H_IP; break;
+            case H_REFRESH: g_scroll = g_scroll; break;
+            case H_WINROW: {
                 std::lock_guard<std::mutex> lk(g_mu);
                 g.selWin = (g.selWin == h.index) ? -1 : h.index;
                 break;
             }
-            case HIT_TV: {
+            case H_TVROW: {
                 std::lock_guard<std::mutex> lk(g_mu);
                 g.selTv = (g.selTv == h.index) ? -1 : h.index;
                 break;
             }
-            case HIT_START: StartListener(); break;
-            case HIT_STOP: StopListener(); break;
+            case H_PROFILE: g_openPopup = g_openPopup == 1 ? 0 : 1; break;
+            case H_THEME: g_openPopup = g_openPopup == 2 ? 0 : 2; break;
+            case H_LANG: g_openPopup = g_openPopup == 3 ? 0 : 3; break;
+            case H_POPUP_ITEM: {
+                const int which = h.index / 10, item = h.index % 10;
+                if (which == 1) {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    g.profile = item;
+                    AddEvent(std::string("profil: ") + kProfileNames[item]);
+                } else if (which == 2) {
+                    g_theme = item;
+                } else if (which == 3) {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    g.en = (item == 1);
+                }
+                g_openPopup = 0;
+                break;
+            }
+            case H_START:
+                if (casting) StopCast(); else StartCast();
+                break;
+            case H_FIND: AddEvent(S(T(TextKey::uiBtnFindTv, g.en)) + "…"); break;
+            case H_FORGET: ForgetPairing(); break;
+            case H_EVENTS: {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g.showEvents = !g.showEvents;
+                break;
+            }
+            case H_EBACK: {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g.showEvents = false;
+                break;
+            }
+            case H_ECLEAR: {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g.events.clear();
+                break;
+            }
+            case H_EOPEN: {
+                char path[MAX_PATH] = {};
+                GetTempPathA(MAX_PATH, path);
+                ShellExecuteA(nullptr, "open", (std::string(path) + "PaneCast-ui.log").c_str(),
+                              nullptr, nullptr, SW_SHOWNORMAL);
+                break;
+            }
+            case H_MODEM: {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g.modemProbe = !g.modemProbe;
+                break;
+            }
+            case H_MODE_TV:
+                AddEvent(S(T(TextKey::uiModeTvScreen, g.en)) + ": Windows'ta yok", 1);
+                break;
+            default: break;
         }
+        g_focus = (h.kind == H_SEARCH || h.kind == H_IP) ? h.kind : 0;
+        if (g_openPopup && h.kind != H_POPUP_ITEM && h.kind != H_PROFILE && h.kind != H_THEME &&
+            h.kind != H_LANG)
+            g_openPopup = 0;
         InvalidateRect(g_hwnd, nullptr, FALSE);
         return;
     }
+    g_openPopup = 0;
+    g_focus = 0;
+    InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
-/// Hedef: önce donanım/varsayılan. Session 0'da (SSH'tan başlatma) GPU hedefi kurulmuyor
-/// — ölçüldü: 0x887A0022 — ve GPU'suz oturumlarda da düşebilir; yazılımsal hedefe düş.
+void OnChar(WPARAM wp) {
+    if (!g_focus) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    std::string* dst = g_focus == H_SEARCH ? &g.search : &g.manualIp;
+    if (wp == VK_BACK) {
+        if (!dst->empty()) dst->pop_back();
+        return;
+    }
+    if (wp == VK_RETURN) {
+        if (g_focus == H_IP && !g.manualIp.empty()) AddEvent("elle hedef: " + g.manualIp);
+        return;
+    }
+    if (wp >= 32 && wp < 127 && dst->size() < 64) dst->push_back(static_cast<char>(wp));
+}
+
 HRESULT CreateHwndTarget(HWND h, UINT32 w, UINT32 hh) {
     ID2D1HwndRenderTarget* rt = nullptr;
     HRESULT hr = g_d2d->CreateHwndRenderTarget(
@@ -567,6 +1159,56 @@ HRESULT CreateHwndTarget(HWND h, UINT32 w, UINT32 hh) {
                                        &rt);
     if (SUCCEEDED(hr) && rt) { g_rt = rt; g_hwndRt = rt; }
     return hr;
+}
+
+/// `--shot <dosya>`: pencere açmadan panoyu bellekte çizip BMP yazıyor. Session 0'da (SSH)
+/// D2D HWND hedefi kurulamıyor — ölçüldü 0x887A0022 — bu yüzden arayüzü kendi kendime
+/// görmenin tek yolu; Mac'te PNG'ye çevrilip bakılıyor.
+int Shot() {
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = kWinW;
+    bi.bmiHeader.biHeight = -kWinH;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    const HDC screen = GetDC(nullptr);
+    const HDC dc = CreateCompatibleDC(screen);
+    const HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) Fail("CreateDIBSection", HRESULT_FROM_WIN32(GetLastError()));
+    SelectObject(dc, bmp);
+    const D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.f, 96.f);
+    ID2D1DCRenderTarget* dcRt = nullptr;
+    HRESULT hr = g_d2d->CreateDCRenderTarget(&props, &dcRt);
+    if (FAILED(hr) || !dcRt) Fail("CreateDCRenderTarget", hr);
+    const RECT rc {0, 0, kWinW, kWinH};
+    hr = dcRt->BindDC(dc, &rc);
+    if (FAILED(hr)) Fail("BindDC", hr);
+    g_rt = dcRt;
+    Paint(static_cast<float>(kWinW), static_cast<float>(kWinH));
+    BITMAPFILEHEADER fh = {};
+    fh.bfType = 0x4D42;
+    fh.bfOffBits = static_cast<DWORD>(sizeof(fh) + sizeof(bi.bmiHeader));
+    fh.bfSize = fh.bfOffBits + static_cast<DWORD>(kWinW) * kWinH * 4u;
+    const HANDLE f = CreateFileW(g_shotPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) Fail("CreateFile(shot)", HRESULT_FROM_WIN32(GetLastError()));
+    DWORD wrote = 0;
+    WriteFile(f, &fh, sizeof(fh), &wrote, nullptr);
+    WriteFile(f, &bi.bmiHeader, sizeof(bi.bmiHeader), &wrote, nullptr);
+    WriteFile(f, bits, static_cast<DWORD>(kWinW) * kWinH * 4u, &wrote, nullptr);
+    CloseHandle(f);
+    dcRt->Release();
+    if (g_brush) g_brush->Release();
+    g_brush = nullptr;
+    g_rt = nullptr;
+    DeleteObject(bmp);
+    DeleteDC(dc);
+    ReleaseDC(nullptr, screen);
+    return 0;
 }
 
 LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -589,11 +1231,22 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             EndPaint(h, &ps);
             return 0;
         }
+        case WM_MOUSEWHEEL:
+            g_scroll = std::max(0.f, g_scroll - GET_WHEEL_DELTA_WPARAM(wp) / 2.f);
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
         case kRefresh:
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         case WM_LBUTTONDOWN:
             OnClick(lp);
+            return 0;
+        case WM_CHAR:
+            OnChar(wp);
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        case WM_SETFOCUS:
+            g_focusTick = GetTickCount64();
             return 0;
         case WM_ERASEBKGND:
             return 1;
@@ -623,8 +1276,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         LocalFree(av);
     }
     const bool shotMode = !g_shotPath.empty();
-    Log(std::string("MODE=") + (shotMode ? "shot" : "ui") + " argc=" + std::to_string(argc) +
-        " hedef=" + (shotMode ? Narrow(g_shotPath) : std::string("-")) + "\n");
+    Log(std::string("MODE=") + (shotMode ? "shot" : "ui") + " argc=" + std::to_string(argc) + "\n");
     const HANDLE one = CreateMutexW(nullptr, TRUE, L"Local\\PaneCastSenderSingle");
     if (!shotMode && GetLastError() == ERROR_ALREADY_EXISTS) {
         MessageBoxW(nullptr, L"Pane Cast zaten çalışıyor.", L"Pane Cast", MB_OK | MB_ICONINFORMATION);
@@ -635,35 +1287,44 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     const std::string note = KeyStore::Prepare();
     const std::string id = KeyStore::DeviceId();
+    WORD lang = PRIMARYLANGID(GetUserDefaultUILanguage());
+    g_theme = 0;
 
-    const HRESULT f1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_d2d);
-    if (FAILED(f1) || !g_d2d) Fail("D2D1CreateFactory", f1);
-    const HRESULT f2 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                           reinterpret_cast<IUnknown**>(&g_dw));
-    if (FAILED(f2) || !g_dw) Fail("DWriteCreateFactory", f2);
-    auto mk = [&](const wchar_t* face, FLOAT size, DWRITE_FONT_WEIGHT weight, bool ellipsis) {
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_d2d)) || !g_d2d)
+        Fail("D2D1CreateFactory", E_FAIL);
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                   reinterpret_cast<IUnknown**>(&g_dw))) || !g_dw)
+        Fail("DWriteCreateFactory", E_FAIL);
+    auto mk = [&](const wchar_t* face, FLOAT size, DWRITE_FONT_WEIGHT weight, int mode) {
         IDWriteTextFormat* f = nullptr;
         if (FAILED(g_dw->CreateTextFormat(face, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
                                           DWRITE_FONT_STRETCH_NORMAL, size, L"", &f)))
             return static_cast<IDWriteTextFormat*>(nullptr);
-        if (ellipsis) {
+        if (mode == 1) {                       // tek satır, üç nokta
             IDWriteInlineObject* el = nullptr;
             if (SUCCEEDED(g_dw->CreateEllipsisTrimmingSign(f, &el)) && el) {
-                const DWRITE_TRIMMING tr { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+                const DWRITE_TRIMMING tr {DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
                 f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 f->SetTrimming(&tr, el);
                 el->Release();
             }
+        } else if (mode == 2) {                // iki satıra sar
+            f->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            f->SetTrimming(nullptr, nullptr);
         }
         return f;
     };
-    fTitle = mk(L"Segoe UI", 24.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false);
-    fHead = mk(L"Segoe UI", 13.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, false);
-    fBody = mk(L"Segoe UI", 15.f, DWRITE_FONT_WEIGHT_NORMAL, false);
-    fSmall = mk(L"Segoe UI", 12.f, DWRITE_FONT_WEIGHT_NORMAL, true);
-    fRow = mk(L"Segoe UI", 14.f, DWRITE_FONT_WEIGHT_NORMAL, true);
-    fMono = mk(L"Consolas", 12.f, DWRITE_FONT_WEIGHT_NORMAL, true);
-    if (!g_shotPath.empty()) return Shot();
+    fTitle = mk(L"Segoe UI", 17.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 0);
+    fSb = mk(L"Segoe UI", 13.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1);
+    fMed = mk(L"Segoe UI", 12.f, DWRITE_FONT_WEIGHT_MEDIUM, 1);
+    fBody = mk(L"Segoe UI", 12.f, DWRITE_FONT_WEIGHT_NORMAL, 0);
+    fSmall = mk(L"Segoe UI", 10.f, DWRITE_FONT_WEIGHT_NORMAL, 1);
+    fTiny = mk(L"Segoe UI", 9.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1);
+    fBig = mk(L"Segoe UI", 21.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1);
+    fUnit = mk(L"Segoe UI", 11.f, DWRITE_FONT_WEIGHT_MEDIUM, 1);
+    fMono = mk(L"Consolas", 10.5f, DWRITE_FONT_WEIGHT_NORMAL, 1);
+    fWrap = mk(L"Segoe UI", 11.f, DWRITE_FONT_WEIGHT_NORMAL, 2);
+    if (shotMode) return Shot();
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
@@ -673,21 +1334,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.lpszClassName = L"PaneCastSenderWindow";
     RegisterClassExW(&wc);
+    // Mac penceresinde alt başlık sürüm taşıyor ("Pane Cast – v0.2.11"); Win32'de başlığa yazılır.
     g_hwnd = CreateWindowW(wc.lpszClassName,
-                           (std::wstring(L"Pane Cast  ·  ") + W(kVersion)).c_str(),
+                           (std::wstring(L"Pane Cast – v") + W(kVersion)).c_str(),
                            WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, kWinW, kWinH,
                            nullptr, nullptr, inst, nullptr);
     if (!g_hwnd) Fail("CreateWindowW", HRESULT_FROM_WIN32(GetLastError()));
 
-    AddEvent(id.empty() ? "kimlik üretilemedi" : ("yayıncı kimliği hazır (" + std::to_string(id.size()) + " karakter)"));
+    AddEvent(id.empty() ? "kimlik üretilemedi" : ("yayıncı: " + HostName() + " · v" + kVersion));
     if (!note.empty()) AddEvent("depo taşındı: " + note);
-    AddEvent("ağda TV aranıyor — dinleyici için Başlat'a bas");
 
     ShowWindow(g_hwnd, SW_SHOWDEFAULT);
     UpdateWindow(g_hwnd);
-    // Mac yayıncısı da açılışta kendini duyurur (NetService.publish): dinleyici + mDNS
-    // kullanıcı tıklamasına bırakılmaz; düğme yalnız duraklat/başlat denetimidir.
-    StartListener();
+    StartListener();                       // Mac açılışta kendini duyurur
     g_worker = std::thread(Worker);
 
     MSG m;
