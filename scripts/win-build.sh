@@ -29,9 +29,14 @@ LIBS="bcrypt.lib crypt32.lib ws2_32.lib iphlpapi.lib d3d11.lib dxgi.lib mfplat.l
 if [[ "${1:-}" == LIBS=* ]]; then LIBS="${1#LIBS=}"; shift; fi
 RUN=""
 if [[ "${1:-}" == RUN=* ]]; then RUN="${1#RUN=}"; shift; fi
+NORUN=""
+if [[ "${1:-}" == NORUN=1 ]]; then NORUN=' -BuildOnly'; shift; fi
 SRC="$(IFS=,; echo "$*")"
 # `-File` çağrısında boş dize argüman "Missing an argument for parameter" veriyor (ölçüldü):
 # RUN boşsa -RunArgs hiç geçilmez, betikteki varsayılan ('') kullanılır.
 RUNARG=""
 [[ -n "$RUN" ]] && RUNARG=" -RunArgs \"$RUN\""
-ssh "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File \$env:USERPROFILE\\build-win.ps1 -Name $NAME -Sources $SRC -Libs \"$LIBS\"$RUNARG"
+# Sürüm tek kaynaktan: kökteki VERSION derleyici makrosu olarak geçilir (AGENTS.md —
+# sürüm etiketsiz Windows artefaktı üretilmiş sayılmaz).
+VER="$(tr -d '\r\n' <"$ROOT/VERSION" 2>/dev/null || echo 0.0.0-dev)"
+ssh "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File \$env:USERPROFILE\\build-win.ps1 -Name $NAME -Sources $SRC -Libs \"$LIBS\" -Defines /DPANCAST_VERSION=$VER$NORUN$RUNARG"

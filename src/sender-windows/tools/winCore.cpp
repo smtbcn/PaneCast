@@ -24,6 +24,7 @@
 #include "../src/Pairing.h"
 #include "../src/Presence.h"
 #include "../src/Text.h"
+#include "../src/WindowList.h"
 
 #include <windows.h>
 #include <dwmapi.h>
@@ -142,40 +143,10 @@ int PrintTvs(const std::vector<TvReply>& tvs) {
     return tvs.empty() ? 1 : 0;
 }
 
-/// Yayınlanabilir pencereler: görünür, araç rozetli olmayan, örtülü (UWP gizli)
-/// ve başlıksız olanları ele; süreç adı kullanıcı için eklenir.
-struct WinItem {
-    HWND hwnd;
-    std::string title;
-    std::string process;
-};
-
-BOOL CALLBACK CollectWindow(HWND h, LPARAM lp) {
-    auto* out = reinterpret_cast<std::vector<WinItem>*>(lp);
-    if (!IsWindowVisible(h)) return TRUE;
-    if (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
-    int cloaked = 0;
-    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
-        cloaked != 0) return TRUE;
-    WCHAR title[256] = {};
-    if (GetWindowTextW(h, title, 256) < 1) return TRUE;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
-    std::string pname;
-    HANDLE pr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (pr) {
-        WCHAR buf[MAX_PATH] = {};
-        DWORD len = MAX_PATH;
-        if (QueryFullProcessImageNameW(pr, 0, buf, &len)) pname = Narrow(buf);
-        CloseHandle(pr);
-    }
-    out->push_back({h, Narrow(title), pname});
-    return TRUE;
-}
-
+/// Yayınlanabilir pencereler: filtre WindowList.h'de (arayüzle aynı kopya — iki kopya
+/// zamanla sapardı).
 int ListWindows() {
-    std::vector<WinItem> wins;
-    EnumWindows(&CollectWindow, reinterpret_cast<LPARAM>(&wins));
+    const std::vector<WinItem> wins = ShareableWindows(nullptr);
     printf("WIN_COUNT=%zu\n", wins.size());
     for (const auto& w : wins) {
         printf("WINDOW hwnd=%llu title=\"%s\" process=%s\n",

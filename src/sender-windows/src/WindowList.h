@@ -1,0 +1,64 @@
+// PaneCast — Windows yayıncısı: yayınlanabilir pencere listesi.
+//
+// Mac'teki `WindowCapture.shareableWindows()` karşılığı. Filtre incelikli olduğu için
+// tek yerde duruyor (arayüz ve `winCore list-windows` aynı kopyayı kullanır; iki kopya
+// zamanla sapardı): görünür, araç çubuğu penceresi olmayan, DWM tarafından örtülmüş
+// olmayan (UWP'nin gizli pencereleri) ve başlığı olan pencereler.
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <dwmapi.h>
+
+#include <string>
+#include <vector>
+
+#include "Text.h"
+
+namespace atvm {
+
+struct WinItem {
+    HWND hwnd = nullptr;
+    std::string title;
+    std::string process;
+};
+
+inline BOOL CALLBACK CollectWindowCb(HWND h, LPARAM lp) {
+    auto* out = reinterpret_cast<std::vector<WinItem>*>(lp);
+    if (!IsWindowVisible(h)) return TRUE;
+    if (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+    int cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+        cloaked != 0)
+        return TRUE;
+    WCHAR title[256] = {};
+    if (GetWindowTextW(h, title, 256) < 1) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    std::string pname;
+    HANDLE pr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (pr) {
+        WCHAR buf[MAX_PATH] = {};
+        DWORD len = MAX_PATH;
+        if (QueryFullProcessImageNameW(pr, 0, buf, &len)) pname = Narrow(buf);
+        CloseHandle(pr);
+    }
+    out->push_back({h, Narrow(title), pname});
+    return TRUE;
+}
+
+/// `skip` kendi penceresi: kullanıcı kendi uygulamasını yayın kaynağı olarak görmemeli.
+inline std::vector<WinItem> ShareableWindows(HWND skip) {
+    std::vector<WinItem> all;
+    EnumWindows(&CollectWindowCb, reinterpret_cast<LPARAM>(&all));
+    std::vector<WinItem> out;
+    for (const WinItem& w : all) {
+        if (skip && w.hwnd == skip) continue;
+        out.push_back(w);
+    }
+    return out;
+}
+
+}  // namespace atvm

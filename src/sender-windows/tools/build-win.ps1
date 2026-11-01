@@ -9,7 +9,9 @@ param(
     [Parameter(Mandatory = $true)][string]$Name,
     [Parameter(Mandatory = $true)][string[]]$Sources,
     [string]$Libs = 'bcrypt.lib crypt32.lib ws2_32.lib d3d11.lib dxgi.lib mfplat.lib mf.lib mfuuid.lib mfreadwrite.lib ole32.lib oleaut32.lib user32.lib gdi32.lib windowscodecs.lib ksuser.lib dwmapi.lib windowsapp.lib runtimeobject.lib dnsapi.lib',
-    [string]$RunArgs = ''
+    [string]$RunArgs = '',
+    [string]$Defines = '',
+    [switch]$BuildOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,6 +39,9 @@ Remove-Item (Join-Path $out "$Name.exe") -ErrorAction SilentlyContinue
 # 31.10.2026: VideoGeometry.h'de C4002 + 'namespace' zinciri).
 $libs = $Libs -split ' '
 $clArgs = @('/nologo', '/std:c++17', '/EHsc', '/utf-8', '/W4', '/DNOMINMAX')
+# Sürüm tek kaynaktan (kökteki VERSION) gelir: arayüz ve VERSIONINFO aynı sayıyı taşısın
+# (AGENTS.md: sürüm etiketsiz artefakt üretilmiş sayılmaz).
+$clArgs += @($Defines -split ' ' | Where-Object { $_ -ne '' })
 # `-File` ile virgülle geçen liste TEK dize olarak gelir (diziye ayrılmaz — ölçüldü); burada bölüyoruz.
 $files = @($Sources | ForEach-Object { $_ -split ',' } | Where-Object { $_ -ne '' })
 foreach ($s in $files) { $clArgs += (Join-Path $src ($s -replace '/', '\')) }
@@ -61,6 +66,9 @@ if (-not (Test-Path (Join-Path $out "$Name.exe"))) {
     exit 1
 }
 Write-Output 'DERLEME=tamam'
+# Arayüz exe'si Session 0'da (SSH) koşarsa pencere görünmez ve mesaj döngüsü oturumu
+# kilitler: yalnız derle ve bırak.
+if ($BuildOnly) { Write-Output 'RUN=atlandı(build_only)'; exit 0 }
 $runList = @($RunArgs -split ' ' | Where-Object { $_ -ne '' })
 & (Join-Path $out "$Name.exe") @runList
 Write-Output ('CIKIS=' + $LASTEXITCODE)
