@@ -58,7 +58,7 @@
     <string name="hint_ok_start">"yayın başlat"</string>
     <string name="hint_back_exit">çık</string>
     <string name="hint_back_stop">durdur</string>
-    <string name="hint_lr_select">seç</string>
+    <string name="hint_ud_select">seç</string>
     <string name="hint_lr_sync">senkron</string>
     <string name="hint_menu_detail">ayrıntı</string>
     <string name="hint_menu_stats">ölçüm</string>

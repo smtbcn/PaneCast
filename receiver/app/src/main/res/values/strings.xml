@@ -61,7 +61,7 @@
     <string name="hint_ok_start">start broadcast</string>
     <string name="hint_back_exit">exit</string>
     <string name="hint_back_stop">stop</string>
-    <string name="hint_lr_select">select</string>
+    <string name="hint_ud_select">select</string>
     <string name="hint_lr_sync">sync</string>
     <string name="hint_menu_detail">details</string>
     <string name="hint_menu_stats">metrics</string>

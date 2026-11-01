@@ -111,6 +111,16 @@ class Pairing(dir: File, private val clock: () -> Long = System::currentTimeMill
 
     fun peers(): List<Peer> = stems().mapNotNull(::readPeer)
 
+    /** Ekranda gösterilecek kayıtlar: aynı bilgisayarın adı iki kez yazılmasın.
+     *  Kök neden (ölçüldü): eski tek-anahtar kaydı `legacy` sapına taşınıyor, sonra aynı
+     *  makine `device_id` sapıyla ikinci bir kayıt alıyor — anahtar kimlik, ad değil.
+     *  Ada göre (küçük harf + boşluk süzülmüş) tekilleştirilir, en taze kayıt kalır.
+     *  Anahtar deneme sırası buna dokunmaz: orada her kayıt sınanmaya devam eder. */
+    fun visiblePeers(): List<Peer> =
+        peers().sortedByDescending { it.lastSeen }
+            .distinctBy { it.name.trim().lowercase() }
+            .sortedByDescending { it.lastSeen }
+
     val paired: Boolean get() = peers().isNotEmpty()
 
     /** Tanınmayan bir yayıncının eşleşebilmesi için boş göz var mı (§3.4). */

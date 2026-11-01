@@ -67,7 +67,7 @@ class ControlLink(storageDir: File, private val listener: Listener) {
         private set
 
     /** Eşleşmiş bilgisayarların adları, TV'nin kendi anahtar tablosundan (§3.3). */
-    fun pairedNames(): List<String> = pairing.peers().map { it.name }
+    fun pairedNames(): List<String> = pairing.visiblePeers().map { it.name }
 
     private fun setPending(pending: Boolean) {
         if (pairingPending == pending) return

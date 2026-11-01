@@ -69,7 +69,7 @@ class TvScreen(private val context: Context, private val ui: Handler) {
         RemoteKeys.HintKey.okStart -> R.string.hint_ok_start
         RemoteKeys.HintKey.backExit -> R.string.hint_back_exit
         RemoteKeys.HintKey.backStop -> R.string.hint_back_stop
-        RemoteKeys.HintKey.lrSelect -> R.string.hint_lr_select
+        RemoteKeys.HintKey.udSelect -> R.string.hint_ud_select
         RemoteKeys.HintKey.lrSync -> R.string.hint_lr_sync
         RemoteKeys.HintKey.menuDetail -> R.string.hint_menu_detail
         RemoteKeys.HintKey.menuStats -> R.string.hint_menu_stats
@@ -106,10 +106,12 @@ class TvScreen(private val context: Context, private val ui: Handler) {
     // Odaklı kart %3 büyüyor + 3dp halka taşıyor: satırda yer açılmaz ve çocuk kesilmezse
     // kartın sol/üst kenarı kırpılıyor (ölçüldü: odaklı kartın sol kenarında mavi halka
     // tamamen kayboluyor, siyahtan direkt doluya geçiliyordu).
+    // Cihaz kartları ALT ALTA: birden çok eşleşilmiş bilgisayarda yan yana sıralı kartlar
+    // 232 dp'a sıkışıp adları kesiyordu (kullanıcı isteği: kesiksiz okunabilsin).
     private val cardRow = LinearLayout(context).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER
-        setPadding(dp(14), dp(14), dp(14), dp(14))
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        setPadding(dp(14), dp(10), dp(14), dp(10))
         clipChildren = false
         clipToPadding = false
     }
@@ -318,7 +320,10 @@ class TvScreen(private val context: Context, private val ui: Handler) {
                     // Ölçülen kusur: `maxLines = 1` tek başına yetmiyor, uzun ad ellipsis
                     // olmadan kesiliyordu → setSingleLine + MIDDLE.
                     addView(label(21f, Color.WHITE, Typeface.create("sans-serif-medium", Typeface.BOLD)).apply {
-                        text = c.name; setSingleLine(true); ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                        // Ad KESİLMEZ: tek satıra zorlamak yerine iki satıra sarar (ölçülen
+                        // kusur: MIDDLE ellipsis isimlerin ortasını yiyordu).
+                        text = c.name; maxLines = 2
+                        ellipsize = android.text.TextUtils.TruncateAt.END
                     }, LinearLayout.LayoutParams(-2, -2, 1f))
                     addView(View(context).apply { background = round(base, 10) },
                             LinearLayout.LayoutParams(dp(8), dp(8)).apply {
@@ -342,11 +347,11 @@ class TvScreen(private val context: Context, private val ui: Handler) {
             card.background = round(0xFF0F1A2B.toInt(), 18, 0xFF24344D.toInt(), 1)
             card.clipChildren = false
             cardRow.addView(card, LinearLayout.LayoutParams(-2, -2, 0f).apply {
-                // Yalnız marginEnd verilmişti: grup sağa kayık duruyor ve ilk kartın solu
-                // kesik görünüyordu. Boşluk artık iki yanda eşit.
                 marginStart = dp(8)
                 marginEnd = dp(8)
-                width = dp(232)          // eşit kart genişliği: odak çerçevesi de eşit görünsün
+                // Dikey sıralı kart satırı kadar genişler; 720 dp üst sınırı 1080p'te
+                // satırların ekranı doldurup basık görünmesini engelliyor.
+                width = dp(720)
             })
             if (index == 0 && rootFocus == null) card.requestFocus()
         }

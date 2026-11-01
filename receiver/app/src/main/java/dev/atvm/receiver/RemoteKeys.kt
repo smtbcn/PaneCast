@@ -155,7 +155,7 @@ object RemoteKeys {
      * anahtar → kaynak eşlemesi görünümde (`TvScreen.stringResOf`) ve `when` önermeli olduğu için
      * çevrilmemiş ipucu derlemeyi durdurur.
      */
-    enum class HintKey { okNewCode, okStart, backExit, backStop, lrSelect, lrSync,
+    enum class HintKey { okNewCode, okStart, backExit, backStop, udSelect, lrSync,
                          menuDetail, menuStats, searchComputer }
 
     /** Bir rehber hücresi: tuş etiketi + fiilin anahtarı. Metin kısa tutulur (kullanıcı isteği).
@@ -178,7 +178,7 @@ object RemoteKeys {
         Screen.READY -> buildList {
             if (hasComputers) {
                 add(Hint("OK", HintKey.okStart))
-                add(Hint("◀▶", HintKey.lrSelect))
+                add(Hint("▲▼", HintKey.udSelect))
             } else {
                 add(Hint("SEARCH", HintKey.searchComputer))
             }
