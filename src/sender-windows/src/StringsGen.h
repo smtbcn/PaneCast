@@ -225,7 +225,7 @@ inline constexpr TextPair kText[] = {
     {"↓%1$@ ↑%2$@ %3$@", "↓%1$@ ↑%2$@ %3$@"},
     {"↓%1$@ ↑%2$@ %3$@ · kapasite raporu tutarsız", "↓%1$@ ↑%2$@ %3$@ · capacity report is inconsistent"},
     {"TV ekranı modu", "TV screen mode"},
-    {"Windows sürümünde TV ekranı modu yok; yalnız seçili pencere yayınlanır.", "The TV-screen mode is not in the Windows sender; only the selected window is broadcast."},
+    {"Windows'ta TV boyutunda AYRI bir ekran seçilir; oraya taşıdığın pencereler ve sesler TV'de oynar. Kendi ekranında ne açarsan aç, TV yayını kopmaz.", "Pane Cast streams a SEPARATE display for your TV; the windows you move there — with their audio — play on the TV. Open whatever you like on your own displays; the TV broadcast never stutters."},
     {"ekran listesi alınamadı", "the display list is unavailable"},
     {"%1$@ · TV", "%1$@ · TV"},
     {" (TV ekranı)", " (TV display)"},

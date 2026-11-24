@@ -61,3 +61,4 @@ receiver/keystore.properties
 *.aab
 scripts/*.local.*
 !scripts/*.local.sh.example
+.commandcode/

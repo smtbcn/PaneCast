@@ -30,6 +30,7 @@ namespace atvm {
 
 struct MirrorSettings {
     HWND hwnd = nullptr;
+    HMONITOR hmon = nullptr;
     std::string mediaHost;
     uint16_t mediaPort = 7602;
     int fps = 60;
@@ -59,6 +60,8 @@ public:
     bool Start(ID3D11Device* dev, const MirrorSettings& settings, std::string* err);
     /// TV'nin idr_request'i: sonraki kare anahtar kare.
     void RequestKeyframe();
+    /// Yayın sırasında hedefi kesintisiz değiştirir (pencere veya monitör).
+    bool SwitchTarget(HWND hwnd, HMONITOR hmon = nullptr);
     /// kaynak bırakma sırası (ADR kuralları): yakalama → kodlayıcı → soket.
     void Stop();
 

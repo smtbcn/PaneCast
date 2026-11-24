@@ -14,10 +14,33 @@
 
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace atvm {
+
+/// Son 2048 paketi seq'e göre tutar; alıcıdan RTCP NACK gelince orijinal baytlar aynen yeniden yollanır (RFC 4585).
+class RtpRetransmitRing {
+public:
+    static constexpr size_t kCapacity = 2048;
+    static constexpr size_t kMask = kCapacity - 1;
+
+    RtpRetransmitRing();
+    void Store(const uint8_t* data, size_t len, uint16_t seq);
+    bool FetchForRetransmit(uint16_t seq, uint64_t nowNs, uint64_t minIntervalNs,
+                            std::vector<uint8_t>& out);
+
+private:
+    std::mutex mu_;
+    struct Entry {
+        std::vector<uint8_t> packet;
+        uint16_t seq = 0;
+        uint64_t lastRtxNs = 0;
+    };
+    std::vector<Entry> ring_;
+};
 
 /// Oturumun ortak saat kökü (Mac SyncClock.swift SessionEpoch'un birebir karşılığı):
 /// görüntü damgası = videoBase + (t - kök) × 90 kHz, ses damgası = audioBase + (t - kök) × 48 kHz,
@@ -124,16 +147,20 @@ public:
 
     RtpVideoSender(SOCKET socket, const sockaddr_in& dst, uint32_t ssrc,
                    uint8_t payloadType, const SessionEpoch& epoch);
+    ~RtpVideoSender();
 
     /// Bir erişim birimini (Annex-B) paketler ve yollar; bayt sayısı döner (0 = boş/yanlış).
     size_t SendAnnexB(const uint8_t* au, size_t len, double hostSeconds);
 
     uint32_t packetsSent() const { return packetsSent_; }
     size_t bytesSent() const { return bytesSent_; }
+    uint32_t nacksReceived() const { return nacksReceived_; }
+    uint32_t packetsRetransmitted() const { return packetsRetransmitted_; }
 
 private:
     void Packet(const uint8_t* payload, size_t len, uint32_t timestamp, bool marker);
     void SendFragments(const uint8_t* nalu, size_t len, uint32_t timestamp, bool marker);
+    void RtcpLoop();
 
     SOCKET sock_;
     sockaddr_in dst_;
@@ -143,6 +170,11 @@ private:
     uint16_t sequence_;
     uint32_t packetsSent_ = 0;
     size_t bytesSent_ = 0;
+    std::atomic<uint32_t> nacksReceived_{0};
+    std::atomic<uint32_t> packetsRetransmitted_{0};
+    RtpRetransmitRing ring_;
+    std::atomic<bool> rtcpRun_{true};
+    std::thread rtcpReader_;
 };
 
 }  // namespace atvm

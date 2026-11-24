@@ -164,7 +164,9 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
     std::string capErr;
     const bool capOk = settings_.synthetic
                            ? capture_.StartSynthetic(profile_.width, profile_.height, dev, &capErr)
-                           : capture_.Start(settings_.hwnd, dev, &capErr);
+                           : (settings_.hwnd != nullptr
+                                  ? capture_.Start(settings_.hwnd, dev, &capErr)
+                                  : capture_.StartMonitor(settings_.hmon, dev, &capErr));
     if (!capOk) {
         error_ = capErr;
         if (settings_.onLog) settings_.onLog("yakalama açılmadı: " + capErr);
@@ -268,6 +270,33 @@ void MirrorSession::PaceBody() {
 
 void MirrorSession::RequestKeyframe() {
     encoder_.ForceKeyframe();
+}
+
+bool MirrorSession::SwitchTarget(HWND hwnd, HMONITOR hmon) {
+    if (!running_.load()) return false;
+    const bool ok = capture_.SwitchTarget(hwnd, hmon);
+    if (ok) {
+        settings_.hwnd = hwnd;
+        settings_.hmon = hmon;
+        RequestKeyframe();
+        if (hwnd) {
+            DWORD apid = 0;
+            GetWindowThreadProcessId(hwnd, &apid);
+            if (apid != 0 && apid != settings_.audioPid) {
+                settings_.audioPid = apid;
+                audio_.Stop();
+                std::string aerr;
+                if (audio_.Start(apid,
+                                 [this](const int16_t* pcm, size_t frames, double hostSeconds) {
+                                     if (audioSender_) audioSender_->SendPcm(pcm, frames, hostSeconds);
+                                 },
+                                 settings_.onLog, &aerr, settings_.muteLocalAudio)) {
+                    audioOn_.store(true);
+                }
+            }
+        }
+    }
+    return ok;
 }
 
 void MirrorSession::Stop() {
