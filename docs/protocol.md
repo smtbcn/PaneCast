@@ -395,8 +395,11 @@ unrelated to loss).
 - The broadcaster produces the RTP timestamp at 90 kHz from `pts` relative to the common root (§5.1); the
   receiver renders **immediately** with `releaseOutputBuffer(idx, true)` (on a live projection, waiting for
   the frame increases latency).
-- The receiver's queue is limited to 3 AUs; when it fills, the **oldest** is dropped (`drop_q`), so no
-  backlog builds up.
+- The receiver's queue is limited to 12 AUs (200 ms at 60 fps, the same scale as the latency jump
+  threshold). When it fills, the current GOP is skipped (`drop_q`) and the receiver waits for the next
+  key frame, so no backlog builds up; a burst that arrives after a short network stall fits in the queue
+  instead of forcing a GOP skip. While waiting for the key frame, every dropped P-frame also re-arms the
+  IDR request (rate-limited to one per 2 s).
 - Latency measurement: the moment an AU is handed to the decoder is written into a FIFO, and it is taken
   out in order at render time (the order is preserved because there are no B-frames). `presentationTimeUs`
   is NOT used — this decoder re-bases it. `inflight = fed - rendered` gives the real backlog.

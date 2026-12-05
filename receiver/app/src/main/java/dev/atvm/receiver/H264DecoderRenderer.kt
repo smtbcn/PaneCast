@@ -21,8 +21,11 @@ class H264DecoderRenderer {
     companion object {
         private const val TAG = "ATVM-Decoder"
         private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
-        /** Kuyrukta bu sayıdan eski AU varsa düşürülür: canlı yansıtmada gecikme biriktirmeyiz. */
-        private const val QUEUE_CAPACITY = 3
+        /** Kuyruk taşarsa GOP atlanır. 3 idi: ağ takılmasından sonra yığınla gelen geç kareler (ve
+         *  büyük anahtar karenin ardındaki P'ler) kuyruğu taşırıp üst üste GOP atlatıyordu (ölçüldü:
+         *  YouTube, drop_q 5→9, ~2 sn görüntü yok). 12 kare (60 fps'te 200 ms, LATENCY_JUMP_MS
+         *  ile aynı ölçek) yığını çözücüye yutturur; sürekli geri kalmada yine GOP atlanır. */
+        private const val QUEUE_CAPACITY = 12
         /** Besleme tavanı YOK: çözücü girdi verdikçe beslenir; birikinti, son çıkan karenin
          *  gerçek gecikmesiyle (pts eşlemesi) ölçülüp GOP atlanarak temizlenir. */
         private const val LATENCY_JUMP_MS = 220.0
@@ -66,6 +69,10 @@ class H264DecoderRenderer {
     val flushes = AtomicLong(0)
     /** true → kuyruk taşması sonrası bir sonraki anahtar kareye kadar her şey atılır. */
     private val awaitKey = AtomicBoolean(false)
+    /** GOP atlamasının başladığı an (nanoTime; 0 → atlama yok) ve atılan sayacın o anki tabanı:
+     *  toparlanma süresi günlüğe yazılır. Yalnız ölçüm; iş parçacığı yarışı sayıyı etkilemez. */
+    @Volatile private var skipSinceNs = 0L
+    @Volatile private var skipDroppedBase = 0L
     /** Kilitlenme kurtarma isteği: üst katman çözücüyü boşaltıp anahtar kare ister. */
     @Volatile var onStalled: (() -> Unit)? = null
     /** Çözücünün gerçek çıktı boyutu (kırpma sonrası, piksel): yerleşim kaynağı budur, `start` değil. */
@@ -191,7 +198,7 @@ class H264DecoderRenderer {
         fed.set(0); droppedNoInput.set(0); decodeError.set(0); stalledPastPrime.set(0)
         droppedBacklog.set(0); droppedResync.set(0); droppedNotKey.set(0); tryAgain.set(0)
         droppedInDecoder.set(0); ptsMiss.set(0); lastLatencyMs = 0.0
-        awaitKey.set(false)
+        awaitKey.set(false); skipSinceNs = 0L
         synchronized(latencyLock) { pending.clear(); recentLatency.clear() }
     }
 
@@ -219,20 +226,43 @@ class H264DecoderRenderer {
             return false
         }
         if (awaitKey.get()) {
-            if (!au.keyFrame) { droppedResync.incrementAndGet(); return false }
+            if (!au.keyFrame) {
+                droppedResync.incrementAndGet()
+                // İstek 2 sn sınırına takıldıysa kimse yinelemiyordu; çözücü göndericinin kendi
+                // anahtar karesini bekliyordu (ölçüldü: ~2 sn görüntü yok). Sınır geçince istek buradan gider.
+                onBackpressure?.invoke()
+                return false
+            }
             queue.clear()
             awaitKey.set(false)
+            endSkip()
             return queue.offer(au)
         }
         if (!queue.offer(au)) {
+            val cleared = queue.size
             queue.clear()
             droppedQueueFull.incrementAndGet()
             awaitKey.set(true)
             onBackpressure?.invoke()
-            if (au.keyFrame) { queue.offer(au); awaitKey.set(false) }
+            if (au.keyFrame) { queue.offer(au); awaitKey.set(false) } else beginSkip("kuyruk taştı", cleared + 1)
             return au.keyFrame
         }
         return true
+    }
+
+    private fun beginSkip(reason: String, dropped: Int) {
+        if (skipSinceNs != 0L) return
+        skipSinceNs = System.nanoTime()
+        skipDroppedBase = droppedResync.get() - dropped
+        Log.w(TAG, "GOP atlanıyor ($reason, $dropped AU atıldı): anahtar kare bekleniyor")
+    }
+
+    private fun endSkip() {
+        val t0 = skipSinceNs
+        if (t0 == 0L) return
+        skipSinceNs = 0L
+        Log.i(TAG, "anahtar kareyle toparlandı: ${(System.nanoTime() - t0) / 1_000_000} ms, " +
+            "${droppedResync.get() - skipDroppedBase} AU atıldı")
     }
 
     fun stop() {
@@ -325,8 +355,10 @@ class H264DecoderRenderer {
                 val late = rendered.get() > 0 && !awaitKey.get() &&
                     (lastLatencyMs > LATENCY_JUMP_MS || inFlight() > BACKLOG_JUMP)
                 if (late) {
+                    val cleared = queue.size
                     awaitKey.set(true)
                     queue.clear()
+                    beginSkip("çözücü birikintisi", cleared)
                     droppedBacklog.incrementAndGet()
                     synchronized(latencyLock) { pending.clear() }
                     lastLatencyMs = 0.0
