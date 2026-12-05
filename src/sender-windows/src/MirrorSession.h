@@ -42,12 +42,14 @@ struct MirrorSettings {
     bool synthetic = false;
     /// Donanım kodlayıcı adayının sıra numarası (-1: aygıtla açılan ilk). A/B ölçümü için.
     int codecCandidate = -1;
-    /// Yalnız bu sürecin (ve çocuklarının) sesi yakalanır — ADR-007. 0 = ses kapalı.
-    unsigned long audioPid = 0;
+    /// Pencere yayınında hedef pencerenin sürecinin (ve çocuklarının) sesi yakalanır — ADR-007.
+    /// Süreç AppAudioTap::TargetPid ile seçilir; Explorer penceresinde ses kapalı kalır.
+    bool audio = false;
     /// Ses yalnız TV'den gelir (Mac `muteLocally` karşılığı). Windows'ta oturum susturması
     /// yakalamayı da susturur (ölçüldü 05.12.2026: TV'ye -240 dBFS); bu yüzden oturum
-    /// kısılır ve yakalama aynı oranda büyütülür (AppAudioTap kDuck). Süreç öldürülürse kısma
-    /// oturumda kalır: bir sonraki yayın ya da `winCore unmute <pid>` geri açar.
+    /// kısılır ve yakalama aynı oranda büyütülür (AppAudioTap kDuck). Süreç öldürülürse kısık
+    /// düzey Windows'un uygulama ayarında kalır: winApp'in bir sonraki açılışı, yayın taraması
+    /// ya da `winCore unmute` geri açar.
     bool muteLocalAudio = true;
     std::function<void(const std::string&)> onLog;
 };
@@ -88,6 +90,13 @@ public:
     uint32_t audioRtpBase() const { return epoch_.audioBase(); }
     AppAudioTap::Snapshot audioStats() const { return audio_.snapshot(); }
     uint32_t audioPacketsSent() const { return audioPackets_.load(); }
+    /// Sesin TV'ye gitmeme nedeni (`audio` istendiği hâlde): açılış sonucu ya da yayın sırasında
+    /// yakalayıcının bildirdiği durum.
+    AppAudioTap::Problem audioProblem() const;
+    /// Yalnız ses yakalayıcısını durdurur ve yerel düzeyleri geri kurar (oturum kapanışı).
+    /// Yayın kilidine girmez: kapanış yolu Stop/SwitchTarget'ı bekleyen bir iş parçacığına
+    /// takılmasın.
+    void StopAudio() { audio_.Stop(); }
 
     // Telemetri: kodlama gecikmesi ve hattan geçen paketler.
     double encodeP50Ms() const;
@@ -127,7 +136,9 @@ private:
     std::unique_ptr<RtpAudioSender> audioSender_;
     AppAudioTap audio_;
     uint32_t audioSsrc_ = 0;
+    DWORD audioPid_ = 0;
     std::atomic<bool> audioOn_ { false };
+    std::atomic<int> audioProblem_ { static_cast<int>(AppAudioTap::Problem::None) };
     std::atomic<bool> selfStopped_ { false };
     std::atomic<bool> mediaOpen_ { false };
     std::atomic<uint32_t> audioPackets_ { 0 };

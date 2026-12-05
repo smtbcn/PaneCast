@@ -17,6 +17,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -35,6 +36,14 @@ public:
     using PcmFn = std::function<void(const int16_t* pcm, size_t frames, double hostSeconds)>;
     using LogFn = std::function<void(const std::string&)>;
 
+    /// Sesin TV'ye gitmeme nedeni (arayüz uyarısı için).
+    enum class Problem {
+        None,
+        Unavailable,   // process loopback açılamadı ya da yeniden açılamıyor
+        Shell,         // pencere Windows kabuğunun (Explorer): ağacı bütün uygulamaları kapsar
+        MixerMuted,    // uygulama ses karıştırıcıda susturulmuş: kaynak sessiz, yakalama da
+    };
+
     AppAudioTap() = default;
     ~AppAudioTap();
     AppAudioTap(const AppAudioTap&) = delete;
@@ -51,15 +60,24 @@ public:
     };
     static std::vector<SessionInfo> ProbeSessions(std::string* err);
 
-    /// rootPid ağacı için yakalamayı açar (iş parçacığında; hata `snapshot().lastError`).
-    /// `muteLocal`: ses yalnız TV'de (Mac'in `muteLocally` karşılığı). Windows oturumu
-    /// susturunca yakalama da susar; bu yüzden oturum düzeyi -100 dB'e kısılır ve yakalama
-    /// aynı oranda geri büyütülür (AppAudioTap.cpp kDuck). Yayın bitince düzey geri gelir.
+    /// Pencerenin sesinin yakalanacağı süreç: pencere sahibi, UWP'de çerçeve ana bilgisayarı
+    /// (ApplicationFrameHost) yerine içindeki uygulamanın süreci. Pencere Windows kabuğunun
+    /// (Explorer) ise 0 döner: onun süreç ağacı bütün uygulamaları kapsar, ADR-007'ye aykırı
+    /// olur. 0'da `why` nedeni taşır.
+    static DWORD TargetPid(HWND hwnd, std::string* why);
+
+    /// rootPid ağacı için yakalamayı açar ve açılışın gerçek sonucunu döner (hata `err`'de ve
+    /// `snapshot().lastError`'da). `muteLocal`: ses yalnız TV'de (Mac'in `muteLocally`
+    /// karşılığı). Windows oturumu susturunca yakalama da susar; bu yüzden oturum düzeyi -100 dB'e
+    /// kısılır ve yakalama aynı oranda geri büyütülür (AppAudioTap.cpp kDuck). Yayın bitince düzey
+    /// geri gelir.
     bool Start(DWORD rootPid, PcmFn onPcm, LogFn log, std::string* err, bool muteLocal);
 
     /// Çöken/öldürülen bir koşumun kısık bıraktığı oturum düzeylerini geri kurar; eski
     /// sürümlerin hedef ağaçta bıraktığı susturmayı da kaldırır. rootPid 0 → bütün oturumlar.
     static int RestoreLocal(DWORD rootPid, std::string* err);
+    /// Yakalama biter ve yerel düzeyler geri kurulmuş olarak döner. Birden çok iş parçacığından
+    /// çağrılabilir (kapanış yolu ile yayın durdurma aynı anda gelebilir).
     void Stop();
 
     struct Snapshot {
@@ -76,6 +94,9 @@ public:
         long long droppedFrames = 0;
         /// Kısılmamış ses karıştığı için TV'ye sessiz gönderilen yakalama paketi sayısı.
         long long guardDrops = 0;
+        /// Yakalama istemcisinin yeniden açılma sayısı (hata ya da varsayılan aygıt değişimi).
+        int reopens = 0;
+        Problem problem = Problem::None;
         double peak = 0.0;           // son bloğun mutlak tepe değeri 0..1
         std::string lastError;
     };
@@ -83,6 +104,8 @@ public:
 
 private:
     void Loop();
+    void SignalInit(int state);
+    void UpdateProblemLocked();
 
     DWORD rootPid_ = 0;
     bool muteLocal_ = false;
@@ -90,8 +113,15 @@ private:
     LogFn log_;
     std::atomic<bool> stop_ { false };
     std::thread worker_;
+    /// Start/Stop aynı anda koşamaz (UI, kapanış ve işçi iş parçacığı çağırabilir).
+    std::mutex lifeMu_;
+    std::mutex initMu_;
+    std::condition_variable initCv_;
+    int initState_ = 0;              // 0 bekliyor, 1 açıldı, 2 açılamadı
     mutable std::mutex mu_;
     Snapshot snap_;
+    bool lostCapture_ = false;
+    bool mixerMuted_ = false;
 };
 
 }  // namespace atvm

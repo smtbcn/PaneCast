@@ -223,6 +223,8 @@ struct UiState {
     bool tvDisplayMode = false;
     HMONITOR selMonitor = nullptr;
     std::string castInfo, codec, hint;
+    /// Yayın sürerken ses TV'ye gitmiyorsa ipucu satırı nedeni gösterir (uyarı rengiyle).
+    bool audioWarn = false;
     /// Ana ekranın altındaki kısa uyarı şeridi: reddedilen Başlat gibi tek satırlık
     /// nedenler olaylar sayfasına gömülmesin (ölçülen kullanıcı hatası: "hiçbir hareket
     /// yok" — sebep olaylar sayfasındaydı, ana ekran suskun kalıyordu).
@@ -1099,7 +1101,8 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool st
         else if (snap.tvs.empty()) hintShown = TT(TextKey::hintNoTv);
         else if (snap.selWin < 0 && !snap.tvDisplayMode) hintShown = TT(TextKey::hintPickWindow);
         else hintShown = TT(TextKey::uiStatusReady);
-        Line(hintShown, {L.inset, hy, wd - kPad, hy + kHintH}, fBody, failed ? P().bad : P().dim);
+        Line(hintShown, {L.inset, hy, wd - kPad, hy + kHintH}, fBody,
+             failed ? P().bad : (snap.casting && snap.audioWarn) ? P().warn : P().dim);
         (void)TT(TextKey::hintTvNoAddress); (void)TT(TextKey::hintTvLooksOff); (void)TT(TextKey::hintTvOpenApp);
         (void)TT(TextKey::hintTvWantsWindow); (void)TT(TextKey::hintForgetNoTarget); (void)TT(TextKey::hintPermissionNeeded);
 
@@ -1698,13 +1701,13 @@ void WorkerBody() {
             const auto as = g_mirror.audioStats();
             const uint32_t ap = g_mirror.audioPacketsSent();
             if (since >= 5.0) {
-                char b[160];
+                char b[200];
                 snprintf(b, sizeof(b),
                          "SES üretilen=%.0f blk/s paketlenen=%.0f pkt/s oturum=%d tepe=%.2f "
-                         "sürekliks=%lld düşen=%lld",
+                         "sürekliks=%lld düşen=%lld koruma=%lld",
                          static_cast<double>(as.blocks - prevBlocks) / since,
                          static_cast<double>(ap - prevAudioPkts) / since, as.sessions, as.peak,
-                         as.discontinuities, as.droppedFrames);
+                         as.discontinuities, as.droppedFrames, as.guardDrops);
                 Log(b);
                 prevBlocks = as.blocks;
                 prevAudioPkts = ap;
@@ -1771,6 +1774,8 @@ void WorkerBody() {
         std::string lostEvent;
         int lostLevel = 0;
         bool lostStop = false;
+        const AppAudioTap::Problem audioProb =
+            g_mirror.running() ? g_mirror.audioProblem() : AppAudioTap::Problem::None;
         {
             std::lock_guard<std::mutex> lk(g_mu);
             g.tvs = std::move(tvs);
@@ -1853,7 +1858,15 @@ void WorkerBody() {
                 snprintf(b, sizeof(b), "%.0f fps · %.1f Mbps · p50 %.1f ms", t.fps, t.mbps,
                          t.latency);
                 g.hint = std::string(b) + (g.codec.empty() ? "" : " · " + g.codec);
+                g.audioWarn = audioProb != AppAudioTap::Problem::None;
+                if (g.audioWarn)
+                    g.hint = S(T(audioProb == AppAudioTap::Problem::Shell ? TextKey::audioShell
+                                 : audioProb == AppAudioTap::Problem::MixerMuted
+                                     ? TextKey::audioMixerMuted
+                                     : TextKey::audioUnavailable,
+                                 g.en));
             } else {
+                g.audioWarn = false;
                 g.hint = S(T(g.selWin >= 0 ? TextKey::hintPickWindow : TextKey::hintPickWindow,
                              g.en));
             }
@@ -1881,11 +1894,7 @@ MirrorSettings CastSettings(bool tvMode, HWND target, HMONITOR monitor, int prof
                     : nullptr;
     m.synthetic = g_synthetic;
     m.codecCandidate = g_codec;
-    if (m.hwnd) {   // ADR-007: yalnız bu pencerenin sürecinin (ve çocuklarının) sesi yakalanır.
-        DWORD apid = 0;
-        GetWindowThreadProcessId(m.hwnd, &apid);
-        m.audioPid = apid;
-    }
+    m.audio = m.hwnd != nullptr;   // ADR-007: yalnız bu pencerenin sürecinin (ve çocuklarının) sesi
     m.muteLocalAudio = g_muteLocal;
     m.fps = kProfileFps[profile];
     m.bitrate = kProfileBps[profile];
@@ -3405,6 +3414,15 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 PostMessageW(h, kClosed, 0, 0);
             });
             return 0;
+        case WM_QUERYENDSESSION:
+            return TRUE;
+        case WM_ENDSESSION:
+            // Oturum kapanıyor: süreç bu mesajdan hemen sonra öldürülebilir. Kısık oturum
+            // düzeyleri Windows'un uygulama ayarında kalır; yakalama burada, eşzamanlı durur
+            // ve düzeyler geri kurulmadan dönülmez. (Tam bırakma ayrı iş parçacığında olduğu
+            // için burada yalnız ses; AppAudioTap::Stop kilit tutan kimseyi beklemez.)
+            if (wp) g_mirror.StopAudio();
+            return 0;
         case kClosed:
             if (g_closer.joinable()) g_closer.join();
             DestroyWindow(h);
@@ -3592,6 +3610,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     AddEvent(id.empty() ? "kimlik üretilemedi" : ("yayıncı: " + HostName() + " · v" + kVersion));
     if (!note.empty()) AddEvent("depo taşındı: " + note);
+    {
+        // Önceki koşum çöktüyse ya da öldürüldüyse kısık kalan uygulama düzeyleri (Windows bunu
+        // uygulamanın ayarı olarak saklar) tek açılışta geri kurulur.
+        std::string rerr;
+        const int freed = AppAudioTap::RestoreLocal(0, &rerr);
+        if (freed > 0)
+            AddEvent("ses: önceki koşumdan kısık kalan " + std::to_string(freed) +
+                         " uygulama sesi geri açıldı", 1);
+        else if (freed < 0)
+            AddEvent("ses: kısık oturum taraması yapılamadı: " + rerr, 1);
+    }
 
     ShowWindow(g_hwnd, SW_SHOWDEFAULT);
     UpdateWindow(g_hwnd);

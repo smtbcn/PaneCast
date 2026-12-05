@@ -491,6 +491,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         Sleep(static_cast<DWORD>(secs * 1000));
+        const auto stats = tap.snapshot();
         tap.Stop();
         const uint32_t bytes = static_cast<uint32_t>(pcm.size() * 2);
         auto w32 = [](FILE* f, uint32_t v) {
@@ -516,8 +517,10 @@ int main(int argc, char** argv) {
             if (d > std::max<long long>(static_cast<long long>(2 * inner), 2000)) ++jump;
             peak = std::max(peak, llabs(static_cast<long long>(pcm[i])));
         }
-        printf("AUDIODUMP=ok çerçeve=%zu tepe=%lld tik=%lld tik/sn=%.2f yol=%s\n",
-               pcm.size() / 2, peak, jump, jump / secs, out.c_str());
+        printf("AUDIODUMP=ok çerçeve=%zu tepe=%lld tik=%lld tik/sn=%.2f koruma=%lld "
+               "yenidenAçma=%d sorun=%d yol=%s\n",
+               pcm.size() / 2, peak, jump, jump / secs, stats.guardDrops, stats.reopens,
+               static_cast<int>(stats.problem), out.c_str());
         printf("%s", logs.c_str());
         return 0;
     }

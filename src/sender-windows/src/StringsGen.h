@@ -169,6 +169,9 @@ enum class TextKey {
     wordNo,
     chipTargetLine,
     chipChannelLine,
+    audioUnavailable,
+    audioShell,
+    audioMixerMuted,
     kCount
 };
 
@@ -336,7 +339,10 @@ inline constexpr TextPair kText[] = {
     {"var", "yes"},
     {"yok", "no"},
     {"%1$@ · %2$@", "%1$@ · %2$@"},
-    {"%1$@ · %2$@", "%1$@ · %2$@"}
+    {"%1$@ · %2$@", "%1$@ · %2$@"},
+    {"Uygulama sesi yakalanamıyor (Windows sürümü desteklemiyor olabilir); yayın sessiz", "Can't capture app audio (this Windows version may not support it); the stream is silent"},
+    {"Bu pencerenin sesi ayrılamıyor (Windows kabuğu); yayın sessiz", "This window's audio can't be isolated (Windows shell); the stream is silent"},
+    {"Uygulama ses karıştırıcıda susturulmuş; TV de sessiz kalır", "The app is muted in the volume mixer; the TV stays silent too"}
 };
 
 /// `en=false` → Türkçe. Anahtarın ham değeri yalnız tanıda kullanılır (olay günlüğü).
@@ -505,7 +511,10 @@ inline const char* KeyName(TextKey k) {
         "word.yes",
         "word.no",
         "chip.target.line",
-        "chip.channel.line"
+        "chip.channel.line",
+        "audioUnavailable",
+        "audioShell",
+        "audioMixerMuted"
     };
     const size_t i = static_cast<size_t>(k);
     return i < std::size(names) ? names[i] : "?";

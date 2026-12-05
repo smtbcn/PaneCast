@@ -158,18 +158,28 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
     }
 
     // Ses: yalnız yayındaki pencerenin süreç ağacının oturumları yakalanır (ADR-007).
-    // Oturum-çevrimiçi olamayabilir (sessiz uygulama) — o durumda hatayı sessiz geçmeyiz.
-    if (settings_.audioPid != 0) {
-        uint32_t as = rd();
-        if (as == ssrc_ || as == 0) as = rd() ^ 0x5EED0001u;
-        audioSsrc_ = as;
-        audioSender_ = std::make_unique<RtpAudioSender>(sock_, dst, audioSsrc_, epoch_);
-        audioSender_->SetLog(settings_.onLog);
-        std::string aerr;
-        if (!StartAudio(static_cast<DWORD>(settings_.audioPid), &aerr)) {
-            if (settings_.onLog) settings_.onLog("ses yakalama açılamadı: " + aerr);
-            audioSender_.reset();
-            audioSsrc_ = 0;
+    // Açılamazsa hata sessiz geçilmez: günlüğe yazılır, arayüz audioProblem() ile uyarır.
+    audioPid_ = 0;
+    audioProblem_.store(static_cast<int>(AppAudioTap::Problem::None));
+    if (settings_.audio && settings_.hwnd != nullptr) {
+        std::string why;
+        audioPid_ = AppAudioTap::TargetPid(settings_.hwnd, &why);
+        if (audioPid_ == 0) {
+            audioProblem_.store(static_cast<int>(AppAudioTap::Problem::Shell));
+            if (settings_.onLog) settings_.onLog("ses kapalı: " + why);
+        } else {
+            uint32_t as = rd();
+            if (as == ssrc_ || as == 0) as = rd() ^ 0x5EED0001u;
+            audioSsrc_ = as;
+            audioSender_ = std::make_unique<RtpAudioSender>(sock_, dst, audioSsrc_, epoch_);
+            audioSender_->SetLog(settings_.onLog);
+            std::string aerr;
+            if (!StartAudio(audioPid_, &aerr)) {
+                if (settings_.onLog) settings_.onLog("ses yakalama açılamadı: " + aerr);
+                audioProblem_.store(static_cast<int>(AppAudioTap::Problem::Unavailable));
+                audioSender_.reset();
+                audioSsrc_ = 0;
+            }
         }
     }
 
@@ -317,17 +327,31 @@ bool MirrorSession::SwitchTarget(HWND hwnd, HMONITOR hmon) {
     settings_.hmon = hmon;
     RequestKeyframe();
     if (hwnd && audioSender_) {
-        DWORD apid = 0;
-        GetWindowThreadProcessId(hwnd, &apid);
-        if (apid != 0 && apid != settings_.audioPid) {
-            settings_.audioPid = apid;
+        std::string why;
+        const DWORD apid = AppAudioTap::TargetPid(hwnd, &why);
+        if (apid != audioPid_) {
             audio_.Stop();
-            std::string aerr;
-            if (!StartAudio(apid, &aerr) && settings_.onLog)
-                settings_.onLog("ses yakalama açılamadı: " + aerr);
+            audioPid_ = apid;
+            if (apid == 0) {
+                audioOn_.store(false);
+                audioProblem_.store(static_cast<int>(AppAudioTap::Problem::Shell));
+                if (settings_.onLog) settings_.onLog("ses kapalı: " + why);
+            } else {
+                std::string aerr;
+                const bool ok = StartAudio(apid, &aerr);
+                audioProblem_.store(static_cast<int>(ok ? AppAudioTap::Problem::None
+                                                       : AppAudioTap::Problem::Unavailable));
+                if (!ok && settings_.onLog) settings_.onLog("ses yakalama açılamadı: " + aerr);
+            }
         }
     }
     return true;
+}
+
+AppAudioTap::Problem MirrorSession::audioProblem() const {
+    const auto p = static_cast<AppAudioTap::Problem>(audioProblem_.load());
+    if (p != AppAudioTap::Problem::None) return p;
+    return audioOn_.load() ? audio_.snapshot().problem : AppAudioTap::Problem::None;
 }
 
 void MirrorSession::Stop() {

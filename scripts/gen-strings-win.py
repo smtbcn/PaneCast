@@ -51,7 +51,9 @@ def parse(text: str) -> list[tuple[str, str, str, str]]:
     if missing:
         raise SystemExit(f"eksik çeviri kolu: {', '.join(missing[:8])}")
     rows = [(k, literal[k], arms["tr"][k], arms["en"][k]) for k in order]
-    return [win_wording(r) for r in rows]
+    rows = [win_wording(r) for r in rows]
+    rows += [(k, k, f'"{tr}"', f'"{en}"') for k, (tr, en) in WIN_ONLY.items()]
+    return rows
 
 
 # Mac metinleri Apple'e özgü sözcükler taşıyor ("BU MAC'İN KARTI", "bu Mac'ten silindi").
@@ -85,6 +87,22 @@ WIN_WORDING: dict[str, tuple[str, str]] = {
         "Kendi ekranında ne açarsan aç, TV yayını kopmaz.",
         "Pane Cast streams a SEPARATE display for your TV; the windows you move there "
         "— with their audio — play on the TV. Open whatever you like on your own displays; the TV broadcast never stutters."),
+}
+
+
+# Mac'te karşılığı olmayan, yalnız Windows arayüzünün gösterdiği metinler (anahtar sırası Mac
+# anahtarlarından sonra gelir). Process loopback yalnız Windows'ta var: uygulama sesinin neden TV'ye
+# gitmediğini söyleyen uyarılar burada tanımlanır.
+WIN_ONLY: dict[str, tuple[str, str]] = {
+    "audioUnavailable": (
+        "Uygulama sesi yakalanamıyor (Windows sürümü desteklemiyor olabilir); yayın sessiz",
+        "Can't capture app audio (this Windows version may not support it); the stream is silent"),
+    "audioShell": (
+        "Bu pencerenin sesi ayrılamıyor (Windows kabuğu); yayın sessiz",
+        "This window's audio can't be isolated (Windows shell); the stream is silent"),
+    "audioMixerMuted": (
+        "Uygulama ses karıştırıcıda susturulmuş; TV de sessiz kalır",
+        "The app is muted in the volume mixer; the TV stays silent too"),
 }
 
 
