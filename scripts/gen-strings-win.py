@@ -103,6 +103,48 @@ WIN_ONLY: dict[str, tuple[str, str]] = {
     "audioMixerMuted": (
         "Uygulama ses karıştırıcıda susturulmuş; TV de sessiz kalır",
         "The app is muted in the volume mixer; the TV stays silent too"),
+    "pinRejected": (
+        "PIN tutmadı — TV'de görünen YENİ kodu girin",
+        "The PIN didn't match — enter the NEW code shown on the TV"),
+    "pinBadFormat": (
+        "PIN 6 rakam olmalı",
+        "The PIN must be 6 digits"),
+    "pinLocked": (
+        "Çok fazla hatalı deneme: TV %1$@ sn kilitli",
+        "Too many wrong attempts: the TV is locked for %1$@ s"),
+    "pinExpired": (
+        "PIN süresi doldu, TV bağlantıyı kapattı",
+        "The PIN expired and the TV closed the connection"),
+    "castConnectFailed": (
+        "TV'ye bağlanılamadı: %1$@:%2$@",
+        "Couldn't connect to the TV: %1$@:%2$@"),
+    "castHelloRejected": (
+        "Selamlama kabul edilmedi: %1$@",
+        "The greeting was not accepted: %1$@"),
+    "castProofFailed": (
+        "Kanıt doğrulanamadı: %1$@",
+        "Couldn't verify the proof: %1$@"),
+    "castStartNotSent": (
+        "Başlat komutu gönderilemedi",
+        "Couldn't send the start command"),
+    "castTvNoAnswer": (
+        "TV yayını açmadı: yanıt yok",
+        "The TV didn't open the stream: no answer"),
+    "castTvNotOpened": (
+        "TV yayını açmadı: %1$@",
+        "The TV didn't open the stream: %1$@"),
+    "evtPairRefusedCasting": (
+        "Eşleşme reddi: yayın sürüyor",
+        "Pairing refused: a stream is running"),
+    "evtPairRefusedStarting": (
+        "Eşleşme reddi: yayın kuruluyor",
+        "Pairing refused: a stream is starting"),
+    "statusSourceClosedHold": (
+        "Kaynak pencere kapandı; son kare yayında",
+        "The source window closed; the last frame stays on air"),
+    "evtFindTvDone": (
+        "TV Bul: %1$@ TV bulundu",
+        "Find TV: %1$@ found"),
 }
 
 

@@ -6,13 +6,110 @@
 
 #include <ws2tcpip.h>
 
+#include <algorithm>
+#include <mutex>
+
 #pragma comment(lib, "dnsapi.lib")
 
 namespace atvm {
 namespace {
 constexpr DWORD kRegisterWaitMs = 5000;
 constexpr DWORD kDeregisterWaitMs = 2000;
+constexpr size_t kMaxBrowsed = 16;
+constexpr wchar_t kTvService[] = L"_atvm._tcp.local";
+
+struct BrowseCtx {
+    std::mutex mu;
+    std::vector<std::wstring> instances;
+};
+
+struct ResolveCtx {
+    HANDLE done = nullptr;
+    std::string host;
+};
+
+VOID WINAPI OnBrowse(DWORD, PVOID ctx, PDNS_RECORD rec) {
+    auto* c = static_cast<BrowseCtx*>(ctx);
+    for (PDNS_RECORD r = rec; r != nullptr; r = r->pNext) {
+        const auto* w = reinterpret_cast<const DNS_RECORDW*>(r);
+        if (w->wType != DNS_TYPE_PTR || w->Data.PTR.pNameHost == nullptr) continue;
+        std::lock_guard<std::mutex> lk(c->mu);
+        if (std::find(c->instances.begin(), c->instances.end(), w->Data.PTR.pNameHost) ==
+            c->instances.end())
+            c->instances.emplace_back(w->Data.PTR.pNameHost);
+    }
+    if (rec != nullptr) DnsRecordListFree(rec, DnsFreeRecordList);
+}
+
+VOID WINAPI OnResolve(DWORD status, PVOID ctx, PDNS_SERVICE_INSTANCE inst) {
+    auto* c = static_cast<ResolveCtx*>(ctx);
+    if (inst != nullptr) {
+        if (status == ERROR_SUCCESS && inst->ip4Address != nullptr) {
+            in_addr a {};
+            a.S_un.S_addr = *inst->ip4Address;
+            char buf[INET_ADDRSTRLEN] = {};
+            if (inet_ntop(AF_INET, &a, buf, sizeof(buf)) != nullptr) c->host = buf;
+        }
+        DnsServiceFreeInstance(inst);
+    }
+    SetEvent(c->done);
+}
 }  // namespace
+
+std::vector<BrowsedTv> BrowseTvs(double seconds, const std::atomic<bool>& quit) {
+    std::vector<BrowsedTv> found;
+    BrowseCtx bc;
+    DNS_SERVICE_BROWSE_REQUEST br = {};
+    br.Version = DNS_QUERY_REQUEST_VERSION1;
+    br.QueryName = kTvService;
+    br.pBrowseCallback = OnBrowse;
+    br.pQueryContext = &bc;
+    DNS_SERVICE_CANCEL bcancel = {};
+    if (DnsServiceBrowse(&br, &bcancel) != DNS_REQUEST_PENDING) return found;
+    for (int i = 0, n = static_cast<int>(seconds * 10); i < n && !quit.load(); ++i) Sleep(100);
+    DnsServiceBrowseCancel(&bcancel);
+    // İptalden sonra gecikmiş bir geri çağrı bc'ye yazmasın: kısa bekleme, sonra kopya alınır.
+    Sleep(200);
+    std::vector<std::wstring> names;
+    { std::lock_guard<std::mutex> lk(bc.mu); names = bc.instances; }
+    if (names.size() > kMaxBrowsed) names.resize(kMaxBrowsed);
+
+    std::vector<ResolveCtx> rc(names.size());
+    std::vector<DNS_SERVICE_CANCEL> rcancel(names.size());
+    std::vector<bool> pending(names.size(), false);
+    for (size_t i = 0; i < names.size(); ++i) {
+        rc[i].done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        DNS_SERVICE_RESOLVE_REQUEST rr = {};
+        rr.Version = DNS_QUERY_REQUEST_VERSION1;
+        rr.QueryName = const_cast<PWSTR>(names[i].c_str());
+        rr.pResolveCompletionCallback = OnResolve;
+        rr.pQueryContext = &rc[i];
+        pending[i] = DnsServiceResolve(&rr, &rcancel[i]) == DNS_REQUEST_PENDING;
+    }
+    const ULONGLONG until = GetTickCount64() + 2000;
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (!pending[i]) continue;
+        while (!quit.load() && GetTickCount64() < until &&
+               WaitForSingleObject(rc[i].done, 100) == WAIT_TIMEOUT) {}
+        if (WaitForSingleObject(rc[i].done, 0) != WAIT_OBJECT_0) {
+            DnsServiceResolveCancel(&rcancel[i]);
+            WaitForSingleObject(rc[i].done, 500);
+        }
+    }
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (rc[i].done != nullptr) CloseHandle(rc[i].done);
+        if (rc[i].host.empty()) continue;
+        std::string label;
+        for (wchar_t ch : names[i]) {
+            if (ch == L'.') break;
+            label.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+        }
+        const bool dup = std::any_of(found.begin(), found.end(),
+                                     [&](const BrowsedTv& f) { return f.host == rc[i].host; });
+        if (!dup) found.push_back({label, rc[i].host});
+    }
+    return found;
+}
 
 VOID WINAPI SenderRegistrar::OnRegister(DWORD status, PVOID ctx, PDNS_SERVICE_INSTANCE) {
     auto* self = static_cast<SenderRegistrar*>(ctx);

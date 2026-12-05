@@ -96,6 +96,116 @@ std::vector<std::pair<size_t, size_t>> Nals(const uint8_t* d, size_t len) {
     return out;
 }
 
+/// RBSP bit okuyucu (H.264 7.2): öykünme önleme baytları (00 00 03) çıkarılarak okunur.
+class BitReader {
+public:
+    BitReader(const uint8_t* d, size_t n) {
+        int zeros = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (zeros >= 2 && d[i] == 3) { zeros = 0; continue; }
+            rbsp_.push_back(d[i]);
+            zeros = d[i] == 0 ? zeros + 1 : 0;
+        }
+    }
+    unsigned Bit() {
+        if (pos_ >= rbsp_.size() * 8) return 0;
+        const unsigned b = (rbsp_[pos_ >> 3] >> (7 - (pos_ & 7))) & 1u;
+        ++pos_;
+        return b;
+    }
+    unsigned Bits(int n) {
+        unsigned v = 0;
+        while (n-- > 0) v = (v << 1) | Bit();
+        return v;
+    }
+    unsigned Ue() {
+        int z = 0;
+        while (Bit() == 0 && z < 31) ++z;
+        return ((1u << z) - 1) + Bits(z);
+    }
+    int Se() {
+        const unsigned k = Ue();
+        return (k & 1) ? static_cast<int>((k + 1) / 2) : -static_cast<int>(k / 2);
+    }
+
+private:
+    std::vector<uint8_t> rbsp_;
+    size_t pos_ = 8;   // NAL başlık baytı atlanır
+};
+
+/// SPS'in profil, kısıt bayrakları, seviye ve görüntü boyutu (7.3.2.1.1). ADR-005 kanıtı:
+/// Constrained Baseline = profile_idc 66 + constraint_set1_flag.
+std::string DescribeSps(const uint8_t* d, size_t n) {
+    BitReader r(d, n);
+    const unsigned profile = r.Bits(8), flags = r.Bits(8), level = r.Bits(8);
+    r.Ue();   // seq_parameter_set_id
+    static const unsigned kHigh[] = { 100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135 };
+    if (std::find(std::begin(kHigh), std::end(kHigh), profile) != std::end(kHigh)) {
+        if (r.Ue() == 3) r.Bit();
+        r.Ue();
+        r.Ue();
+        r.Bit();
+        if (r.Bit()) return "SPS profile_idc=" + std::to_string(profile) + " (ölçek matrisi: boyut okunmadı)";
+    }
+    r.Ue();   // log2_max_frame_num_minus4
+    const unsigned poc = r.Ue();
+    if (poc == 0) {
+        r.Ue();
+    } else if (poc == 1) {
+        r.Bit();
+        r.Se();
+        r.Se();
+        for (unsigned i = r.Ue(); i > 0; --i) r.Se();
+    }
+    const unsigned refs = r.Ue();
+    r.Bit();
+    const unsigned wMbs = r.Ue() + 1, hMap = r.Ue() + 1;
+    const unsigned frameMbsOnly = r.Bit();
+    if (!frameMbsOnly) r.Bit();
+    r.Bit();
+    unsigned cl = 0, cr = 0, ct = 0, cb = 0;
+    if (r.Bit()) {
+        cl = r.Ue();
+        cr = r.Ue();
+        ct = r.Ue();
+        cb = r.Ue();
+    }
+    const unsigned w = wMbs * 16 - 2 * (cl + cr);
+    const unsigned h = (2 - frameMbsOnly) * hMap * 16 - 2 * (2 - frameMbsOnly) * (ct + cb);
+    char b[200];
+    snprintf(b, sizeof(b),
+             "SPS profile_idc=%u kısıt=0x%02X (set0=%u set1=%u set2=%u) seviye=%u.%u boyut=%ux%u "
+             "ref=%u poc=%u", profile, flags, (flags >> 7) & 1, (flags >> 6) & 1, (flags >> 5) & 1,
+             level / 10, level % 10, w, h, refs, poc);
+    return b;
+}
+
+/// PPS'in Baseline dışı araç bayrakları: CABAC, dilim grupları (FMO), yedek resim.
+/// Üçü de kapalıysa profile_idc 66 akış Constrained Baseline sınırları içindedir (A.2.1/A.2.2).
+std::string DescribePps(const uint8_t* d, size_t n) {
+    BitReader r(d, n);
+    r.Ue();
+    r.Ue();
+    const unsigned cabac = r.Bit();
+    r.Bit();
+    const unsigned sliceGroups = r.Ue() + 1;
+    if (sliceGroups > 1) return "PPS dilim_grubu=" + std::to_string(sliceGroups) + " (FMO: Constrained Baseline DEĞİL)";
+    r.Ue();
+    r.Ue();
+    const unsigned weighted = r.Bit();
+    const unsigned bipred = r.Bits(2);
+    r.Se();
+    r.Se();
+    r.Se();
+    r.Bit();
+    r.Bit();
+    const unsigned redundant = r.Bit();
+    char b[160];
+    snprintf(b, sizeof(b), "PPS entropi=%s dilim_grubu=1 ağırlıklı=%u/%u yedek_resim=%u",
+             cabac ? "CABAC" : "CAVLC", weighted, bipred, redundant);
+    return b;
+}
+
 bool HasIdrNal(const uint8_t* d, size_t len) {
     for (const auto& n : Nals(d, len)) {
         if (n.first < len && (d[n.first] & 0x1F) == 5) return true;
@@ -250,6 +360,7 @@ struct H264Encoder::Impl {
     int outLogged = 0;
     int otherEvents = 0;              // NeedInput/HaveOutput dışı olaylar (sınırlı log)
     int renegotiates = 0;             // akış değişikliği yeniden pazarlık sayısı (sınırlı)
+    std::string lastSps, lastPps;     // son günlüğe yazılan parametre kümeleri (ham NAL)
     std::function<void(const std::string&)> log;
     std::unordered_map<int, LARGE_INTEGER> fedAt;
     std::mutex latMu;
@@ -450,6 +561,17 @@ struct H264Encoder::Impl {
                     }
                     const int idx = frameTick > 0 ? static_cast<int>(t / frameTick) : 0;
                     const bool key = HasIdrNal(d, len);
+                    // Parametre kümeleri değiştiğinde (açılış, yeniden kurulum) bir kez yazılır.
+                    for (const auto& n : log ? Nals(d, len) : std::vector<std::pair<size_t, size_t>>()) {
+                        const int type = d[n.first] & 0x1F;
+                        if (type != 7 && type != 8) continue;
+                        std::string& seen = type == 7 ? lastSps : lastPps;
+                        const std::string raw(reinterpret_cast<const char*>(d + n.first), n.second);
+                        if (raw == seen) continue;
+                        seen = raw;
+                        log(codecName + ": " + (type == 7 ? DescribeSps(d + n.first, n.second)
+                                                          : DescribePps(d + n.first, n.second)));
+                    }
                     std::vector<uint8_t> au;
                     ToAnnexB(d, len, au);
                     LARGE_INTEGER at {};
@@ -784,7 +906,23 @@ bool H264Encoder::Open(ID3D11Device* dev, const EncodeProfile& profile, OutputFn
             impl_->mft = cand;
             impl_->act = acts[i];              // kapanışta ShutdownObject bununla yapılır
             impl_->codecName = name;
-            if (impl_->log) impl_->log("kodlayıcı: " + impl_->codecName);
+            if (impl_->log) {
+                // Kimlik: satıcı (VEN_xxxx), donanım URL'si varsa hw, MFT'nin kendi async bayrağı.
+                WCHAR ven[64] = {};
+                acts[i]->GetString(MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, ven, 64, nullptr);
+                UINT32 hwLen = 0;
+                const bool hw = SUCCEEDED(acts[i]->GetStringLength(MFT_ENUM_HARDWARE_URL_Attribute, &hwLen));
+                UINT32 async = 0;
+                IMFAttributes* ma = nullptr;
+                if (SUCCEEDED(cand->GetAttributes(&ma)) && ma) {
+                    ma->GetUINT32(MF_TRANSFORM_ASYNC, &async);
+                    ma->Release();
+                }
+                impl_->log("kodlayıcı: " + impl_->codecName + " satıcı=" +
+                           (ven[0] ? Narrow(ven) : std::string("?")) + " hw=" + (hw ? "1" : "0") +
+                           " async=" + (async ? "1" : "0") + " aday=" + std::to_string(i) + "/" +
+                           std::to_string(count));
+            }
         }
     }
     mgr->Release();

@@ -115,8 +115,11 @@ MediaUdpSender::MediaUdpSender(SOCKET connectedSocket, uint32_t videoSsrc, long 
       sampleStart_(Now()),
       rtxBucket_(targetRate_ * kRtxShare, targetRate_ * kRtxShare * 0.2, Now()) {
     char v[16] = {};
-    const DWORD n = GetEnvironmentVariableA("PANECAST_DROP_PERMILLE", v, sizeof(v));
-    if (n > 0 && n < sizeof(v)) dropPermille_ = std::clamp(atoi(v), 0, 1000);
+    const DWORD n = GetEnvironmentVariableA("ATVM_DROP_VIDEO_PCT", v, sizeof(v));
+    if (n > 0 && n < sizeof(v)) dropPercent_ = std::clamp(strtod(v, nullptr), 0.0, 100.0);
+    pacerTimer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                         TIMER_ALL_ACCESS);
+    if (!pacerTimer_) pacerTimerError_ = GetLastError();
     waitMs_.reserve(kWaitSamples);
     pacer_ = std::thread([this] { PaceLoop(); });
     rtcpReader_ = std::thread([this] { RtcpLoop(); });
@@ -133,6 +136,7 @@ MediaUdpSender::~MediaUdpSender() {
     rtcpRun_.store(false);
     if (pacer_.joinable()) pacer_.join();
     if (rtcpReader_.joinable()) rtcpReader_.join();
+    if (pacerTimer_) CloseHandle(pacerTimer_);
 }
 
 MediaUdpSender::Counters MediaUdpSender::counters() const {
@@ -179,7 +183,8 @@ void MediaUdpSender::AdaptRate(size_t addedBytes, double now) {
 }
 
 void MediaUdpSender::DropOldest(size_t limit, int* packets, int* aus) {
-    // En yeni kare her zaman kalır; atma kare sınırında yapılır (yarım kare yollanmaz).
+    // En yeni kare her zaman kalır; atma kare sınırında yapılır. Öndeki kare pacer'da kısmen
+    // yollanmış olabilir: kalanı atılır, alıcıdaki yarım kare IDR isteğiyle toparlanır.
     while (pendingBytes_ > limit && !pending_.empty() && pending_.front().au != pending_.back().au) {
         const uint64_t au = pending_.front().au;
         while (!pending_.empty() && pending_.front().au == au) {
@@ -232,9 +237,7 @@ void MediaUdpSender::PacerDropped(int packets, int aus) {
 void MediaUdpSender::SendAudio(const uint8_t* data, size_t len) { RawSend(data, len); }
 
 void MediaUdpSender::PaceLoop() {
-    const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr,
-                                                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                                TIMER_ALL_ACCESS);
+    const HANDLE timer = pacerTimer_;
     std::unique_lock<std::mutex> lk(mu_);
     while (!stopped_) {
         if (pending_.empty()) {
@@ -265,13 +268,12 @@ void MediaUdpSender::PaceLoop() {
         lk.lock();
     }
     lk.unlock();
-    if (timer) CloseHandle(timer);
 }
 
 void MediaUdpSender::TransmitVideo(const std::vector<uint8_t>& packet) {
     const uint16_t seq = static_cast<uint16_t>((packet[2] << 8) | packet[3]);
     ring_.Store(packet.data(), packet.size(), seq);
-    if (dropPermille_ > 0 && std::uniform_int_distribution<int>(0, 999)(dropRng_) < dropPermille_) {
+    if (dropPercent_ > 0 && std::uniform_real_distribution<double>(0.0, 100.0)(dropRng_) < dropPercent_) {
         ++injDrop_;
         return;
     }
@@ -279,7 +281,8 @@ void MediaUdpSender::TransmitVideo(const std::vector<uint8_t>& packet) {
 }
 
 void MediaUdpSender::RawSend(const uint8_t* data, size_t len) {
-    std::lock_guard<std::mutex> lk(sendMu_);
+    // Kilit yok: datagram soketinde her send() tek bir paketi bütün olarak yazar; pacer,
+    // RTCP okuyucu ve ses iş parçacığının eşzamanlı çağrısı paketleri karıştırmaz.
     wireBytes_ += len;
     if (send(sock_, reinterpret_cast<const char*>(data), static_cast<int>(len), 0) == SOCKET_ERROR) {
         ++sendErrors_;

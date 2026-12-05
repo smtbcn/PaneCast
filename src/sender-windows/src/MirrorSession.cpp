@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <memory>
 #include <random>
 #include <thread>
 
@@ -68,9 +70,10 @@ void MirrorSession::OpenSocket(std::string* err) {
         if (err) *err = "UDP soket açılamadı";
         return;
     }
-    // Çekirdekte bekleyen gönderim 64 KB ile sınırlı (Mac maxInflightBytes): pacer zaten
-    // yayıyor; derin tampon bağlantı yavaşladığında gecikmeyi saniyelere çıkarır, ses de
-    // video kuyruğunun arkasında beklerdi. Dolunca send() bekler, pacer kuyruğu taşma kuralına düşer.
+    // Çekirdek gönderim tamponu 64 KB: pacer paketleri hız kovasıyla yaydığı için tampon
+    // normalde boş kalır. Ağ arayüzü geride kalırsa engelleyen send() çağıran iş parçacığını
+    // bekletir ve birikim pacer kuyruğunda kalır (taşma kuralı orada uygulanır). Ses aynı
+    // soketten gittiği için derin tampon sesi videonun arkasında bekletirdi.
     int buf = 64 * 1024;
     setsockopt(sock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&buf), sizeof(buf));
     sockaddr_in dst = {};
@@ -113,6 +116,7 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
         return false;
     }
     settings_ = settings;
+    dev_ = dev;
     profile_ = ProfileForWindow(settings_.hwnd, settings_);
     epoch_ = SessionEpoch::Now(HostSeconds());
     error_.clear();
@@ -136,9 +140,15 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
                                 std::to_string(packets) + " paket atıldı → IDR istendi");
             }
         });
-    if (media->dropPermille() > 0 && settings_.onLog) {
-        settings_.onLog("SINAMA: PANECAST_DROP_PERMILLE=" + std::to_string(media->dropPermille()) +
-                        " — ilk iletimdeki video paketleri düşürülüyor");
+    if (media->dropPercent() > 0 && settings_.onLog) {
+        char b[96];
+        snprintf(b, sizeof(b), "SINAMA: ATVM_DROP_VIDEO_PCT=%g — ilk iletimdeki video paketleri düşürülüyor",
+                 media->dropPercent());
+        settings_.onLog(b);
+    }
+    if (media->pacerTimerError() != 0 && settings_.onLog) {
+        settings_.onLog("pacer: yüksek çözünürlüklü zamanlayıcı açılamadı (hata " +
+                        std::to_string(media->pacerTimerError()) + ") — sleep_for ile bekleniyor");
     }
     sender_ = std::make_unique<RtpVideoSender>(*media, ssrc_, RtpVideoSender::kVideoPayloadType,
                                                epoch_);
@@ -254,46 +264,138 @@ void MirrorSession::PaceBody() {
     int idleTicks = 0;
     int errStreak = 0;
     int capMiss = 0;       // art arda kare alınamayan tik sayısı (log seyreltme için)
-    bool closedSeen = false;                          // kaynak kapandı bayrağı ilk ne zaman görüldü
-    std::chrono::steady_clock::time_point closedAt;
+    bool closedLogged = false;
+    // Kaynak boyutu: ilk karede taban alınır; değişip ~250 ms oturunca kodlayıcı yeni boyutla açılır.
+    int srcW = 0, srcH = 0, pendW = 0, pendH = 0;
+    std::chrono::steady_clock::time_point pendSince;
     CapturedFrame last;      // son bilinen kare: WGC/SCK yalnız DEĞİŞİMDE kare verir,
                              // sabit pencerede kare gelmez → kodlayıcıya eski kareyi
                              // tekrar beslemek zorunlu (ölçüldü: sabit cmd penceresinde
                              // arrived=1, sonra hiç; TV anahtar kare alamıyordu).
     std::string loopErr;
+    // Tik beklemesi yüksek çözünürlüklü zamanlayıcıyla: sleep_until Sleep'e iner ve süreç
+    // penceresi örtülüyken Windows 11 timeBeginPeriod isteğini uygulamaz (~15,6 ms adım).
+    const std::unique_ptr<void, decltype(&CloseHandle)> tickTimer(
+        CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                               TIMER_ALL_ACCESS),
+        &CloseHandle);
     auto nextTick = std::chrono::steady_clock::now();
+    // Teşhis (PANECAST_PACE_DIAG=1): saniyelik tik/yakalama/kodlama sayaçları; ürün yolunda kapalı.
+    char diagEnv[4] = {};
+    const bool diag = GetEnvironmentVariableA("PANECAST_PACE_DIAG", diagEnv, sizeof(diagEnv)) > 0;
+    struct {
+        int ticks = 0, fresh = 0, ok = 0, fail = 0, resets = 0;
+        double lostMs = 0, encMaxMs = 0, gapMaxMs = 0;
+    } d;
+    uint64_t diagArrived = capture_.framesArrived();
+    int diagProduced = encoder_.produced();
+    auto diagAt = nextTick;
+    auto prevIter = nextTick;
+    const auto ms = [](std::chrono::steady_clock::duration x) {
+        return std::chrono::duration<double, std::milli>(x).count();
+    };
     while (running_.load()) {
-        // Kaynak pencere kapandı: boşuna denemeyi bırak (Mac de kapalı kaynakta yayını
-        // sonlandırıyor; burada sonsuz döngü arayüzü de kilitleyip testi engelliyordu).
-        // Kısa bir süre tanınır: arayüz, kapanan pencerenin yerine aynı uygulamanın başka
-        // penceresine geçebilir (SwitchTarget bayrağı sıfırlar); geçemezse yayın biter.
-        if (capture_.sourceClosed()) {
-            const auto now = std::chrono::steady_clock::now();
-            if (!closedSeen) {
-                closedSeen = true;
-                closedAt = now;
-            } else if (now - closedAt > std::chrono::seconds(3)) {
-                if (settings_.onLog) settings_.onLog("yakalama kaynağı kapandı — yayın durduruluyor");
-                selfStopped_.store(true);
-                break;
+        if (diag) {
+            const auto it = std::chrono::steady_clock::now();
+            d.gapMaxMs = std::max(d.gapMaxMs, ms(it - prevIter));
+            prevIter = it;
+            ++d.ticks;
+            if (it - diagAt >= std::chrono::seconds(1) && settings_.onLog) {
+                const uint64_t arrived = capture_.framesArrived();
+                const int produced = encoder_.produced();
+                char b[280];
+                snprintf(b, sizeof(b),
+                         "TEŞHİS-HAT tik=%d wgc=%llu yeni=%d kod=%d red=%d üretim=%d sıfırla=%d "
+                         "kayıp=%.1fms encMax=%.1fms tikMax=%.1fms kodP50=%.2f kodP95=%.2f",
+                         d.ticks, static_cast<unsigned long long>(arrived - diagArrived), d.fresh,
+                         d.ok, d.fail, produced - diagProduced, d.resets, d.lostMs, d.encMaxMs,
+                         d.gapMaxMs, encoder_.encodeP50Ms(), encoder_.encodeP95Ms());
+                settings_.onLog(b);
+                d = {};
+                diagArrived = arrived;
+                diagProduced = produced;
+                diagAt = it;
             }
-        } else {
-            closedSeen = false;
         }
+        // Kaynak pencere kapandı: yayın sürer, son kare yeniden kodlanır ve TV'de kalır
+        // (Mac davranışı, kullanıcı kararı). Yayını durdurmak arayüzün işidir; SwitchTarget
+        // yeni kaynağa geçerse bayrak sıfırlanır.
+        const bool closed = capture_.sourceClosed();
+        if (closed && !closedLogged && settings_.onLog)
+            settings_.onLog("yakalama kaynağı kapandı — son kare yayında kalıyor");
+        closedLogged = closed;
         CapturedFrame cf;
         if (capture_.Latest(&cf, &loopErr)) {
             if (cf.seq != lastSeq) {
                 lastSeq = cf.seq;
                 last = std::move(cf);
+                ++d.fresh;
             }
-        } else if (!loopErr.empty() && running_.load() && settings_.onLog && ++capMiss % 60 == 1) {
+        } else if (!closed && !loopErr.empty() && running_.load() && settings_.onLog &&
+                   ++capMiss % 60 == 1) {
             settings_.onLog("yakalama yok: " + loopErr +
                             (capMiss > 1 ? " (tekrar " + std::to_string(capMiss) + ")" : ""));
             loopErr.clear();
         }
+        if (last.bgra && !settings_.synthetic && (last.width != srcW || last.height != srcH)) {
+            const auto now = std::chrono::steady_clock::now();
+            if (srcW == 0) {
+                srcW = last.width;
+                srcH = last.height;
+            } else if (last.width != pendW || last.height != pendH) {
+                pendW = last.width;
+                pendH = last.height;
+                pendSince = now;
+            } else if (now - pendSince >= std::chrono::milliseconds(250)) {
+                // Boyut oturdu: yayın boyutu yeni orandan türetilir. Değiştiyse kodlayıcı
+                // yeni boyutla açılır; ilk çıkış SPS/PPS + IDR taşır, alıcı çözücüyü SPS'ten kurar.
+                srcW = pendW;
+                srcH = pendH;
+                pendW = pendH = 0;
+                const Size want = VideoGeometry::EncodeSize(srcW, srcH, settings_.boxWidth,
+                                                            settings_.boxHeight);
+                if (want.width != profile_.width || want.height != profile_.height) {
+                    const int oldW = profile_.width, oldH = profile_.height;
+                    std::string rerr;
+                    bool reopened;
+                    {
+                        std::lock_guard<std::mutex> ek(encMu_);
+                        encoder_.Stop();
+                        profile_.width = want.width;
+                        profile_.height = want.height;
+                        reopened = encoder_.Open(
+                            dev_, profile_,
+                            [this](const uint8_t* au, size_t len, int idx, bool key) {
+                                OnEncodedAccessUnit(au, len, idx, key);
+                            },
+                            &rerr, settings_.codecCandidate);
+                    }
+                    if (settings_.onLog) {
+                        settings_.onLog("kaynak boyutu " + std::to_string(srcW) + "x" +
+                                        std::to_string(srcH) + ": yayın boyutu " +
+                                        std::to_string(oldW) + "x" + std::to_string(oldH) + " → " +
+                                        std::to_string(want.width) + "x" +
+                                        std::to_string(want.height) +
+                                        (reopened ? " (kodlayıcı yeniden açıldı)"
+                                                  : " — kodlayıcı açılamadı: " + rerr));
+                    }
+                    if (!reopened) {
+                        error_ = "kodlayıcı yeniden açılamadı: " + rerr;
+                        selfStopped_.store(true);
+                        break;
+                    }
+                    keyframeWanted_.store(true);
+                    diagProduced = encoder_.produced();
+                }
+            }
+        }
         if (keyframeWanted_.exchange(false)) encoder_.ForceKeyframe();
         if (last.bgra) {
-            if (!encoder_.Encode(last.bgra, last.width, last.height, frameIndex, &loopErr)) {
+            const auto encAt = std::chrono::steady_clock::now();
+            const bool encoded = encoder_.Encode(last.bgra, last.width, last.height, frameIndex, &loopErr);
+            d.encMaxMs = std::max(d.encMaxMs, ms(std::chrono::steady_clock::now() - encAt));
+            ++(encoded ? d.ok : d.fail);
+            if (!encoded) {
                 // Hata log'u tik başına değil, ~1 sn'de bir: kısırdöngüde log ve arayüz
                 // şişiyordu (ölçüldü: yüzlerce "çerçeve yüzeyi yok" satırı).
                 if (running_.load() && settings_.onLog && ++errStreak % 60 == 1)
@@ -320,16 +422,29 @@ void MirrorSession::PaceBody() {
                             " " + capture_.diagnostics());
         }
         nextTick += tick;
-        std::this_thread::sleep_until(nextTick);
+        const auto remain = nextTick - std::chrono::steady_clock::now();
+        if (remain > remain.zero()) {
+            LARGE_INTEGER due {};   // göreli, 100 ns birim
+            due.QuadPart = -std::chrono::duration_cast<std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>>(remain).count();
+            if (tickTimer && SetWaitableTimer(tickTimer.get(), &due, 0, nullptr, nullptr, FALSE))
+                WaitForSingleObject(tickTimer.get(), INFINITE);
+            else
+                std::this_thread::sleep_until(nextTick);
+        }
         if (std::chrono::steady_clock::now() - nextTick > tick) {
             // yavaş kalındıysa en son noktaya sıçra (geri birikme olmasın)
-            nextTick = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            ++d.resets;
+            d.lostMs += ms(now - nextTick);
+            nextTick = now;
         }
     }
 }
 
 void MirrorSession::RequestKeyframe() {
-    encoder_.ForceKeyframe();
+    // Sonraki tikte pace iş parçacığı ister: kodlayıcı orada yeniden açılabildiği için
+    // başka iş parçacığından ona dokunulmaz.
+    keyframeWanted_.store(true);
 }
 
 bool MirrorSession::SwitchTarget(HWND hwnd, HMONITOR hmon) {
@@ -416,9 +531,18 @@ void MirrorSession::StopLocked() {
     note("bitti");
 }
 
-double MirrorSession::encodeP50Ms() const { return encoder_.encodeP50Ms(); }
-double MirrorSession::encodeP95Ms() const { return encoder_.encodeP95Ms(); }
-int MirrorSession::encodedFrames() const { return encoder_.produced(); }
+double MirrorSession::encodeP50Ms() const {
+    std::lock_guard<std::mutex> ek(encMu_);
+    return encoder_.encodeP50Ms();
+}
+double MirrorSession::encodeP95Ms() const {
+    std::lock_guard<std::mutex> ek(encMu_);
+    return encoder_.encodeP95Ms();
+}
+int MirrorSession::encodedFrames() const {
+    std::lock_guard<std::mutex> ek(encMu_);
+    return encoder_.produced();
+}
 uint32_t MirrorSession::rtpPacketsSent() const { return rtpPackets_; }
 size_t MirrorSession::rtpBytesSent() const { return rtpBytes_; }
 

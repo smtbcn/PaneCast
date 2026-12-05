@@ -79,8 +79,8 @@ private:
 /// - NACK: RTCP okuyucu halkadaki paketi aynen yollar; pacer'a girmez. Bütçe referans hızın
 ///   %25'i (0,2 sn patlama payı), aynı seq 4 ms'den sık yinelenmez.
 /// - Ses: SendAudio pacer'a girmez (video patlamasının arkasında beklemez).
-/// - Teşhis: PANECAST_DROP_PERMILLE=<n> ilk iletimdeki video paketlerinin binde n'ini yollamaz
-///   (paket halkada kalır, NACK ile kurtarılır). Değişken yoksa kapalıdır.
+/// - Sınama: ATVM_DROP_VIDEO_PCT=<yüzde> (kesirli olabilir) ilk iletimdeki video paketlerinin
+///   o kadarını yollamaz (paket halkada kalır, NACK ile kurtarılır). Değişken yoksa kapalıdır.
 class MediaUdpSender {
 public:
     struct Counters {
@@ -107,7 +107,9 @@ public:
     void SendVideo(std::vector<std::vector<uint8_t>> packets);
     void SendAudio(const uint8_t* data, size_t len);
     Counters counters() const;
-    int dropPermille() const { return dropPermille_; }
+    double dropPercent() const { return dropPercent_; }
+    /// Pacer'ın yüksek çözünürlüklü zamanlayıcısı açılamadıysa hata kodu (0 = açık).
+    unsigned long pacerTimerError() const { return pacerTimerError_; }
 
 private:
     struct Pending {
@@ -131,7 +133,7 @@ private:
     SOCKET sock_;
     uint32_t videoSsrc_;
     double targetRate_;
-    int dropPermille_ = 0;
+    double dropPercent_ = 0;
     std::mt19937 dropRng_;
     DropFn onVideoDrop_;
     RtpRetransmitRing ring_;
@@ -155,8 +157,9 @@ private:
     TokenBucket rtxBucket_;
     double lastDropReport_ = 0;
 
-    // Soket yazımı tek kilit altında: pacer, RTCP okuyucu ve ses iş parçacığı aynı soketi paylaşır.
-    std::mutex sendMu_;
+    // Pacer zamanlayıcısı yapıcıda açılır: sahibi açılamadığını iş parçacığı başlamadan görür.
+    HANDLE pacerTimer_ = nullptr;
+    unsigned long pacerTimerError_ = 0;
 
     std::atomic<uint32_t> nackRx_{0};
     std::atomic<uint32_t> rtxTx_{0};

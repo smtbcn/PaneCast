@@ -172,6 +172,20 @@ enum class TextKey {
     audioUnavailable,
     audioShell,
     audioMixerMuted,
+    pinRejected,
+    pinBadFormat,
+    pinLocked,
+    pinExpired,
+    castConnectFailed,
+    castHelloRejected,
+    castProofFailed,
+    castStartNotSent,
+    castTvNoAnswer,
+    castTvNotOpened,
+    evtPairRefusedCasting,
+    evtPairRefusedStarting,
+    statusSourceClosedHold,
+    evtFindTvDone,
     kCount
 };
 
@@ -342,7 +356,21 @@ inline constexpr TextPair kText[] = {
     {"%1$@ · %2$@", "%1$@ · %2$@"},
     {"Uygulama sesi yakalanamıyor (Windows sürümü desteklemiyor olabilir); yayın sessiz", "Can't capture app audio (this Windows version may not support it); the stream is silent"},
     {"Bu pencerenin sesi ayrılamıyor (Windows kabuğu); yayın sessiz", "This window's audio can't be isolated (Windows shell); the stream is silent"},
-    {"Uygulama ses karıştırıcıda susturulmuş; TV de sessiz kalır", "The app is muted in the volume mixer; the TV stays silent too"}
+    {"Uygulama ses karıştırıcıda susturulmuş; TV de sessiz kalır", "The app is muted in the volume mixer; the TV stays silent too"},
+    {"PIN tutmadı — TV'de görünen YENİ kodu girin", "The PIN didn't match — enter the NEW code shown on the TV"},
+    {"PIN 6 rakam olmalı", "The PIN must be 6 digits"},
+    {"Çok fazla hatalı deneme: TV %1$@ sn kilitli", "Too many wrong attempts: the TV is locked for %1$@ s"},
+    {"PIN süresi doldu, TV bağlantıyı kapattı", "The PIN expired and the TV closed the connection"},
+    {"TV'ye bağlanılamadı: %1$@:%2$@", "Couldn't connect to the TV: %1$@:%2$@"},
+    {"Selamlama kabul edilmedi: %1$@", "The greeting was not accepted: %1$@"},
+    {"Kanıt doğrulanamadı: %1$@", "Couldn't verify the proof: %1$@"},
+    {"Başlat komutu gönderilemedi", "Couldn't send the start command"},
+    {"TV yayını açmadı: yanıt yok", "The TV didn't open the stream: no answer"},
+    {"TV yayını açmadı: %1$@", "The TV didn't open the stream: %1$@"},
+    {"Eşleşme reddi: yayın sürüyor", "Pairing refused: a stream is running"},
+    {"Eşleşme reddi: yayın kuruluyor", "Pairing refused: a stream is starting"},
+    {"Kaynak pencere kapandı; son kare yayında", "The source window closed; the last frame stays on air"},
+    {"TV Bul: %1$@ TV bulundu", "Find TV: %1$@ found"}
 };
 
 /// `en=false` → Türkçe. Anahtarın ham değeri yalnız tanıda kullanılır (olay günlüğü).
@@ -514,7 +542,21 @@ inline const char* KeyName(TextKey k) {
         "chip.channel.line",
         "audioUnavailable",
         "audioShell",
-        "audioMixerMuted"
+        "audioMixerMuted",
+        "pinRejected",
+        "pinBadFormat",
+        "pinLocked",
+        "pinExpired",
+        "castConnectFailed",
+        "castHelloRejected",
+        "castProofFailed",
+        "castStartNotSent",
+        "castTvNoAnswer",
+        "castTvNotOpened",
+        "evtPairRefusedCasting",
+        "evtPairRefusedStarting",
+        "statusSourceClosedHold",
+        "evtFindTvDone"
     };
     const size_t i = static_cast<size_t>(k);
     return i < std::size(names) ? names[i] : "?";

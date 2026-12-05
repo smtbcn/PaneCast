@@ -109,7 +109,10 @@ public:
 
     const EncodeProfile& profile() const { return profile_; }
     /// Gerçekte açılan donanım kodlayıcı (UI durum kartı ve telemetri için).
-    std::string codecName() const { return encoder_.codecName(); }
+    std::string codecName() const {
+        std::lock_guard<std::mutex> ek(encMu_);
+        return encoder_.codecName();
+    }
     std::string error() const { return error_; }
 
 private:
@@ -132,6 +135,10 @@ private:
     std::thread pace_;
     std::string error_;
     H264Encoder encoder_;
+    /// Kaynak boyutu değişince pace iş parçacığı kodlayıcıyı yeniden açar; UI/telemetri
+    /// okuyucuları (codecName, encodeP50Ms...) değişim sırasında bu kilidi bekler.
+    mutable std::mutex encMu_;
+    ID3D11Device* dev_ = nullptr;   // yeniden açılış için (aygıtın sahibi çağıran)
     ScreenCapture capture_;
     SOCKET sock_ = INVALID_SOCKET;
     /// Telemetri okuyucusu (arayüz iş parçacığı) ile Stop arasında media_ ömrünü korur.

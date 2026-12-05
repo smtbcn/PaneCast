@@ -19,10 +19,23 @@
 #include <windows.h>
 #include <WinDNS.h>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace atvm {
+
+/// mDNS taramasında bulunan alıcı: örnek adı ve çözülen IPv4.
+struct BrowsedTv {
+    std::string name;
+    std::string host;
+};
+
+/// `_atvm._tcp.local` taraması (Mac NWBrowser(.bonjour) karşılığı): `seconds` boyunca PTR
+/// kayıtlarını toplar, her örneği DnsServiceResolve ile IPv4'e çözer. IPv4'ü çıkmayan örnek
+/// listeye girmez. `quit` doğru olursa taramayı bırakır. Yalnız OS API'si (ADR-001).
+std::vector<BrowsedTv> BrowseTvs(double seconds, const std::atomic<bool>& quit);
 
 class SenderRegistrar {
 public:

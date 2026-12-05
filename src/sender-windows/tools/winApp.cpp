@@ -79,6 +79,8 @@ constexpr UINT kRefresh = WM_APP + 1;
 constexpr UINT kStopCast = WM_APP + 3;
 constexpr UINT kPairAskPin = WM_APP + 4;   // TV PIN istedi: diyalog açılsın
 constexpr UINT kPairDone = WM_APP + 5;     // eşleştirme yolu bitti: listeyi tazele
+/// Pane Cast penceresini ekran yakalamadan çıkarır (TV ekranı modu; Windows 10 2004+). Yalnız yayın boyunca.
+constexpr DWORD kWdaExcludeFromCapture = 0x00000011;
 constexpr UINT kClosed = WM_APP + 6;       // kapanış iş parçacığı kaynakları bıraktı
 
 // ---------- palet (koyu = referans ekran görüntüsünden) ----------
@@ -87,6 +89,44 @@ struct Palette {
     bool light;
 };
 int g_theme = 0;                  // 0 sistem, 1 açık, 2 koyu
+int g_langChoice = 0;             // 0 sistem, 1 İngilizce, 2 Türkçe
+
+/// Tema ve dil seçimi oturumlar arası kalır (Mac UserDefaults karşılığı): %LOCALAPPDATA%\PaneCast\ui.ini.
+std::wstring PrefsPath() {
+    WCHAR buf[MAX_PATH + 1] = {};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    if (n == 0 || n > MAX_PATH) return {};
+    std::wstring p(buf, n);
+    p += L"\PaneCast";
+    CreateDirectoryW(p.c_str(), nullptr);
+    return p + L"\ui.ini";
+}
+
+bool LangIsEnglish(int choice) {
+    return choice == 0 ? GetUserDefaultUILanguage() != 0x041F : choice == 1;
+}
+
+void SavePrefs() {
+    const std::wstring path = PrefsPath();
+    if (path.empty()) return;
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, path.c_str(), L"wb") != 0 || !fp) return;
+    fprintf(fp, "theme=%d\nlang=%d\n", g_theme, g_langChoice);
+    fclose(fp);
+}
+
+void LoadPrefs() {
+    const std::wstring path = PrefsPath();
+    FILE* fp = nullptr;
+    if (path.empty() || _wfopen_s(&fp, path.c_str(), L"rb") != 0 || !fp) return;
+    char line[64];
+    while (fgets(line, sizeof(line), fp)) {
+        int v = 0;
+        if (sscanf_s(line, "theme=%d", &v) == 1 && v >= 0 && v <= 2) g_theme = v;
+        else if (sscanf_s(line, "lang=%d", &v) == 1 && v >= 0 && v <= 2) g_langChoice = v;
+    }
+    fclose(fp);
+}
 
 inline bool IsWindowsSystemDark() {
     DWORD value = 1;
@@ -126,7 +166,6 @@ struct MonitorInfo {
     std::wstring name;
     RECT r = {};
     bool isPrimary = false;
-    bool isTv = false;
 };
 
 inline std::vector<MonitorInfo> EnumMonitors() {
@@ -141,12 +180,21 @@ inline std::vector<MonitorInfo> EnumMonitors() {
             info.name = mi.szDevice;
             info.r = mi.rcMonitor;
             info.isPrimary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
-            info.isTv = !info.isPrimary;
             out->push_back(info);
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&list));
     return list;
+}
+
+/// TV ekranı modunun hedef monitörü: seçili olan listede duruyorsa o; tek monitörde otomatik o;
+/// çoklu monitörde seçim yoksa (ya da çekilmişse) Pane Cast'in bulunduğu ekran.
+HMONITOR ResolveMonitor(HMONITOR sel, HWND anchor) {
+    const auto list = EnumMonitors();
+    for (const auto& m : list)
+        if (m.hmon == sel) return sel;
+    if (list.size() == 1) return list[0].hmon;
+    return MonitorFromWindow(anchor, MONITOR_DEFAULTTOPRIMARY);
 }
 
 // ---------- COM/D2D nesneleri ----------
@@ -189,8 +237,8 @@ struct Telemetry {
     double nicLinkMbps = 0;
     std::string nicDiag;      // ad bulunamazsa neden: tahmin yerine ölçüm
     long long frames = 0, bytes = 0, pkts = 0;
-    uint32_t nacks = 0, dropped = 0, retries = 0;
-    int issues = 0;
+    uint32_t nacks = 0, dropped = 0, retries = 0, audioPkts = 0;
+    double seconds = 0, wireMbps = 0;
 };
 
 struct UiState {
@@ -225,6 +273,9 @@ struct UiState {
     std::string castInfo, codec, hint;
     /// Yayın sürerken ses TV'ye gitmiyorsa ipucu satırı nedeni gösterir (uyarı rengiyle).
     bool audioWarn = false;
+    /// Yayınlanan pencere kapandı: yayın sürer, TV son kareyi tutar (Mac'te yayın kesilir, burada
+    /// kullanıcı kararıyla kesilmez); ipucu satırı bunu söyler, yeni Başlat/Durdur'a dek kalır.
+    bool sourceClosed = false;
     /// Ana ekranın altındaki kısa uyarı şeridi: reddedilen Başlat gibi tek satırlık
     /// nedenler olaylar sayfasına gömülmesin (ölçülen kullanıcı hatası: "hiçbir hareket
     /// yok" — sebep olaylar sayfasındaydı, ana ekran suskun kalıyordu).
@@ -365,7 +416,7 @@ std::vector<Hit> g_hitsPrev;
 enum {
     H_NONE, H_MODE_WIN, H_MODE_TV, H_THEME, H_LANG, H_SEARCH, H_IP, H_REFRESH, H_ADD,
     H_WINROW, H_TVROW, H_PROFILE, H_START, H_FIND, H_FORGET, H_EVENTS, H_EBACK, H_ECLEAR,
-    H_EOPEN, H_MODEM, H_POPUP_ITEM, H_SCROLLBAR, H_ARRANGE,
+    H_EOPEN, H_MODEM, H_POPUP_ITEM, H_ARRANGE, H_MONROW,
     H_PIN_FIELD, H_PIN_OK, H_PIN_CANCEL
 };
 std::vector<Hit> g_hits;
@@ -433,6 +484,16 @@ std::string Fmt(TextKey k, bool en, std::initializer_list<std::string> args) {
         }
     }
     return s;
+}
+
+/// ControlClient/Pairing'in ham hata kodları (`pin_mismatch`, `locked (tekrar N sn)` …) kullanıcıya
+/// gitmeden önce iki dilli metne çevrilir; tanınmayan metin olduğu gibi kalır.
+std::string PairErrorText(const std::string& e, bool en) {
+    if (e == "pin_mismatch" || e == "pin_expired") return S(T(TextKey::pinRejected, en));
+    if (e == "PIN 6 rakam değil") return S(T(TextKey::pinBadFormat, en));
+    if (e.rfind("locked (tekrar ", 0) == 0)
+        return Fmt(TextKey::pinLocked, en, {std::to_string(atoi(e.c_str() + 15))});
+    return e;
 }
 
 void Log(const std::string& line) {
@@ -829,17 +890,20 @@ void PaintHeader(float wd, const UiState& snap) {
     const float split = seg.left + 16.f + MeasureW(mWin, fBody);
     {
         const bool tvMode = snap.tvDisplayMode;
+        const bool locked = snap.casting;   // Mac: yayın sürerken mod değişmez
         D2D1_RECT_F a {seg.left + 2, seg.top + 2, split - 2, seg.bottom - 2};
         D2D1_RECT_F b {split + 2, seg.top + 2, seg.right - 2, seg.bottom - 2};
         SetBrush(P().stroke);
         if (!tvMode) FillRR(a, 6.f);
         else FillRR(b, 6.f);
         Line(TT(TextKey::uiModeWindow), {a.left + 8, a.top + 3, a.right - 4, a.bottom}, fBody,
-             !tvMode ? P().text : P().faint);
+             !tvMode ? (locked ? P().dim : P().text) : P().faint);
         Line(TT(TextKey::uiModeTvScreen), {b.left + 8, b.top + 3, b.right - 4, b.bottom}, fBody,
-             tvMode ? P().text : P().faint);
-        g_hits.push_back({a, H_MODE_WIN, 0});
-        g_hits.push_back({b, H_MODE_TV, 0});
+             tvMode ? (locked ? P().dim : P().text) : P().faint);
+        if (!locked) {
+            g_hits.push_back({a, H_MODE_WIN, 0});
+            g_hits.push_back({b, H_MODE_TV, 0});
+        }
     }
     // sağ yığın: tema, dil, durum rozeti
     const D2D1_RECT_F pill {wd - kPad - 180, 12, wd - kPad, 36};
@@ -855,14 +919,11 @@ void PaintHeader(float wd, const UiState& snap) {
     const D2D1_RECT_F theme {lang.left - 158, 10, lang.left - 8, 36};
     // Mac'te bunlar NSPopUpButton: ⌄ işareti menü olduklarını söylüyor (ölçülen fark:
     // Windows sürümünde düz düğme gibi görünüyor, liste nereye bağlanıyor belli değildi).
-    Button(theme, ThemeLabel() + L"  ⌄", H_THEME, P().cardAlt);
-    Button(lang, LangLabel() + L"  ⌄", H_LANG, P().cardAlt);
-    (void)TT(TextKey::uiThemeA11y); (void)TT(TextKey::uiThemeTooltip);
-    (void)TT(TextKey::uiLangA11y); (void)TT(TextKey::uiLangTooltip);
+    Button(theme, ThemeLabel() + L"  ▾", H_THEME, P().cardAlt);
+    Button(lang, LangLabel() + L"  ▾", H_LANG, P().cardAlt);
 }
 
 void PaintTvScreenPanel(const Layout& L, float dy, const UiState& snap) {
-    (void)snap;
     const D2D1_RECT_F box {L.inset, 0, L.inset + L.leftW, L.listH};
     D2D1_RECT_F b = Off(box, dy);
     Panel(b, true);
@@ -880,6 +941,7 @@ void PaintTvScreenPanel(const Layout& L, float dy, const UiState& snap) {
     }
 
     const auto monitors = EnumMonitors();
+    const HMONITOR chosen = ResolveMonitor(snap.selMonitor, g_hwnd);
     const D2D1_RECT_F mapR {b.left + pad, y, b.right - pad, b.bottom - 44.f};
     if (mapR.bottom > mapR.top + 20.f) {
         SetBrush(P().light ? D2D1_COLOR_F{0, 0, 0, 0.04f} : D2D1_COLOR_F{0, 0, 0, 0.22f});
@@ -906,22 +968,25 @@ void PaintTvScreenPanel(const Layout& L, float dy, const UiState& snap) {
             const float ox = mapR.left + 10.f + (mapW - spanW * scale) / 2.f;
             const float oy = mapR.top + 10.f + (mapH - spanH * scale) / 2.f;
 
-            for (const auto& m : monitors) {
+            for (size_t mi = 0; mi < monitors.size(); ++mi) {
+                const auto& m = monitors[mi];
+                const bool isSel = m.hmon == chosen;
                 const float mx = ox + (m.r.left - minX) * scale;
                 const float my = oy + (m.r.top - minY) * scale;
                 const float mw = std::max(20.f, (m.r.right - m.r.left) * scale);
                 const float mh = std::max(15.f, (m.r.bottom - m.r.top) * scale);
                 const D2D1_RECT_F mr {mx, my, mx + mw, my + mh};
-                SetBrush(m.isTv ? D2D1_COLOR_F{P().accent.r, P().accent.g, P().accent.b, 0.25f} : (P().light ? D2D1_COLOR_F{1, 1, 1, 0.7f} : D2D1_COLOR_F{1, 1, 1, 0.10f}));
+                SetBrush(isSel ? D2D1_COLOR_F{P().accent.r, P().accent.g, P().accent.b, 0.25f} : (P().light ? D2D1_COLOR_F{1, 1, 1, 0.7f} : D2D1_COLOR_F{1, 1, 1, 0.10f}));
                 FillRR(mr, 4.f);
-                SetBrush(m.isTv ? P().accent : P().stroke);
-                StrokeRR(mr, 4.f, m.isTv ? 2.f : 1.f);
+                SetBrush(isSel ? P().accent : P().stroke);
+                StrokeRR(mr, 4.f, isSel ? 2.f : 1.f);
+                if (!snap.casting) g_hits.push_back({mr, H_MONROW, static_cast<int>(mi)});
 
                 const int wPix = m.r.right - m.r.left;
                 const int hPix = m.r.bottom - m.r.top;
-                std::wstring label = m.isTv ? W(Fmt(TextKey::tvPanelMapTvName, g_themeEn(), {S(m.name)})) : m.name;
-                label += L" " + std::to_wstring(wPix) + L"x" + std::to_wstring(hPix) + (m.isTv ? TT(TextKey::tvPanelMapTvSuffix) : L"");
-                Line(label, {mr.left + 2, mr.top + 2, mr.right - 2, mr.bottom - 2}, fTiny, m.isTv ? P().accent : P().text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                std::wstring label = isSel ? W(Fmt(TextKey::tvPanelMapTvName, g_themeEn(), {S(m.name)})) : m.name;
+                label += L" " + std::to_wstring(wPix) + L"x" + std::to_wstring(hPix) + (isSel ? TT(TextKey::tvPanelMapTvSuffix) : L"");
+                Line(label, {mr.left + 2, mr.top + 2, mr.right - 2, mr.bottom - 2}, fTiny, isSel ? P().accent : P().text, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
         }
     }
@@ -1012,7 +1077,7 @@ void PaintTvList(const Layout& L, float dy, const UiState& snap) {
         Line(primary, {row.left + 10, row.top + 4, row.right - 8, row.top + 21}, fMed, P().text);
         std::wstring second;
         if (snap.casting && snap.selTv == static_cast<int>(i)) {
-            second = W(snap.tvs[i].host) + L" · " + TT(TextKey::cellOnAir);
+            second = W(Fmt(TextKey::cellOnAir, g_themeEn(), {snap.tvs[i].host}));
         } else if (snap.tvs[i].host.empty()) {
             second = TT(TextKey::cellAddressUnresolved);
         } else if (paired) {
@@ -1078,7 +1143,7 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool st
     {
         const D2D1_RECT_F prof {L.inset, bandY, L.inset + std::min(220.f, L.leftW),
                                 bandY + kBand1H};
-        Button(prof, W(std::string(kProfileNames[snap.profile]) + "  ⌄"), H_PROFILE,
+        Button(prof, W(std::string(kProfileNames[snap.profile]) + "  ▾"), H_PROFILE,
                P().cardAlt);
         const float x0 = L.inset + L.leftW + kGap;
         Button({x0, bandY, x0 + L.rightW, bandY + kBand1H}, TT(TextKey::uiBtnFindTv), H_FIND,
@@ -1103,8 +1168,6 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool st
         else hintShown = TT(TextKey::uiStatusReady);
         Line(hintShown, {L.inset, hy, wd - kPad, hy + kHintH}, fBody,
              failed ? P().bad : (snap.casting && snap.audioWarn) ? P().warn : P().dim);
-        (void)TT(TextKey::hintTvNoAddress); (void)TT(TextKey::hintTvLooksOff); (void)TT(TextKey::hintTvOpenApp);
-        (void)TT(TextKey::hintTvWantsWindow); (void)TT(TextKey::hintForgetNoTarget); (void)TT(TextKey::hintPermissionNeeded);
 
         const float cy = hy + kHintH + 14.f;
         const std::wstring k1 = TT(TextKey::chipSource), k2 = TT(TextKey::chipTarget),
@@ -1159,7 +1222,6 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool st
                  title, live ? val : L"—", live ? unit : L"",
                  live ? det : TT(TextKey::tileNoMeasurements), g_sp[i], col);
         };
-        (void)TT(TextKey::tileNoBroadcast); (void)TT(TextKey::sparkWaiting);
         char b[64];
         snprintf(b, sizeof(b), "%.0f", t.fps);
         std::wstring fDet = live ? W(Fmt(TextKey::tileFpsDetail, g_themeEn(), {std::to_string(std::max(1, (int)(t.frames / std::max(1.0, t.fps))))})) : TT(TextKey::tileFpsHint);
@@ -1174,13 +1236,14 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool st
         tile(2, TT(TextKey::tileLatency), W(b), L"ms", lDet, P().warn);
 
         snprintf(b, sizeof(b), "%llu", static_cast<unsigned long long>(t.pkts));
-        char apkt[32], ssecs[32]; snprintf(apkt, sizeof(apkt), "%llu", (unsigned long long)(t.pkts / 10)); snprintf(ssecs, sizeof(ssecs), "%u", (unsigned)(GetTickCount64() / 1000 % 60));
-        std::wstring pDet = live ? W(Fmt(TextKey::tilePacketsDetail, g_themeEn(), {apkt, ssecs})) : TT(TextKey::tilePacketsHint);
+        std::wstring pDet = live ? W(Fmt(TextKey::tilePacketsDetail, g_themeEn(), {std::to_string(t.audioPkts), std::to_string(static_cast<long long>(t.seconds))})) : TT(TextKey::tilePacketsHint);
         tile(3, TT(TextKey::tilePackets), W(b), L"RTP", pDet, P().accent);
 
-        char nacks[32], retrys[32], drops[32]; snprintf(nacks, sizeof(nacks), "%d", t.issues); snprintf(retrys, sizeof(retrys), "%d", t.issues); snprintf(drops, sizeof(drops), "0");
-        std::wstring hDet = live ? W(Fmt(TextKey::tileHealthDetail, g_themeEn(), {nacks, retrys, drops})) : TT(TextKey::tileHealthHint);
-        tile(4, TT(TextKey::tileHealth), live && t.issues == 0 ? TT(TextKey::tileHealthOk) : TT(TextKey::tileHealthIssues), L"", hDet, P().ok);
+        const uint32_t trouble = t.nacks + t.dropped;
+        std::wstring hDet = live ? W(Fmt(TextKey::tileHealthDetail, g_themeEn(), {std::to_string(t.nacks), std::to_string(t.retries), std::to_string(t.dropped)})) : TT(TextKey::tileHealthHint);
+        tile(4, TT(TextKey::tileHealth),
+             trouble == 0 ? TT(TextKey::tileHealthOk) : W(Fmt(TextKey::tileHealthIssues, g_themeEn(), {std::to_string(trouble)})),
+             L"", hDet, trouble == 0 ? P().ok : P().warn);
 
         // ---- ağ şeridi
         const float ny = ty + kTileH + 16.f;
@@ -1215,7 +1278,6 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool st
                 }
                 Line(TT(TextKey::netModemToggle), {box.right + 6, chk.top + 1, chk.right - 6,
                                                    chk.bottom}, fSmall, P().dim);
-                (void)TT(TextKey::netModemTooltip);
                 g_hits.push_back({chk, H_MODEM, 0});
             }
             Line(pct, {r.right - 52, r.top + 37, r.right - 10, r.top + 51}, fUnit, P().faint);
@@ -1224,7 +1286,7 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool st
         // uydurulmaz, okunamazsa "okunamadı" yazısı çıkar. netCastWifi anahtarı yalnız Wi-Fi
         // arayüzünde doğru olurdu (kablolu bağlantıda yanlış etiket): düz bağlantı hızı yazılır.
         netCard(0, TT(TextKey::netCellCast),
-                live ? W(Num(t.mbps)) : L"—", live ? L"Mbps" : L"",
+                live ? W(Num(t.wireMbps)) : L"—", live ? L"Mbps" : L"",
                 t.nicLinkMbps > 0
                     ? W((g_themeEn() ? "link speed " : "bağlantı hızı ") +
                         Num(t.nicLinkMbps, 0) + " Mbps")
@@ -1263,14 +1325,17 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool st
         const D2D1_RECT_F sum {L.inset, sy2, wd - kPad - 232, sy2 + 40.f};
         Panel(sum, true);
         const bool sumFailed = !snap.failTitle.empty() && !live;
+        const uint32_t sumTrouble = t.nacks + t.dropped;
         Led({sum.left + 10, sum.top + 14, sum.left + 26, sum.bottom - 14},
-            live ? P().ok : sumFailed ? P().bad : P().led);
+            live ? (sumTrouble == 0 ? P().ok : P().warn) : sumFailed ? P().bad : P().led);
         std::wstring summary;
         if (sumFailed) {
             summary = W(snap.failTitle + ": " + snap.failDetail);
         } else if (live) {
-            char sFps[32], sBps[32]; snprintf(sFps, sizeof(sFps), "%.0f", t.fps); snprintf(sBps, sizeof(sBps), "%.1f", t.mbps);
-            summary = W(Fmt(TextKey::sumStreamRunning, g_themeEn(), {snap.selTvHost, sFps, sBps}));
+            char sFps[32]; snprintf(sFps, sizeof(sFps), "%.0f", t.fps);
+            summary = W(Fmt(TextKey::sumStreamRunning, g_themeEn(),
+                            {std::to_string(static_cast<long long>(t.seconds)), std::to_string(t.pkts),
+                             std::to_string(sumTrouble), sFps}));
         } else if (snap.tvs.empty()) {
             summary = TT(TextKey::sumStartNoTv);
         } else if (snap.selWin < 0 && !snap.tvDisplayMode) {
@@ -1282,7 +1347,6 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool st
         }
         Line(summary, {sum.left + 32, sum.top + 10, sum.right - 10, sum.bottom - 6}, fSb, P().text);
         std::wstring ebtn = W(Fmt(TextKey::eventsCount, g_themeEn(), {std::to_string(snap.events.size()), std::to_string(snap.events.size())}));
-        (void)TT(TextKey::eventsTooltip);
         Button({sum.right + 8, sy2, wd - kPad, sy2 + 40.f}, ebtn, H_EVENTS, P().cardAlt);
 
         if (!snap.banner.empty() && GetTickCount64() < snap.bannerUntil) {
@@ -1660,13 +1724,33 @@ void WorkerBody() {
             t.nacks = net.nackRx;
             t.retries = net.rtxTx;
             t.dropped = net.injDrop + net.paceDrop;
+            t.audioPkts = g_mirror.audioPacketsSent();
+            // Yayın başlangıcı ve tele giden bayt farkı (Mac App.swift: wireBytes farkı); sayaçlar
+            // yayın yokken sıfırlanır, bu yüzden ilk örnek ölçü vermez.
+            static bool wasRunning = false;
+            static std::chrono::steady_clock::time_point castT0;
+            static uint64_t prevWire = 0;
+            const bool running = g_mirror.running();
+            if (running) {
+                if (!wasRunning) castT0 = last;
+                t.seconds = std::chrono::duration<double>(last - castT0).count();
+                if (wasRunning && net.wireBytes >= prevWire)
+                    t.wireMbps = (net.wireBytes - prevWire) * 8.0 / dt / 1e6;
+                prevWire = net.wireBytes;
+            }
+            wasRunning = running;
             g_prevFrames = frames;
             g_prevBytes = static_cast<long long>(bytes);
             g_prevPkts = pkts;
             unsigned long long in = 0, out = 0;
             NicCounters(in, out, &t.nicName, &t.nicLinkMbps, &t.nicDiag);
-            t.nicDl = std::max(0.0, (in - g_prevIn) * 8.0 / dt / 1e6);
-            t.nicUl = std::max(0.0, (out - g_prevOut) * 8.0 / dt / 1e6);
+            // İlk turda önceki sayaç sıfır: fark toplam bayttır (ölçüldü: 144963 Mbps). O örnek atlanır.
+            static bool nicPrimed = false;
+            if (nicPrimed) {
+                t.nicDl = std::max(0.0, (in - g_prevIn) * 8.0 / dt / 1e6);
+                t.nicUl = std::max(0.0, (out - g_prevOut) * 8.0 / dt / 1e6);
+            }
+            nicPrimed = in != 0 || out != 0;
             g_prevIn = in;
             g_prevOut = out;
             // Kart kimliği değiştiğinde tek satır: arayüz adı ve bağlantı paydası
@@ -1684,10 +1768,14 @@ void WorkerBody() {
             g_sp[1].push(t.mbps);
             g_sp[2].push(t.latency);
             g_sp[3].push(static_cast<double>(pkts));
-            g_sp[4].push(t.issues);
+            static uint32_t prevTrouble = 0;
+            const uint32_t trouble = t.nacks + t.dropped;
+            g_sp[4].push(trouble >= prevTrouble ? trouble - prevTrouble : 0);
+            prevTrouble = trouble;
         }
-        // Kaynak pencere kapandıysa pacer kendi kendine durdu: arayüz de yayını
-        // sonlandırsın (TV'ye "stopped" gider, rozet "Yayında"da takılı kalmaz).
+        // Pacer kendi kendine durduysa (kodlayıcı/yakalama hatası; kapanan kaynak pencere
+        // BUNA GİRMEZ, son kare yayında kalır) arayüz de yayını sonlandırsın (TV'ye "stopped"
+        // gider, rozet "Yayında"da takılı kalmaz).
         {
             bool casting = false;
             { std::lock_guard<std::mutex> lk(g_mu); casting = g.casting; }
@@ -1708,10 +1796,11 @@ void WorkerBody() {
                 char b[200];
                 snprintf(b, sizeof(b),
                          "SES üretilen=%.0f blk/s paketlenen=%.0f pkt/s oturum=%d tepe=%.2f "
-                         "sürekliks=%lld düşen=%lld koruma=%lld\n",
+                         "sürekliks=%lld düşen=%lld koruma=%lld sorun=%d\n",
                          static_cast<double>(as.blocks - prevBlocks) / since,
                          static_cast<double>(ap - prevAudioPkts) / since, as.sessions, as.peak,
-                         as.discontinuities, as.droppedFrames, as.guardDrops);
+                         as.discontinuities, as.droppedFrames, as.guardDrops,
+                         static_cast<int>(g_mirror.audioProblem()));
                 Log(b);
                 const MediaUdpSender::Counters net = g_mirror.transportCounters();
                 snprintf(b, sizeof(b),
@@ -1784,7 +1873,6 @@ void WorkerBody() {
         HWND twinSwitch = nullptr;
         std::string lostEvent;
         int lostLevel = 0;
-        bool lostStop = false;
         const AppAudioTap::Problem audioProb =
             g_mirror.running() ? g_mirror.audioProblem() : AppAudioTap::Problem::None;
         {
@@ -1808,7 +1896,7 @@ void WorkerBody() {
                     if (!g.casting && !g_starting) {
                         g.selWin = 0;
                         g.selHwnd = g.wins[0].hwnd;
-                    } else if (!g.tvDisplayMode) {
+                    } else if (!g.tvDisplayMode && !g.sourceClosed) {
                         // Faz #32: Ölü kaynak takibi (Mac followLostWindow 1:1 karşılığı)
                         HWND lostHwnd = g.selHwnd;
                         DWORD lostPid = 0;
@@ -1834,9 +1922,9 @@ void WorkerBody() {
                             twinSwitch = twin;
                         } else {
                             g.selHwnd = nullptr;
-                            lostEvent = S(T(TextKey::statusWindowClosed, g.en));
+                            g.sourceClosed = true;
+                            lostEvent = S(T(TextKey::statusSourceClosedHold, g.en));
                             lostLevel = 2;
-                            lostStop = true;
                         }
                     }
                 }
@@ -1869,8 +1957,9 @@ void WorkerBody() {
                 snprintf(b, sizeof(b), "%.0f fps · %.1f Mbps · p50 %.1f ms", t.fps, t.mbps,
                          t.latency);
                 g.hint = std::string(b) + (g.codec.empty() ? "" : " · " + g.codec);
-                g.audioWarn = audioProb != AppAudioTap::Problem::None;
-                if (g.audioWarn)
+                g.audioWarn = audioProb != AppAudioTap::Problem::None || g.sourceClosed;
+                if (g.sourceClosed) g.hint = S(T(TextKey::statusSourceClosedHold, g.en));
+                else if (g.audioWarn)
                     g.hint = S(T(audioProb == AppAudioTap::Problem::Shell ? TextKey::audioShell
                                  : audioProb == AppAudioTap::Problem::MixerMuted
                                      ? TextKey::audioMixerMuted
@@ -1878,15 +1967,13 @@ void WorkerBody() {
                                  g.en));
             } else {
                 g.audioWarn = false;
+                g.sourceClosed = false;
                 g.hint = S(T(g.selWin >= 0 ? TextKey::hintPickWindow : TextKey::hintPickWindow,
                              g.en));
             }
         }
         if (twinSwitch) g_mirror.SwitchTarget(twinSwitch);
         if (!lostEvent.empty()) AddEvent(lostEvent, lostLevel);
-        // StopCast arayüz iş parçacığında koşar (kStopCast): okuyucu/yayın kaynaklarını
-        // orada bırakmak işçi iş parçacığından kendi kendini join etmeye çalışmaz.
-        if (lostStop && g_hwnd) PostMessageW(g_hwnd, kStopCast, 0, 0);
         if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
         for (int i = 0; i < 10 && !g_quit.load(); ++i) Sleep(100);
     }
@@ -1901,8 +1988,7 @@ void PairStart(int tvIndex);
 MirrorSettings CastSettings(bool tvMode, HWND target, HMONITOR monitor, int profile) {
     MirrorSettings m;
     m.hwnd = tvMode ? nullptr : target;
-    m.hmon = tvMode ? (monitor ? monitor : MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY))
-                    : nullptr;
+    m.hmon = tvMode ? ResolveMonitor(monitor, g_hwnd) : nullptr;
     m.synthetic = g_synthetic;
     m.codecCandidate = g_codec;
     m.audio = m.hwnd != nullptr;   // ADR-007: yalnız bu pencerenin sürecinin (ve çocuklarının) sesi
@@ -1911,7 +1997,12 @@ MirrorSettings CastSettings(bool tvMode, HWND target, HMONITOR monitor, int prof
     m.bitrate = kProfileBps[profile];
     m.boxWidth = kProfileW[profile];
     m.boxHeight = kProfileH[profile];
-    m.onLog = [](const std::string& x) { AddEvent(x); };
+    // Kodlayıcı olay dökümü (`[CB_EVENT]`, kare başına satır) yalnız dosya günlüğüne gider:
+    // Olaylar listesini saniyede yüzlerce satırla dolduruyordu.
+    m.onLog = [](const std::string& x) {
+        if (x.rfind("[CB_EVENT]", 0) == 0) Log(x + "\n");
+        else AddEvent(x);
+    };
     return m;
 }
 
@@ -1985,6 +2076,8 @@ void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) 
         const bool ok = failure.empty() && !aborted;
         if (ok) {
             g.casting = true;
+            g.sourceClosed = false;
+            SetWindowDisplayAffinity(g_hwnd, g.tvDisplayMode ? kWdaExcludeFromCapture : WDA_NONE);
             g.castInfo = std::to_string(m.boxWidth) + "x" + std::to_string(m.boxHeight) + " · " +
                          std::to_string(m.fps) + " fps · " + g_mirror.codecName();
             g.codec = g_mirror.codecName();
@@ -2019,7 +2112,7 @@ void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) 
         g_pendingCli = cli;
     }
     if (!cli->connect(tv.host, static_cast<uint16_t>(tv.controlPort))) {
-        finish("TV'ye bağlanılamadı: " + tv.host + ":" + std::to_string(tv.controlPort));
+        finish(Fmt(TextKey::castConnectFailed, en, {tv.host, std::to_string(tv.controlPort)}));
         return;
     }
     bool abortNow = false;
@@ -2045,6 +2138,7 @@ void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) 
         const PinWait waited = AwaitCastPin(tv, ttlMs, pin);
         std::optional<Bytes> fresh;
         if (waited == PinWait::Answered) fresh = cli->pairWithPin(pin, &e2);
+        e2 = PairErrorText(e2, en);
         g_pairBusy.store(false);
         if (waited == PinWait::Cancelled) {
             finish("iptal", true);   // Vazgeç: yayın hiç açılmadı, olay yazılmaz
@@ -2055,7 +2149,7 @@ void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) 
             return;
         }
         if (waited == PinWait::Expired) {
-            finish(S(T(TextKey::statusPairFailed, en)) + " — PIN süresi doldu, TV bağlantıyı kapattı");
+            finish(S(T(TextKey::statusPairFailed, en)) + " — " + S(T(TextKey::pinExpired, en)));
             return;
         }
         if (!fresh) {
@@ -2078,7 +2172,7 @@ void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) 
         AddEvent(Fmt(TextKey::evtPairDone, en, {tv.name, tv.host}));
         if (g_hwnd) PostMessageW(g_hwnd, kPairDone, 0, 0);
     } else if (greet != ControlClient::Greet::Challenged) {
-        finish("selamlama kabul edilmedi: " + e2);
+        finish(Fmt(TextKey::castHelloRejected, en, {e2}));
         return;
     } else {
         // Anahtar el sıkışmanın bu noktasında okunur (Mac: kimlik doğrulama anında): hemen önce biten
@@ -2090,7 +2184,7 @@ void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) 
             return;
         }
         if (!cli->authenticate(key, reply, &e2)) {
-            finish("kanıt doğrulanamadı: " + e2);
+            finish(Fmt(TextKey::castProofFailed, en, {e2}));
             return;
         }
     }
@@ -2128,7 +2222,7 @@ void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) 
     o.set("video_rtp_base", static_cast<long long>(g_mirror.videoRtpBase()));
     o.set("audio_rtp_base", static_cast<long long>(g_mirror.audioRtpBase()));
     if (!cli->sendLine(o.dump())) {
-        finish("start gönderilemedi");
+        finish(S(T(TextKey::castStartNotSent, en)));
         return;
     }
     // Yanıt `started`, `cap_error` ya da `denied`dir; arada gelen başka satır (ölçüldü:
@@ -2139,14 +2233,14 @@ void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) 
         const auto ack = now < deadline ? cli->readLine(static_cast<int>(deadline - now))
                                         : std::optional<FlatJson>();
         if (!ack) {
-            finish("TV yayını açmadı: yanıt yok");
+            finish(S(T(TextKey::castTvNoAnswer, en)));
             return;
         }
         const std::string t = ack->str("t");
         if (t == "started") break;
         if (t == "cap_error" || t == "denied") {
             const std::string why = ack->str("reason");
-            finish("TV yayını açmadı: " + t + (why.empty() ? "" : " (" + why + ")"));
+            finish(Fmt(TextKey::castTvNotOpened, en, {t + (why.empty() ? "" : " (" + why + ")")}));
             return;
         }
         Log("start yanıtı beklenirken: " + t + "\n");
@@ -2261,6 +2355,8 @@ void StopCast() {
         }
         if (!g.casting) return;
         g.casting = false;
+        g.sourceClosed = false;
+        SetWindowDisplayAffinity(g_hwnd, WDA_NONE);
         tvSession = std::move(g_tvSession);
     }
     g_fwdRun.store(false);
@@ -2372,6 +2468,8 @@ void OnTvResume(const std::shared_ptr<TvSession>& s) {
     const bool aborted = g_castAbort;
     if (ok && !aborted) {
         g.casting = true;
+        g.sourceClosed = false;
+        SetWindowDisplayAffinity(g_hwnd, g.tvDisplayMode ? kWdaExcludeFromCapture : WDA_NONE);
         g.castInfo = std::to_string(si.width) + "x" + std::to_string(si.height) + " · " +
                      std::to_string(m.fps) + " fps · " + g_mirror.codecName();
         g.codec = g_mirror.codecName();
@@ -2500,7 +2598,6 @@ void ForgetPairing() {
     }
     if (host.empty()) {
         AddEvent(S(T(TextKey::hintForgetNoTarget, g.en)), 1);
-        (void)TT(TextKey::evtForgetNoTarget);
         return;
     }
     BumpForgetGen(host);   // sürmekte olan eşleşmeler anahtarı yazarken bunu görür ve geri alır
@@ -2597,100 +2694,6 @@ void ForgetPairing() {
     });
 }
 
-void AuditTextKeyCoverage() {
-    (void)TT(TextKey::statusTvAddressUnknown);
-    (void)TT(TextKey::statusTvOffline);
-    (void)TT(TextKey::statusAlreadyPaired);
-    (void)TT(TextKey::statusPaired);
-    (void)TT(TextKey::statusPairFailed);
-    (void)TT(TextKey::statusNoTv);
-    (void)TT(TextKey::statusNoWindow);
-    (void)TT(TextKey::statusStartFailed);
-    (void)TT(TextKey::statusCaptureProblem);
-    (void)TT(TextKey::statusError);
-    (void)TT(TextKey::statusUnknownTv);
-    (void)TT(TextKey::statusWindowNotVisible);
-    (void)TT(TextKey::statusSourceIdle);
-    (void)TT(TextKey::statusWindowClosed);
-    (void)TT(TextKey::hintTvNoAddress);
-    (void)TT(TextKey::hintTvLooksOff);
-    (void)TT(TextKey::hintTvOpenApp);
-    (void)TT(TextKey::hintTvWantsWindow);
-    (void)TT(TextKey::hintForgetNoTarget);
-    (void)TT(TextKey::hintNoSearchHits);
-    (void)TT(TextKey::hintPermissionNeeded);
-    (void)TT(TextKey::evtProbeOn);
-    (void)TT(TextKey::evtProbeOff);
-    (void)TT(TextKey::evtPairedAlready);
-    (void)TT(TextKey::evtPairDone);
-    (void)TT(TextKey::evtChannelProfile);
-    (void)TT(TextKey::evtThemeSet);
-    (void)TT(TextKey::evtTvWantsNoWindow);
-    (void)TT(TextKey::evtForgetStoppedCast);
-    (void)TT(TextKey::evtForgetUnreachable);
-    (void)TT(TextKey::evtForgetBothEnds);
-    (void)TT(TextKey::evtForgetLocalOnly);
-    (void)TT(TextKey::evtNoReceiver);
-    (void)TT(TextKey::evtOrphanPairing);
-    (void)TT(TextKey::evtPermissionGranted);
-    (void)TT(TextKey::evtPermissionTaken);
-    (void)TT(TextKey::evtPermissionWaitingPath);
-    (void)TT(TextKey::evtPermissionMissing);
-    (void)TT(TextKey::evtCopiesCount);
-    (void)TT(TextKey::evtRunningNotInstalled);
-    (void)TT(TextKey::evtPairRefusedOffline);
-    (void)TT(TextKey::evtPairRefusedNoAddress);
-    (void)TT(TextKey::evtLanguageSet);
-    (void)TT(TextKey::sumStartNoTv);
-    (void)TT(TextKey::sumStartNoWindow);
-    (void)TT(TextKey::sumPermissionWaiting);
-    (void)TT(TextKey::sumStreamRunning);
-    (void)TT(TextKey::chipDiscoveryCount);
-    (void)TT(TextKey::chipTargetLine);
-    (void)TT(TextKey::chipChannelLine);
-    (void)TT(TextKey::cellOnAir);
-    (void)TT(TextKey::cellAddressUnresolved);
-    (void)TT(TextKey::cellPairedLine);
-    (void)TT(TextKey::cellOnlinePairHint);
-    (void)TT(TextKey::cellStaleAddress);
-    (void)TT(TextKey::cellAppClosed);
-    (void)TT(TextKey::cellTvThinksPaired);
-    (void)TT(TextKey::cellOffline);
-    (void)TT(TextKey::dlgPinTitle);
-    (void)TT(TextKey::dlgPinInfo);
-    (void)TT(TextKey::dlgPair);
-    (void)TT(TextKey::dlgCancel);
-    (void)TT(TextKey::wordYes);
-    (void)TT(TextKey::wordNo);
-    (void)TT(TextKey::tileFpsDetail);
-    (void)TT(TextKey::tileBitrateDetail);
-    (void)TT(TextKey::tileLatencyDetail);
-    (void)TT(TextKey::tilePacketsDetail);
-    (void)TT(TextKey::tileHealthDetail);
-    (void)TT(TextKey::tileNoMeasurements);
-    (void)TT(TextKey::sparkWaiting);
-    (void)TT(TextKey::sparkAccessibility);
-    (void)TT(TextKey::eventsCount);
-    (void)TT(TextKey::eventsTooltip);
-    (void)TT(TextKey::eventRowRepeat);
-    (void)TT(TextKey::eventsMeasured);
-    (void)TT(TextKey::eventsCounts);
-    (void)TT(TextKey::eventsRawLogTip);
-    (void)TT(TextKey::netModemTooltip);
-    (void)TT(TextKey::netCastWifi);
-    (void)TT(TextKey::netMacTraffic);
-    (void)TT(TextKey::tvPanelTitle);
-    (void)TT(TextKey::tvPanelBody);
-    (void)TT(TextKey::tvPanelNoScreens);
-    (void)TT(TextKey::tvPanelMapTvName);
-    (void)TT(TextKey::tvPanelMapTvSuffix);
-    (void)TT(TextKey::uiThemeA11y);
-    (void)TT(TextKey::uiThemeTooltip);
-    (void)TT(TextKey::uiLangA11y);
-    (void)TT(TextKey::uiLangTooltip);
-    (void)TT(TextKey::uiBtnArrange);
-}
-
 // ---------- eşleştirme (Mac: çift tık → pairDevice → askPin → submitPin) ----------
 
 /// Aşama 2: kullanıcının yazdığı PIN ile pair_init → 20 tur → pair_confirm.
@@ -2723,6 +2726,7 @@ void PairSubmit(std::string pin) {
     StartNetJob(cli, [cli, host, name, pin, en, gen]() {
         std::string err;
         const auto key = cli->pairWithPin(pin, &err);
+        if (!key) err = PairErrorText(err, en);
         // TV kaydı pair_confirm'de yazıldı: çıkış sırasında bile anahtar saklanır (yalnız arayüze
         // dokunulmaz). Kanal kapanmadan yazılır: TV kanalı kapanınca yeni bağlantıya (Başlat) hemen
         // `challenge` döner; anahtar o anda depoda olmalı. Yazılamazsa ya da Unut araya girdiyse
@@ -2902,6 +2906,38 @@ void AddManualDevice() {
     if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
 }
 
+/// TV Bul (Mac findButton): `_atvm._tcp` mDNS taraması; bulunanlar elle eklenenlerle aynı listeye
+/// girer ve her tur UDP yoklamasıyla gerçek ad/portlarını alır. Olay satırı bulunan sayısını yazar.
+void FindTvs() {
+    static std::atomic<bool> busy { false };
+    if (busy.exchange(true)) return;
+    bool en = false;
+    { std::lock_guard<std::mutex> lk(g_mu); en = g.en; }
+    AddEvent(S(T(TextKey::uiBtnFindTv, en)) + "…");
+    StartNetJob(nullptr, [en]() {
+        const std::vector<BrowsedTv> found = BrowseTvs(2.5, g_quit);
+        if (!g_quit.load()) {
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                for (const BrowsedTv& b : found) {
+                    bool known = false;
+                    for (const TvReply& t : g.tvs) known = known || t.host == b.host;
+                    for (const TvReply& t : g_manual) known = known || t.host == b.host;
+                    if (known) continue;
+                    TvReply tv;
+                    tv.name = b.name;
+                    tv.host = b.host;
+                    tv.paired = KeyStore::IsPaired(b.host);
+                    g_manual.push_back(tv);
+                }
+            }
+            AddEvent(Fmt(TextKey::evtFindTvDone, en, {std::to_string(found.size())}));
+            if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
+        }
+        busy.store(false);
+    });
+}
+
 void OnClick(LPARAM lp) {
     const float x = static_cast<float>(GET_X_LPARAM(lp));
     const float y = static_cast<float>(GET_Y_LPARAM(lp));
@@ -2913,17 +2949,35 @@ void OnClick(LPARAM lp) {
         casting = g.casting;
         starting = g_starting;
     }
+    // Menü gövdeyi örter ama gövdenin isabetleri listede daha önce durur: menü satırı varsa o kazanır.
+    bool menuItemUnder = false;
+    if (g_openPopup)
+        for (const Hit& h : g_hits)
+            if (h.kind == H_POPUP_ITEM && p.x >= h.r.left && p.x <= h.r.right && p.y >= h.r.top &&
+                p.y <= h.r.bottom)
+                menuItemUnder = true;
     for (const Hit& h : g_hits) {
         if (p.x < h.r.left || p.x > h.r.right || p.y < h.r.top || p.y > h.r.bottom) continue;
+        if (menuItemUnder && h.kind != H_POPUP_ITEM) continue;
         switch (h.kind) {
             case H_MODE_WIN: {
+                if (casting || starting) break;   // Mac: yayın sürerken mod değişmez
                 std::lock_guard<std::mutex> lk(g_mu);
                 g.tvDisplayMode = false;
                 break;
             }
             case H_MODE_TV: {
+                if (casting || starting) break;
                 std::lock_guard<std::mutex> lk(g_mu);
                 g.tvDisplayMode = true;
+                break;
+            }
+            case H_MONROW: {
+                if (casting || starting) break;
+                const auto mons = EnumMonitors();
+                if (h.index < 0 || h.index >= static_cast<int>(mons.size())) break;
+                std::lock_guard<std::mutex> lk(g_mu);
+                g.selMonitor = mons[h.index].hmon;
                 break;
             }
             case H_ARRANGE: {
@@ -2954,6 +3008,7 @@ void OnClick(LPARAM lp) {
                 }
                 if (wasCasting && h.hwnd && h.hwnd != prev) {
                     if (g_mirror.SwitchTarget(h.hwnd)) {
+                        { std::lock_guard<std::mutex> lk(g_mu); g.sourceClosed = false; }
                         AddEvent(Fmt(TextKey::chipSource, g.en, {}) + ": " + std::to_string(reinterpret_cast<uintptr_t>(h.hwnd)), 3);
                     }
                 }
@@ -2972,8 +3027,7 @@ void OnClick(LPARAM lp) {
                 g_lastTvHost = h.key;
                 if (dbl) {
                     if (casting || starting)
-                        AddEvent(S(T(TextKey::evtPairRefusedOffline, g.en)) +
-                                     (casting ? " — yayın sürüyor" : " — yayın kuruluyor"), 1);
+                        AddEvent(S(T(casting ? TextKey::evtPairRefusedCasting : TextKey::evtPairRefusedStarting, g.en)), 1);
                     else {
                         // Tanı: çift tık gerçekten eşleştirme denedi mi? Deneme ağda
                         // takılırsa arayüzde hiçbir iz kalmıyordu (ölçüldü).
@@ -3019,20 +3073,22 @@ void OnClick(LPARAM lp) {
                     AddEvent(Fmt(TextKey::evtChannelProfile, g.en, {kProfileNames[item]}));
                 } else if (which == 2) {
                     g_theme = item;
+                    SavePrefs();
                     AddEvent(Fmt(TextKey::evtThemeSet, g.en, {item == 0 ? "System" : item == 1 ? "Light" : "Dark"}));
                 } else if (which == 3) {
                     {
                         std::lock_guard<std::mutex> lk(g_mu);
-                        if (item == 0) g.en = (GetUserDefaultUILanguage() != 0x041F);
-                        else g.en = (item == 1);
+                        g_langChoice = item;
+                        g.en = LangIsEnglish(item);
                     }
                     AddEvent(Fmt(TextKey::evtLanguageSet, g.en, {g.en ? "English" : "Türkçe"}));
+                    SavePrefs();
                 }
                 g_openPopup = 0;
                 break;
             }
             case H_START: ToggleCast(); break;
-            case H_FIND: AddEvent(S(T(TextKey::uiBtnFindTv, g.en)) + "…"); break;
+            case H_FIND: FindTvs(); break;
             case H_FORGET: ForgetPairing(); break;
             case H_EVENTS: {
                 std::lock_guard<std::mutex> lk(g_mu);
@@ -3216,10 +3272,14 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             EndPaint(h, &ps);
             return 0;
         }
-        case WM_MOUSEWHEEL:
-            g_scroll = std::max(0.f, g_scroll - GET_WHEEL_DELTA_WPARAM(wp) / 2.f);
+        case WM_MOUSEWHEEL: {
+            RECT cr {};
+            GetClientRect(h, &cr);
+            const float maxScroll = std::max(0.f, g_contentH - static_cast<float>(cr.bottom));
+            g_scroll = std::min(maxScroll, std::max(0.f, g_scroll - GET_WHEEL_DELTA_WPARAM(wp) / 2.f));
             InvalidateRect(h, nullptr, FALSE);
             return 0;
+        }
         case kPairAskPin: {
             g_pinOpen = true;
             g_pinText.clear();
@@ -3289,10 +3349,19 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(h, nullptr, FALSE);
                 return 0;
             }
+            // Açık menüde yalnız menü satırı ya da menüyü açan düğme tık alır; dışındaki tık menüyü
+            // kapatır ve eylem üretmez. (Eskiden her tık menüyü OnClick'ten ÖNCE kapatıyordu: satırlar
+            // hiç seçilemiyordu.)
             bool dismissed = false;
-            {
-                std::lock_guard<std::mutex> lk(g_mu);
-                if (g_openPopup || g.showEvents) { g_openPopup = 0; g.showEvents = false; dismissed = true; }
+            if (g_openPopup) {
+                bool onMenu = false;
+                for (const Hit& hit : g_hitsPrev) {
+                    const bool opener = hit.kind == H_PROFILE || hit.kind == H_THEME || hit.kind == H_LANG;
+                    if ((hit.kind == H_POPUP_ITEM || opener) && p.x >= hit.r.left && p.x <= hit.r.right &&
+                        p.y >= hit.r.top && p.y <= hit.r.bottom)
+                        onMenu = true;
+                }
+                if (!onMenu) { g_openPopup = 0; dismissed = true; }
             }
             if (!dismissed) {
                 for (const Hit& hit : g_hitsPrev) {
@@ -3478,6 +3547,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         CloseDesktop(hDefDesk);
     }
     SetProcessDPIAware();
+    LoadPrefs();
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g.en = LangIsEnglish(g_langChoice);
+    }
     int argc = 0;
     if (LPWSTR* av = CommandLineToArgvW(GetCommandLineW(), &argc)) {
         for (int i = 1; i < argc; ++i) {
@@ -3618,6 +3692,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
                            frame.right - frame.left, frame.bottom - frame.top,
                            nullptr, nullptr, inst, nullptr);
     if (!g_hwnd) Fail("CreateWindowW", HRESULT_FROM_WIN32(GetLastError()));
+    {   // Pencere görev çubuğunun altına taşmasın: çalışma alanına (rcWork) sığdır.
+        MONITORINFO mi {sizeof(mi)};
+        RECT wr {};
+        if (GetWindowRect(g_hwnd, &wr) &&
+            GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi)) {
+            const RECT& wa = mi.rcWork;
+            const int w = std::min<int>(wr.right - wr.left, wa.right - wa.left);
+            const int hgt = std::min<int>(wr.bottom - wr.top, wa.bottom - wa.top);
+            const int x = std::max<int>(wa.left, std::min<int>(wr.left, wa.right - w));
+            const int y = std::max<int>(wa.top, std::min<int>(wr.top, wa.bottom - hgt));
+            SetWindowPos(g_hwnd, nullptr, x, y, w, hgt, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
 
     AddEvent(id.empty() ? "kimlik üretilemedi" : ("yayıncı: " + HostName() + " · v" + kVersion));
     if (!note.empty()) AddEvent("depo taşındı: " + note);
