@@ -68,7 +68,10 @@ void MirrorSession::OpenSocket(std::string* err) {
         if (err) *err = "UDP soket açılamadı";
         return;
     }
-    int buf = 1 << 21;   // 2 MB gönderiş havuzu: 12 Mbps anlık sıçramalar sıkışmasın
+    // Çekirdekte bekleyen gönderim 64 KB ile sınırlı (Mac maxInflightBytes): pacer zaten
+    // yayıyor; derin tampon bağlantı yavaşladığında gecikmeyi saniyelere çıkarır, ses de
+    // video kuyruğunun arkasında beklerdi. Dolunca send() bekler, pacer kuyruğu taşma kuralına düşer.
+    int buf = 64 * 1024;
     setsockopt(sock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<char*>(&buf), sizeof(buf));
     sockaddr_in dst = {};
     dst.sin_family = AF_INET;
@@ -122,15 +125,27 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
     std::random_device rd;
     const uint32_t r = rd();
     ssrc_ = r == 0 ? 1u : r;   // 0 yasak: alıcı ssrc=0'ı "test modu" sayıp ilk pakete kilitlenir
-    const sockaddr_in dst = [&] {
-        sockaddr_in d = {};
-        d.sin_family = AF_INET;
-        d.sin_port = htons(settings_.mediaPort);
-        InetPtonA(AF_INET, settings_.mediaHost.c_str(), &d.sin_addr);
-        return d;
-    }();
-    sender_ = std::make_unique<RtpVideoSender>(sock_, dst, ssrc_,
-                                               RtpVideoSender::kVideoPayloadType, epoch_);
+    keyframeWanted_.store(false);
+    auto media = std::make_unique<MediaUdpSender>(
+        sock_, ssrc_, profile_.bitrate, [this](int packets, int aus) {
+            // Kodlayıcının çıkış iş parçacığındayız: IDR'yi bir sonraki tikte yakalama
+            // döngüsü ister (kodlayıcıya kendi geri çağrısının içinden dokunulmaz).
+            keyframeWanted_.store(true);
+            if (settings_.onLog) {
+                settings_.onLog("pacer kuyruğu taştı: " + std::to_string(aus) + " kare / " +
+                                std::to_string(packets) + " paket atıldı → IDR istendi");
+            }
+        });
+    if (media->dropPermille() > 0 && settings_.onLog) {
+        settings_.onLog("SINAMA: PANECAST_DROP_PERMILLE=" + std::to_string(media->dropPermille()) +
+                        " — ilk iletimdeki video paketleri düşürülüyor");
+    }
+    sender_ = std::make_unique<RtpVideoSender>(*media, ssrc_, RtpVideoSender::kVideoPayloadType,
+                                               epoch_);
+    {
+        std::lock_guard<std::mutex> mk(mediaMu_);
+        media_ = std::move(media);
+    }
 
     // Kodlayıcının kendi tanısı (ProcessOutput hr'sı vb.) arayüz günlüğüne düşsün:
     // GUI'de `produced=0` ama `evHave=1` görüldü — hata kodu olmadan neden olduğu bulunamıyordu.
@@ -171,7 +186,7 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
             uint32_t as = rd();
             if (as == ssrc_ || as == 0) as = rd() ^ 0x5EED0001u;
             audioSsrc_ = as;
-            audioSender_ = std::make_unique<RtpAudioSender>(sock_, dst, audioSsrc_, epoch_);
+            audioSender_ = std::make_unique<RtpAudioSender>(*media_, audioSsrc_, epoch_);
             audioSender_->SetLog(settings_.onLog);
             std::string aerr;
             if (!StartAudio(audioPid_, &aerr)) {
@@ -276,6 +291,7 @@ void MirrorSession::PaceBody() {
                             (capMiss > 1 ? " (tekrar " + std::to_string(capMiss) + ")" : ""));
             loopErr.clear();
         }
+        if (keyframeWanted_.exchange(false)) encoder_.ForceKeyframe();
         if (last.bgra) {
             if (!encoder_.Encode(last.bgra, last.width, last.height, frameIndex, &loopErr)) {
                 // Hata log'u tik başına değil, ~1 sn'de bir: kısırdöngüde log ve arayüz
@@ -389,6 +405,12 @@ void MirrorSession::StopLocked() {
     sender_.reset();      // RTP günlükleri bırakılır (soket hâlâ açılı)
     audioSender_.reset();
     audioOn_.store(false);
+    std::unique_ptr<MediaUdpSender> media;
+    {
+        std::lock_guard<std::mutex> mk(mediaMu_);
+        media = std::move(media_);
+    }
+    media.reset();        // pacer ve RTCP okuyucu durur (soket hâlâ açık)
     note("soket");
     CloseSocket();        // soket son
     note("bitti");
@@ -399,5 +421,10 @@ double MirrorSession::encodeP95Ms() const { return encoder_.encodeP95Ms(); }
 int MirrorSession::encodedFrames() const { return encoder_.produced(); }
 uint32_t MirrorSession::rtpPacketsSent() const { return rtpPackets_; }
 size_t MirrorSession::rtpBytesSent() const { return rtpBytes_; }
+
+MediaUdpSender::Counters MirrorSession::transportCounters() const {
+    std::lock_guard<std::mutex> mk(mediaMu_);
+    return media_ ? media_->counters() : MediaUdpSender::Counters {};
+}
 
 }  // namespace atvm

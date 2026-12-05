@@ -104,6 +104,8 @@ public:
     int encodedFrames() const;
     uint32_t rtpPacketsSent() const;
     size_t rtpBytesSent() const;
+    /// NACK / yeniden gönderim / pacer sayaçları; yayın yokken sıfır.
+    MediaUdpSender::Counters transportCounters() const;
 
     const EncodeProfile& profile() const { return profile_; }
     /// Gerçekte açılan donanım kodlayıcı (UI durum kartı ve telemetri için).
@@ -132,6 +134,9 @@ private:
     H264Encoder encoder_;
     ScreenCapture capture_;
     SOCKET sock_ = INVALID_SOCKET;
+    /// Telemetri okuyucusu (arayüz iş parçacığı) ile Stop arasında media_ ömrünü korur.
+    mutable std::mutex mediaMu_;
+    std::unique_ptr<MediaUdpSender> media_;
     std::unique_ptr<RtpVideoSender> sender_;
     std::unique_ptr<RtpAudioSender> audioSender_;
     AppAudioTap audio_;
@@ -141,6 +146,7 @@ private:
     std::atomic<int> audioProblem_ { static_cast<int>(AppAudioTap::Problem::None) };
     std::atomic<bool> selfStopped_ { false };
     std::atomic<bool> mediaOpen_ { false };
+    std::atomic<bool> keyframeWanted_ { false };
     std::atomic<uint32_t> audioPackets_ { 0 };
     std::atomic<int> rtpPackets_{0};
     std::atomic<size_t> rtpBytes_{0};

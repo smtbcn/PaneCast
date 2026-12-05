@@ -1656,6 +1656,10 @@ void WorkerBody() {
             t.mbps = std::max(0.0, (bytes - g_prevBytes) * 8.0 / dt / 1e6);
             t.latency = g_mirror.encodeP50Ms();
             t.p95 = g_mirror.encodeP95Ms();
+            const MediaUdpSender::Counters net = g_mirror.transportCounters();
+            t.nacks = net.nackRx;
+            t.retries = net.rtxTx;
+            t.dropped = net.injDrop + net.paceDrop;
             g_prevFrames = frames;
             g_prevBytes = static_cast<long long>(bytes);
             g_prevPkts = pkts;
@@ -1704,10 +1708,17 @@ void WorkerBody() {
                 char b[200];
                 snprintf(b, sizeof(b),
                          "SES üretilen=%.0f blk/s paketlenen=%.0f pkt/s oturum=%d tepe=%.2f "
-                         "sürekliks=%lld düşen=%lld koruma=%lld",
+                         "sürekliks=%lld düşen=%lld koruma=%lld\n",
                          static_cast<double>(as.blocks - prevBlocks) / since,
                          static_cast<double>(ap - prevAudioPkts) / since, as.sessions, as.peak,
                          as.discontinuities, as.droppedFrames, as.guardDrops);
+                Log(b);
+                const MediaUdpSender::Counters net = g_mirror.transportCounters();
+                snprintf(b, sizeof(b),
+                         "TAŞIMA nackRx=%u rtxTx=%u rtxSkip=%u injDrop=%u paceDrop=%u "
+                         "gönderimHata=%u pacerBekleme p50=%.2f p95=%.2f ms\n",
+                         net.nackRx, net.rtxTx, net.rtxSkip, net.injDrop, net.paceDrop,
+                         net.sendErrors, net.paceWaitP50Ms, net.paceWaitP95Ms);
                 Log(b);
                 prevBlocks = as.blocks;
                 prevAudioPkts = ap;

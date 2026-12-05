@@ -2,6 +2,8 @@
 // Mac'in Transport.swift'teki RtpPacketizer'iyla birebir davranış:
 // tek NAL sığıyorsa olduğu gibi, sığmıyorsa FU-A (type 28) parçalarına ayrılır;
 // erişim biriminin son paketi marker=1. 90 kHz zaman damgası oturum kökünden türetilir.
+// Gönderim katmanı (pacer, NACK, yeniden gönderim bütçesi) Mac'in MediaUdpSender/VideoPacer'ı
+// ile aynı kurallarla çalışır (docs/protocol.md §4.2–4.4).
 #pragma once
 
 #ifdef _WIN32
@@ -12,9 +14,13 @@
 #include <ws2tcpip.h>
 #endif
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -40,6 +46,129 @@ private:
         uint64_t lastRtxNs = 0;
     };
     std::vector<Entry> ring_;
+};
+
+/// Bayt/sn token-bucket (Mac RtpRetransmit.swift TokenBucket). Saat dışarıdan verilir.
+class TokenBucket {
+public:
+    TokenBucket(double rate, double capacity, double now)
+        : rate_(rate), capacity_(capacity), tokens_(capacity), last_(now) {}
+
+    double rate() const { return rate_; }
+    double capacity() const { return capacity_; }
+    /// Hız/kapasite değişimi: o ana dek biriken jeton eski hızla hesaplanır.
+    void Reconfigure(double rate, double capacity, double now);
+    /// Yeterli jeton varsa düşer ve true döner.
+    bool TryTake(size_t bytes, double now);
+    /// `bytes` için gereken jetona kadar beklenecek süre (sn); 0: şimdi gönderilebilir.
+    double WaitTime(size_t bytes, double now);
+
+private:
+    void Refill(double now);
+    double rate_;
+    double capacity_;
+    double tokens_;
+    double last_;
+};
+
+/// Medyayı bağlı UDP soketinden TV'ye gönderen katman (Mac MediaUdpSender + VideoPacer):
+/// - Video: SendVideo → pacer iş parçacığı → halkaya kayıt → soket. Yayma hızı 2,5 × referans,
+///   patlama ≤ 16 KB; referans = hedef bit hızı ile ölçülen giriş hızının büyüğü (250 ms örnek,
+///   EWMA). Kuyruk ≈150 ms'yi aşarsa en eski kareler bütün olarak atılır, onVideoDrop en çok
+///   300 ms'de bir çağrılır (sahibi IDR istemeli).
+/// - NACK: RTCP okuyucu halkadaki paketi aynen yollar; pacer'a girmez. Bütçe referans hızın
+///   %25'i (0,2 sn patlama payı), aynı seq 4 ms'den sık yinelenmez.
+/// - Ses: SendAudio pacer'a girmez (video patlamasının arkasında beklemez).
+/// - Teşhis: PANECAST_DROP_PERMILLE=<n> ilk iletimdeki video paketlerinin binde n'ini yollamaz
+///   (paket halkada kalır, NACK ile kurtarılır). Değişken yoksa kapalıdır.
+class MediaUdpSender {
+public:
+    struct Counters {
+        uint32_t nackRx = 0;        // alınan RTCP NACK paketi
+        uint32_t rtxTx = 0;         // yeniden gönderilen paket
+        uint32_t rtxSkip = 0;       // halkada yok / 4 ms kuralı / bütçe doldu
+        uint32_t injDrop = 0;       // teşhis için bilerek düşürülen
+        uint32_t paceDrop = 0;      // pacer kuyruğu taşınca atılan
+        uint32_t sendErrors = 0;
+        uint64_t wireBytes = 0;     // sokete verilen RTP baytı (video + ses + yeniden gönderim)
+        /// Karenin son paketinin pacer kuyruğunda beklediği süre (son 600 kare).
+        double paceWaitP50Ms = 0;
+        double paceWaitP95Ms = 0;
+    };
+    using DropFn = std::function<void(int packets, int aus)>;
+
+    MediaUdpSender(SOCKET connectedSocket, uint32_t videoSsrc, long long videoBitrate,
+                   DropFn onVideoDrop);
+    ~MediaUdpSender();
+    MediaUdpSender(const MediaUdpSender&) = delete;
+    MediaUdpSender& operator=(const MediaUdpSender&) = delete;
+
+    /// Bir video erişim biriminin paketleri (sıralı); çağıranı bekletmez.
+    void SendVideo(std::vector<std::vector<uint8_t>> packets);
+    void SendAudio(const uint8_t* data, size_t len);
+    Counters counters() const;
+    int dropPermille() const { return dropPermille_; }
+
+private:
+    struct Pending {
+        std::vector<uint8_t> packet;
+        uint64_t au;
+        double enqueued;
+        bool last;
+    };
+    static constexpr size_t kWaitSamples = 600;
+
+    void PaceLoop();
+    void RtcpLoop();
+    void AdaptRate(size_t addedBytes, double now);
+    void DropOldest(size_t limit, int* packets, int* aus);
+    void PacerDropped(int packets, int aus);
+    void TransmitVideo(const std::vector<uint8_t>& packet);
+    void RawSend(const uint8_t* data, size_t len);
+    void HandleFeedback(const uint8_t* data, int len);
+    double ReferenceRate() const;
+
+    SOCKET sock_;
+    uint32_t videoSsrc_;
+    double targetRate_;
+    int dropPermille_ = 0;
+    std::mt19937 dropRng_;
+    DropFn onVideoDrop_;
+    RtpRetransmitRing ring_;
+
+    // Pacer durumu (mu_ altında).
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Pending> pending_;
+    size_t pendingBytes_ = 0;
+    uint64_t nextAu_ = 0;
+    TokenBucket bucket_;
+    double measuredRate_ = 0;
+    double sampleStart_;
+    size_t sampleBytes_ = 0;
+    std::vector<double> waitMs_;
+    size_t waitNext_ = 0;
+    bool stopped_ = false;
+
+    // Yeniden gönderim bütçesi ve taşma raporu (rtxMu_ altında).
+    std::mutex rtxMu_;
+    TokenBucket rtxBucket_;
+    double lastDropReport_ = 0;
+
+    // Soket yazımı tek kilit altında: pacer, RTCP okuyucu ve ses iş parçacığı aynı soketi paylaşır.
+    std::mutex sendMu_;
+
+    std::atomic<uint32_t> nackRx_{0};
+    std::atomic<uint32_t> rtxTx_{0};
+    std::atomic<uint32_t> rtxSkip_{0};
+    std::atomic<uint32_t> injDrop_{0};
+    std::atomic<uint32_t> paceDrop_{0};
+    std::atomic<uint32_t> sendErrors_{0};
+    std::atomic<uint64_t> wireBytes_{0};
+
+    std::atomic<bool> rtcpRun_{true};
+    std::thread pacer_;
+    std::thread rtcpReader_;
 };
 
 /// Oturumun ortak saat kökü (Mac SyncClock.swift SessionEpoch'un birebir karşılığı):
@@ -107,8 +236,7 @@ public:
     static constexpr uint8_t kAudioPayloadType = 97;
     static constexpr int kSamplesPerPacket = 240;    // 5 ms @48 kHz (Mac ile aynı)
 
-    RtpAudioSender(SOCKET socket, const sockaddr_in& dst, uint32_t ssrc,
-                   const SessionEpoch& epoch);
+    RtpAudioSender(MediaUdpSender& out, uint32_t ssrc, const SessionEpoch& epoch);
 
     /// interleaved S16 stereo, 48 kHz; `frames` örnek. hostSeconds = bloğun ilk örneğinin
     /// yakalanma anı (çapalama için; her paketin damgası örnek sayaçından türemeli).
@@ -124,8 +252,7 @@ public:
 private:
     void Packet(const uint8_t* payload, size_t len, uint32_t timestamp);
 
-    SOCKET sock_;
-    sockaddr_in dst_;
+    MediaUdpSender& out_;
     uint32_t ssrc_;
     SessionEpoch epoch_;
     uint16_t sequence_;
@@ -136,45 +263,36 @@ private:
     std::function<void(const std::string&)> onLog_;
 };
 
-/// Annex-B erişim birimini RTP paketlerine böler ve UDP'ye yazar.
-/// Token-bucket pacer ve NACK halkası sonra eklenecek (Mac'teki VideoPacer/
-/// RtpRetransmit karşılığı); MVP'de paket doğrudan sokete yazılır.
+/// Annex-B erişim birimini RTP paketlerine böler ve MediaUdpSender'ın pacer'ına verir.
 class RtpVideoSender {
 public:
     static constexpr int kHeaderSize = 12;
     static constexpr int kMaxPayload = 1150;   // 1500 MTU altı güvenli sınır
     static constexpr uint8_t kVideoPayloadType = 96;   // dinamik PT (docs/protocol.md §4)
 
-    RtpVideoSender(SOCKET socket, const sockaddr_in& dst, uint32_t ssrc,
-                   uint8_t payloadType, const SessionEpoch& epoch);
-    ~RtpVideoSender();
+    RtpVideoSender(MediaUdpSender& out, uint32_t ssrc, uint8_t payloadType,
+                   const SessionEpoch& epoch);
 
-    /// Bir erişim birimini (Annex-B) paketler ve yollar; bayt sayısı döner (0 = boş/yanlış).
+    /// Bir erişim birimini (Annex-B) paketleyip sıraya koyar; bu birimin bayt sayısı döner (0 = boş/yanlış).
     size_t SendAnnexB(const uint8_t* au, size_t len, double hostSeconds);
 
     uint32_t packetsSent() const { return packetsSent_; }
     size_t bytesSent() const { return bytesSent_; }
-    uint32_t nacksReceived() const { return nacksReceived_; }
-    uint32_t packetsRetransmitted() const { return packetsRetransmitted_; }
 
 private:
-    void Packet(const uint8_t* payload, size_t len, uint32_t timestamp, bool marker);
-    void SendFragments(const uint8_t* nalu, size_t len, uint32_t timestamp, bool marker);
-    void RtcpLoop();
+    using Packets = std::vector<std::vector<uint8_t>>;
+    void Packet(Packets& out, const uint8_t* fuHeader, const uint8_t* payload, size_t len,
+                uint32_t timestamp, bool marker);
+    void SendFragments(Packets& out, const uint8_t* nalu, size_t len, uint32_t timestamp,
+                       bool marker);
 
-    SOCKET sock_;
-    sockaddr_in dst_;
+    MediaUdpSender& out_;
     uint32_t ssrc_;
     uint8_t payloadType_;
     SessionEpoch epoch_;
     uint16_t sequence_;
     uint32_t packetsSent_ = 0;
     size_t bytesSent_ = 0;
-    std::atomic<uint32_t> nacksReceived_{0};
-    std::atomic<uint32_t> packetsRetransmitted_{0};
-    RtpRetransmitRing ring_;
-    std::atomic<bool> rtcpRun_{true};
-    std::thread rtcpReader_;
 };
 
 }  // namespace atvm

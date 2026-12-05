@@ -126,6 +126,7 @@ int main(int argc, char** argv) {
     printf("CAP=1 source=synthetic %dx%d\n", width, height);
 
     SOCKET sock = INVALID_SOCKET;
+    std::unique_ptr<MediaUdpSender> media;
     std::unique_ptr<RtpVideoSender> rtp;
     SessionEpoch epoch = SessionEpoch::Now(HostSeconds());
     if (!host.empty()) {
@@ -142,7 +143,8 @@ int main(int argc, char** argv) {
             dev->Release();
             return 1;
         }
-        rtp = std::make_unique<RtpVideoSender>(sock, dst, 0x5EED0001u,
+        media = std::make_unique<MediaUdpSender>(sock, 0x5EED0001u, bitrate, nullptr);
+        rtp = std::make_unique<RtpVideoSender>(*media, 0x5EED0001u,
                                                RtpVideoSender::kVideoPayloadType, epoch);
         printf("RTP=1 target=%s:%d base=%08x\n", host.c_str(), port, epoch.videoBase());
     }
@@ -240,6 +242,7 @@ int main(int argc, char** argv) {
     enc.Stop();
     cap.Stop();
     rtp.reset();
+    media.reset();
     if (sock != INVALID_SOCKET) closesocket(sock);
     dev->Release();
     printf("STOPPED=1\n");
