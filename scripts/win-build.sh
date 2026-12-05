@@ -39,4 +39,4 @@ RUNARG=""
 # Sürüm tek kaynaktan: kökteki VERSION derleyici makrosu olarak geçilir (AGENTS.md —
 # sürüm etiketsiz Windows artefaktı üretilmiş sayılmaz).
 VER="$(tr -d '\r\n' <"$ROOT/VERSION" 2>/dev/null || echo 0.0.0-dev)"
-ssh "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File \$env:USERPROFILE\\build-win.ps1 -Name $NAME -Sources $SRC -Libs \"$LIBS\" -Defines /DPANCAST_VERSION=$VER$NORUN$RUNARG"
+ssh "$HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File \$env:USERPROFILE\\build-win.ps1 -Name $NAME -Sources $SRC -Libs \"$LIBS\" -Defines \"/DPANCAST_VERSION=$VER ${CLEXTRA:-/O2}\"$NORUN$RUNARG"

@@ -21,9 +21,18 @@ $ErrorActionPreference = 'Stop'
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 # `-products *` olmadan Build Tools görünmüyor (ölçüldü: installationPath boş döndü).
 $vsPath = (& $vswhere -latest -products * -property installationPath | Out-String).Trim()
-if (-not $vsPath) { Write-Output 'HATA=VS_BuildTools_yok'; exit 2 }
-Import-Module (Join-Path $vsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
-Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64' | Out-Null
+if ($vsPath) {
+    Import-Module (Join-Path $vsPath 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+    Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments '-arch=x64' | Out-Null
+} else {
+    # Kurulum kaydı olmayan Build Tools'ta vswhere boş döner (`_Instances` klasörü yok; ölçüldü
+    # 05.12.2026) ama araçlar yerinde durur: vcvars64.bat ortamını bu oturuma aktar.
+    $vcvars = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+    if (-not (Test-Path $vcvars)) { Write-Output 'HATA=VS_BuildTools_yok'; exit 2 }
+    cmd.exe /c "`"$vcvars`" >nul && set" | ForEach-Object {
+        if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }
+    }
+}
 
 $src = Join-Path $env:USERPROFILE 'panecast-src'
 $out = Join-Path $env:USERPROFILE 'panecast-build'
