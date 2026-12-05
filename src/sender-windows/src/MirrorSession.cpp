@@ -164,7 +164,9 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
     std::string capErr;
     const bool capOk = settings_.synthetic
                            ? capture_.StartSynthetic(profile_.width, profile_.height, dev, &capErr)
-                           : capture_.Start(settings_.hwnd, dev, &capErr);
+                           : (settings_.hwnd != nullptr
+                                  ? capture_.Start(settings_.hwnd, dev, &capErr)
+                                  : capture_.StartMonitor(settings_.hmon, dev, &capErr));
     if (!capOk) {
         error_ = capErr;
         if (settings_.onLog) settings_.onLog("yakalama açılmadı: " + capErr);
@@ -213,6 +215,8 @@ void MirrorSession::PaceBody() {
     int idleTicks = 0;
     int errStreak = 0;
     int capMiss = 0;       // art arda kare alınamayan tik sayısı (log seyreltme için)
+    bool closedSeen = false;                          // kaynak kapandı bayrağı ilk ne zaman görüldü
+    std::chrono::steady_clock::time_point closedAt;
     CapturedFrame last;      // son bilinen kare: WGC/SCK yalnız DEĞİŞİMDE kare verir,
                              // sabit pencerede kare gelmez → kodlayıcıya eski kareyi
                              // tekrar beslemek zorunlu (ölçüldü: sabit cmd penceresinde
@@ -222,10 +226,20 @@ void MirrorSession::PaceBody() {
     while (running_.load()) {
         // Kaynak pencere kapandı: boşuna denemeyi bırak (Mac de kapalı kaynakta yayını
         // sonlandırıyor; burada sonsuz döngü arayüzü de kilitleyip testi engelliyordu).
+        // Kısa bir süre tanınır: arayüz, kapanan pencerenin yerine aynı uygulamanın başka
+        // penceresine geçebilir (SwitchTarget bayrağı sıfırlar); geçemezse yayın biter.
         if (capture_.sourceClosed()) {
-            if (settings_.onLog) settings_.onLog("yakalama kaynağı kapandı — yayın durduruluyor");
-            selfStopped_.store(true);
-            break;
+            const auto now = std::chrono::steady_clock::now();
+            if (!closedSeen) {
+                closedSeen = true;
+                closedAt = now;
+            } else if (now - closedAt > std::chrono::seconds(3)) {
+                if (settings_.onLog) settings_.onLog("yakalama kaynağı kapandı — yayın durduruluyor");
+                selfStopped_.store(true);
+                break;
+            }
+        } else {
+            closedSeen = false;
         }
         CapturedFrame cf;
         if (capture_.Latest(&cf, &loopErr)) {
@@ -276,6 +290,33 @@ void MirrorSession::PaceBody() {
 
 void MirrorSession::RequestKeyframe() {
     encoder_.ForceKeyframe();
+}
+
+bool MirrorSession::SwitchTarget(HWND hwnd, HMONITOR hmon) {
+    if (!running_.load()) return false;
+    const bool ok = capture_.SwitchTarget(hwnd, hmon);
+    if (ok) {
+        settings_.hwnd = hwnd;
+        settings_.hmon = hmon;
+        RequestKeyframe();
+        if (hwnd) {
+            DWORD apid = 0;
+            GetWindowThreadProcessId(hwnd, &apid);
+            if (apid != 0 && apid != settings_.audioPid) {
+                settings_.audioPid = apid;
+                audio_.Stop();
+                std::string aerr;
+                if (audio_.Start(apid,
+                                 [this](const int16_t* pcm, size_t frames, double hostSeconds) {
+                                     if (audioSender_) audioSender_->SendPcm(pcm, frames, hostSeconds);
+                                 },
+                                 settings_.onLog, &aerr, settings_.muteLocalAudio)) {
+                    audioOn_.store(true);
+                }
+            }
+        }
+    }
+    return ok;
 }
 
 void MirrorSession::Stop() {

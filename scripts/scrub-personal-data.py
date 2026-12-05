@@ -25,7 +25,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SELF = os.path.relpath(os.path.abspath(__file__), ROOT)
+SELF = os.path.relpath(os.path.abspath(__file__), ROOT).replace("\\", "/")
 LOCAL_PATTERNS_FILE = os.path.join(ROOT, "scripts", "privacy-patterns.local.txt")
 
 # Açık kaynak bir depoda bulunması kabul edilemez genel kalıplar.

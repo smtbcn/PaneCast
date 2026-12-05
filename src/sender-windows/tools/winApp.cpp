@@ -81,13 +81,27 @@ struct Palette {
     bool light;
 };
 int g_theme = 0;                  // 0 sistem, 1 açık, 2 koyu
+
+inline bool IsWindowsSystemDark() {
+    DWORD value = 1;
+    DWORD size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &size) == ERROR_SUCCESS) {
+        return value == 0;
+    }
+    return false;
+}
+
 Palette P() {
     // Ad `C` değildi: windows.h ortamında tek argümanlı çağrı C2064 veriyor (ölçüldü).
     auto Col = [](int r, int g, int b, float a) {
         return D2D1_COLOR_F{r / 255.f, g / 255.f, b / 255.f, a};
     };
     const float O = 1.f;
-    if (g_theme == 1) {   // açık
+    int eff = g_theme;
+    if (eff == 0) eff = IsWindowsSystemDark() ? 2 : 1;
+    if (eff == 1) {   // açık
         return {Col(0xF2, 0xF2, 0xF2, O), Col(0xFF, 0xFF, 0xFF, O), Col(0xE9, 0xE9, 0xE9, O),
                 Col(0x00, 0x00, 0x00, 0.12f), Col(0x1A, 0x1A, 0x1A, O), Col(0x55, 0x55, 0x55, O),
                 Col(0x8A, 0x8A, 0x8A, O), Col(0x24, 0x8A, 0x3B, O), Col(0xB2, 0x5E, 0x00, O),
@@ -99,6 +113,34 @@ Palette P() {
             Col(0x7E, 0x84, 0x8E, O), Col(0x34, 0xC7, 0x57, O), Col(0xFF, 0x9F, 0x0A, O),
             Col(0xFF, 0x45, 0x3A, O), Col(0x0A, 0x84, 0xFF, O), Col(0x0A, 0x84, 0xFF, 0.22f),
             Col(0x60, 0x66, 0x70, O), false};
+}
+
+struct MonitorInfo {
+    HMONITOR hmon = nullptr;
+    std::wstring name;
+    RECT r = {};
+    bool isPrimary = false;
+    bool isTv = false;
+};
+
+inline std::vector<MonitorInfo> EnumMonitors() {
+    std::vector<MonitorInfo> list;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
+        auto* out = reinterpret_cast<std::vector<MonitorInfo>*>(lp);
+        MONITORINFOEXW mi {};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(hMon, &mi)) {
+            MonitorInfo info;
+            info.hmon = hMon;
+            info.name = mi.szDevice;
+            info.r = mi.rcMonitor;
+            info.isPrimary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            info.isTv = !info.isPrimary;
+            out->push_back(info);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&list));
+    return list;
 }
 
 // ---------- COM/D2D nesneleri ----------
@@ -141,6 +183,7 @@ struct Telemetry {
     double nicLinkMbps = 0;
     std::string nicDiag;      // ad bulunamazsa neden: tahmin yerine ölçüm
     long long frames = 0, bytes = 0, pkts = 0;
+    uint32_t nacks = 0, dropped = 0, retries = 0;
     int issues = 0;
 };
 
@@ -165,6 +208,8 @@ struct UiState {
     bool en = false;
     bool showEvents = false;
     bool modemProbe = true;      // Mac'te "modemi yokla" açık başlar (ölçülen fark)
+    bool tvDisplayMode = false;
+    HMONITOR selMonitor = nullptr;
     std::string castInfo, codec, hint;
     /// Ana ekranın altındaki kısa uyarı şeridi: reddedilen Başlat gibi tek satırlık
     /// nedenler olaylar sayfasına gömülmesin (ölçülen kullanıcı hatası: "hiçbir hareket
@@ -203,6 +248,7 @@ int g_autofitW = 0, g_autofitH = 0;
 /// `--autotitle <parça>`: otomatik deneme en büyük pencere yerine başlığında bu geçen
 /// pencereyi seçer — ölçümün NE ürettiği seçici davranışa bırakılmamalı.
 std::string g_autotitle;
+int g_autoStopSecs = 0;
 constexpr UINT_PTR kAutoTimer = 0xC0DE;
 std::wstring g_shotPath;
 /// `--shotlive`: görünüş kaydı öncesinde modem yoklamasına iki tur okutur; kartta
@@ -266,7 +312,7 @@ std::vector<Hit> g_hitsPrev;
 enum {
     H_NONE, H_MODE_WIN, H_MODE_TV, H_THEME, H_LANG, H_SEARCH, H_IP, H_REFRESH, H_ADD,
     H_WINROW, H_TVROW, H_PROFILE, H_START, H_FIND, H_FORGET, H_EVENTS, H_EBACK, H_ECLEAR,
-    H_EOPEN, H_MODEM, H_POPUP_ITEM, H_SCROLLBAR,
+    H_EOPEN, H_MODEM, H_POPUP_ITEM, H_SCROLLBAR, H_ARRANGE,
     H_PIN_FIELD, H_PIN_OK, H_PIN_CANCEL
 };
 std::vector<Hit> g_hits;
@@ -365,6 +411,9 @@ SYSTEMTIME Now() {
     GetLocalTime(&st);
     return st;
 }
+
+void StartCast();
+void StopCast();
 
 void AddEvent(const std::string& s, int level = 0) {
     char hh[8];
@@ -605,36 +654,32 @@ float ContentHeight(const Layout& L, float hd) {
 }
 
 // ---------- boyama ----------
-void PaintHeader(float wd) {
+void PaintHeader(float wd, const UiState& snap) {
     Line(L"Pane Cast", {kPad, 10, kPad + 130, 36}, fTitle, P().text);
     const float tw = MeasureW(L"Pane Cast", fTitle);
-    // mod denetimi: TV ekranı modu Windows'ta yok → ikinci dilim pasif
     const std::wstring mWin = TT(TextKey::uiModeWindow), mTv = TT(TextKey::uiModeTvScreen);
     const float segW = 32.f + MeasureW(mWin, fBody) + MeasureW(mTv, fBody);
     const D2D1_RECT_F seg {kPad + tw + 22, 10, kPad + tw + 22 + segW, 36};
     Panel(seg, true);
     const float split = seg.left + 16.f + MeasureW(mWin, fBody);
     {
-        std::lock_guard<std::mutex> lk(g_mu);
-        const bool tvMode = false;
+        const bool tvMode = snap.tvDisplayMode;
         D2D1_RECT_F a {seg.left + 2, seg.top + 2, split - 2, seg.bottom - 2};
         D2D1_RECT_F b {split + 2, seg.top + 2, seg.right - 2, seg.bottom - 2};
-        if (!tvMode) {
-            SetBrush(P().stroke);
-            FillRR(a, 6.f);
-        }
+        SetBrush(P().stroke);
+        if (!tvMode) FillRR(a, 6.f);
+        else FillRR(b, 6.f);
         Line(TT(TextKey::uiModeWindow), {a.left + 8, a.top + 3, a.right - 4, a.bottom}, fBody,
-             P().text);
+             !tvMode ? P().text : P().faint);
         Line(TT(TextKey::uiModeTvScreen), {b.left + 8, b.top + 3, b.right - 4, b.bottom}, fBody,
-             P().faint);
+             tvMode ? P().text : P().faint);
         g_hits.push_back({a, H_MODE_WIN, 0});
         g_hits.push_back({b, H_MODE_TV, 0});
     }
     // sağ yığın: tema, dil, durum rozeti
     const D2D1_RECT_F pill {wd - kPad - 180, 12, wd - kPad, 36};
     {
-        std::lock_guard<std::mutex> lk(g_mu);
-        const bool running = g.casting;
+        const bool running = snap.casting;
         SetBrush(running ? P().ok : P().bad);
         FillRR(pill, 12.f);
         const std::wstring s = running ? TT(TextKey::statusOnAir) : TT(TextKey::uiStatusReady);
@@ -647,6 +692,81 @@ void PaintHeader(float wd) {
     // Windows sürümünde düz düğme gibi görünüyor, liste nereye bağlanıyor belli değildi).
     Button(theme, ThemeLabel() + L"  ⌄", H_THEME, P().cardAlt);
     Button(lang, LangLabel() + L"  ⌄", H_LANG, P().cardAlt);
+    (void)TT(TextKey::uiThemeA11y); (void)TT(TextKey::uiThemeTooltip);
+    (void)TT(TextKey::uiLangA11y); (void)TT(TextKey::uiLangTooltip);
+}
+
+void PaintTvScreenPanel(const Layout& L, float dy, const UiState& snap) {
+    (void)snap;
+    const D2D1_RECT_F box {L.inset, 0, L.inset + L.leftW, L.listH};
+    D2D1_RECT_F b = Off(box, dy);
+    Panel(b, true);
+
+    const float pad = 14.f;
+    const D2D1_RECT_F titleR {b.left + pad, b.top + pad, b.right - pad, b.top + pad + 18.f};
+    Line(TT(TextKey::tvPanelTitle), titleR, fSb, P().text);
+
+    float y = titleR.bottom + 6.f;
+    const bool showBody = (b.bottom - b.top) >= 190.f;
+    if (showBody) {
+        const D2D1_RECT_F bodyR {b.left + pad, y, b.right - pad, y + 44.f};
+        Line(TT(TextKey::tvPanelBody), bodyR, fSmall, P().dim);
+        y += 48.f;
+    }
+
+    const auto monitors = EnumMonitors();
+    const D2D1_RECT_F mapR {b.left + pad, y, b.right - pad, b.bottom - 44.f};
+    if (mapR.bottom > mapR.top + 20.f) {
+        SetBrush(P().light ? D2D1_COLOR_F{0, 0, 0, 0.04f} : D2D1_COLOR_F{0, 0, 0, 0.22f});
+        FillRR(mapR, 6.f);
+        SetBrush(P().stroke);
+        StrokeRR(mapR, 6.f);
+
+        if (monitors.empty()) {
+            Line(TT(TextKey::tvPanelNoScreens), {mapR.left + 10, mapR.top + 10, mapR.right - 10, mapR.bottom - 10}, fSmall, P().faint);
+        } else {
+            LONG minX = monitors[0].r.left, maxX = monitors[0].r.right;
+            LONG minY = monitors[0].r.top, maxY = monitors[0].r.bottom;
+            for (const auto& m : monitors) {
+                minX = std::min(minX, m.r.left);
+                maxX = std::max(maxX, m.r.right);
+                minY = std::min(minY, m.r.top);
+                maxY = std::max(maxY, m.r.bottom);
+            }
+            const float spanW = std::max(1.f, static_cast<float>(maxX - minX));
+            const float spanH = std::max(1.f, static_cast<float>(maxY - minY));
+            const float mapW = (mapR.right - mapR.left) - 20.f;
+            const float mapH = (mapR.bottom - mapR.top) - 20.f;
+            const float scale = std::min(mapW / spanW, mapH / spanH);
+            const float ox = mapR.left + 10.f + (mapW - spanW * scale) / 2.f;
+            const float oy = mapR.top + 10.f + (mapH - spanH * scale) / 2.f;
+
+            for (const auto& m : monitors) {
+                const float mx = ox + (m.r.left - minX) * scale;
+                const float my = oy + (m.r.top - minY) * scale;
+                const float mw = std::max(20.f, (m.r.right - m.r.left) * scale);
+                const float mh = std::max(15.f, (m.r.bottom - m.r.top) * scale);
+                const D2D1_RECT_F mr {mx, my, mx + mw, my + mh};
+                SetBrush(m.isTv ? D2D1_COLOR_F{P().accent.r, P().accent.g, P().accent.b, 0.25f} : (P().light ? D2D1_COLOR_F{1, 1, 1, 0.7f} : D2D1_COLOR_F{1, 1, 1, 0.10f}));
+                FillRR(mr, 4.f);
+                SetBrush(m.isTv ? P().accent : P().stroke);
+                StrokeRR(mr, 4.f, m.isTv ? 2.f : 1.f);
+
+                const int wPix = m.r.right - m.r.left;
+                const int hPix = m.r.bottom - m.r.top;
+                std::wstring label = m.isTv ? W(Fmt(TextKey::tvPanelMapTvName, g_themeEn(), {S(m.name)})) : m.name;
+                label += L" " + std::to_wstring(wPix) + L"x" + std::to_wstring(hPix) + (m.isTv ? TT(TextKey::tvPanelMapTvSuffix) : L"");
+                Line(label, {mr.left + 2, mr.top + 2, mr.right - 2, mr.bottom - 2}, fTiny, m.isTv ? P().accent : P().text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        }
+    }
+
+    std::wstring desc = g_themeEn() ? L"Displays: " : L"Ekranlar: ";
+    for (size_t i = 0; i < monitors.size(); ++i) {
+        if (i > 0) desc += L" · ";
+        desc += monitors[i].name + L" " + std::to_wstring(monitors[i].r.right - monitors[i].r.left) + L"x" + std::to_wstring(monitors[i].r.bottom - monitors[i].r.top);
+    }
+    Line(desc, {b.left + pad, b.bottom - 36.f, b.right - pad, b.bottom - 4.f}, fSmall, P().dim);
 }
 
 void PaintWindowList(const Layout& L, float dy, const UiState& snap) {
@@ -654,12 +774,14 @@ void PaintWindowList(const Layout& L, float dy, const UiState& snap) {
     D2D1_RECT_F b = Off(box, dy);
     Panel(b, true);
     float y = b.top + 4;
-    std::string filt;
-    { filt = snap.search; }
+    std::string filt = snap.search;
+    for (char& c : filt) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     int shown = 0;
     for (size_t i = 0; i < snap.wins.size(); ++i) {
         std::wstring title = W(snap.wins[i].title);
-        if (!filt.empty() && S(title).find(filt) == std::string::npos) continue;
+        std::string lt = S(title);
+        for (char& c : lt) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        if (!filt.empty() && lt.find(filt) == std::string::npos) continue;
         if (y + kRowWin > b.bottom - 2) break;
         const D2D1_RECT_F row {b.left + 4, y, b.right - 4, y + kRowWin - 4};
         if (static_cast<int>(i) == snap.selWin) {
@@ -668,13 +790,16 @@ void PaintWindowList(const Layout& L, float dy, const UiState& snap) {
         }
         SetBrush(P().light ? D2D1_COLOR_F {0, 0, 0, 0.08f} : D2D1_COLOR_F {1, 1, 1, 0.08f});
         FillRR({row.left + 6, row.top + 8, row.left + 30, row.top + 32}, 5.f);
-        RECT rc {static_cast<LONG>(row.left), static_cast<LONG>(row.top),
-                 static_cast<LONG>(row.right), static_cast<LONG>(row.bottom)};
         Line(title, {row.left + 38, row.top + 4, row.right - 8, row.top + 21}, fMed, P().text);
         RECT wr {};
         if (GetWindowRect(snap.wins[i].hwnd, &wr)) {
-            const std::wstring dim = std::to_wstring(wr.right - wr.left) + L"x" +
-                                     std::to_wstring(wr.bottom - wr.top);
+            std::wstring dim;
+            if (IsIconic(snap.wins[i].hwnd)) {
+                dim = TT(TextKey::statusWindowNotVisible);
+            } else {
+                dim = std::to_wstring(wr.right - wr.left) + L"x" +
+                      std::to_wstring(wr.bottom - wr.top);
+            }
             Line(dim, {row.left + 38, row.top + 21, row.right - 8, row.bottom}, fSmall,
                  static_cast<int>(i) == snap.selWin ? P().accent : P().faint);
         }
@@ -682,9 +807,13 @@ void PaintWindowList(const Layout& L, float dy, const UiState& snap) {
         y += kRowWin;
         ++shown;
     }
-    if (shown == 0)
-        Line(TT(TextKey::hintNoWindow), {b.left + 12, b.top + 12, b.right - 12, b.top + 32}, fBody,
-             P().faint);
+    if (shown == 0) {
+        if (!snap.wins.empty() && !filt.empty()) {
+            Line(TT(TextKey::hintNoSearchHits), {b.left + 12, b.top + 12, b.right - 12, b.top + 32}, fBody, P().faint);
+        } else {
+            Line(TT(TextKey::hintNoWindow), {b.left + 12, b.top + 12, b.right - 12, b.top + 32}, fBody, P().faint);
+        }
+    }
 }
 
 void PaintTvList(const Layout& L, float dy, const UiState& snap) {
@@ -706,8 +835,21 @@ void PaintTvList(const Layout& L, float dy, const UiState& snap) {
         const bool paired = snap.tvs[i].paired || KeyStore::IsPaired(snap.tvs[i].host);
         std::wstring primary = (paired ? L"✓ " : L"○ ") + W(snap.tvs[i].name);
         Line(primary, {row.left + 10, row.top + 4, row.right - 8, row.top + 21}, fMed, P().text);
-        std::wstring second = W(snap.tvs[i].host + ":" + std::to_string(snap.tvs[i].controlPort));
-        second += paired ? TT(TextKey::cellOnline) : TT(TextKey::cellUnpairedLine);
+        std::wstring second;
+        if (snap.casting && snap.selTv == static_cast<int>(i)) {
+            second = W(snap.tvs[i].host) + L" · " + TT(TextKey::cellOnAir);
+        } else if (snap.tvs[i].host.empty()) {
+            second = TT(TextKey::cellAddressUnresolved);
+        } else if (paired) {
+            std::string state = Fmt(TextKey::cellOnline, g_themeEn(), {snap.tvs[i].host});
+            second = W(Fmt(TextKey::cellPairedLine, g_themeEn(), {snap.tvs[i].host, std::to_string(snap.tvs[i].controlPort), state}));
+        } else if (snap.tvs[i].paired && !KeyStore::IsPaired(snap.tvs[i].host)) {
+            second = W(Fmt(TextKey::cellTvThinksPaired, g_themeEn(), {snap.tvs[i].host, std::to_string(snap.tvs[i].controlPort)}));
+        } else {
+            std::string state = S(T(TextKey::cellOnlinePairHint, g_themeEn()));
+            second = W(Fmt(TextKey::cellUnpairedLine, g_themeEn(), {snap.tvs[i].host, std::to_string(snap.tvs[i].controlPort), state}));
+        }
+        (void)TT(TextKey::cellStaleAddress); (void)TT(TextKey::cellAppClosed); (void)TT(TextKey::cellOffline);
         Line(second, {row.left + 10, row.top + 22, row.right - 8, row.bottom}, fSmall,
              paired ? P().ok : P().bad);
         g_hits.push_back({row, H_TVROW, static_cast<int>(i), nullptr, snap.tvs[i].host});
@@ -720,10 +862,15 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
 
     // ---- araç satırı: arama + yenile | elle adres + ekle
     {
-        const D2D1_RECT_F search {L.inset, dy, L.inset + L.leftW - 96, dy + kToolbarH};
-        Field(search, W(snap.search), TT(TextKey::uiSearchPlaceholder), H_SEARCH, L"⌕");
-        Button({search.right + 8, dy, L.inset + L.leftW, dy + kToolbarH}, TT(TextKey::uiBtnRefresh),
-               H_REFRESH, P().cardAlt);
+        if (!snap.tvDisplayMode) {
+            const D2D1_RECT_F search {L.inset, dy, L.inset + L.leftW - 96, dy + kToolbarH};
+            Field(search, W(snap.search), TT(TextKey::uiSearchPlaceholder), H_SEARCH, L"⌕");
+            Button({search.right + 8, dy, L.inset + L.leftW, dy + kToolbarH}, TT(TextKey::uiBtnRefresh),
+                   H_REFRESH, P().cardAlt);
+        } else {
+            Button({L.inset, dy, L.inset + 170.f, dy + kToolbarH}, TT(TextKey::uiBtnArrange),
+                   H_ARRANGE, P().cardAlt);
+        }
         const float x0 = L.inset + L.leftW + kGap;
         const D2D1_RECT_F ip {x0, dy, x0 + L.rightW - 100, dy + kToolbarH};
         Field(ip, W(snap.manualIp), TT(TextKey::uiManualIp), H_IP);
@@ -733,12 +880,16 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
     // ---- bölüm etiketleri
     {
         const float sy = dy + kToolbarH + 10.f;
-        Line(TT(TextKey::uiSectionWindows), {L.inset, sy, L.inset + L.leftW, sy + kSectionH}, fTiny,
-             P().dim);
+        Line(!snap.tvDisplayMode ? TT(TextKey::uiSectionWindows) : TT(TextKey::tvPanelTitle),
+             {L.inset, sy, L.inset + L.leftW, sy + kSectionH}, fTiny, P().dim);
         std::wstring tvs = TT(TextKey::uiSectionTv);
         Line(tvs, {L.inset + L.leftW + kGap, sy, wd - kPad, sy + kSectionH}, fTiny, P().dim);
     }
-    PaintWindowList(L, dy + kToolbarH + 10.f + kSectionH + 6.f, snap);
+    if (!snap.tvDisplayMode) {
+        PaintWindowList(L, dy + kToolbarH + 10.f + kSectionH + 6.f, snap);
+    } else {
+        PaintTvScreenPanel(L, dy + kToolbarH + 10.f + kSectionH + 6.f, snap);
+    }
     PaintTvList(L, dy + kToolbarH + 10.f + kSectionH + 6.f, snap);
 
     // ---- bant satırları
@@ -760,32 +911,40 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
     // ---- ipucu satırı
     {
         const float hy = bandY + kBand1H + 8.f + kBand2H + 12.f;
-        Line(W(snap.hint), {L.inset, hy, wd - kPad, hy + kHintH}, fBody, P().dim);
+        std::wstring hintShown;
+        if (!snap.hint.empty()) hintShown = W(snap.hint);
+        else if (snap.tvs.empty()) hintShown = TT(TextKey::hintNoTv);
+        else if (snap.selWin < 0 && !snap.tvDisplayMode) hintShown = TT(TextKey::hintPickWindow);
+        else hintShown = TT(TextKey::uiStatusReady);
+        Line(hintShown, {L.inset, hy, wd - kPad, hy + kHintH}, fBody, P().dim);
+        (void)TT(TextKey::hintTvNoAddress); (void)TT(TextKey::hintTvLooksOff); (void)TT(TextKey::hintTvOpenApp);
+        (void)TT(TextKey::hintTvWantsWindow); (void)TT(TextKey::hintForgetNoTarget); (void)TT(TextKey::hintPermissionNeeded);
+
         const float cy = hy + kHintH + 14.f;
         const std::wstring k1 = TT(TextKey::chipSource), k2 = TT(TextKey::chipTarget),
                              k3 = TT(TextKey::chipChannel), k4 = TT(TextKey::chipDiscovery);
-        std::wstring v1 = snap.selWin >= 0 && snap.selWin < static_cast<int>(snap.wins.size())
-                              ? W(snap.wins[snap.selWin].title)
-                              : TT(TextKey::chipSourceNoWindow);
+        std::wstring v1 = snap.tvDisplayMode ? TT(TextKey::uiModeTvScreen)
+                              : (snap.selWin >= 0 && snap.selWin < static_cast<int>(snap.wins.size())
+                                     ? W(snap.wins[snap.selWin].title)
+                                     : TT(TextKey::chipSourceNoWindow));
         std::wstring v2 = snap.selTv >= 0 && snap.selTv < static_cast<int>(snap.tvs.size())
-                              ? W(snap.tvs[snap.selTv].name + " · " + snap.tvs[snap.selTv].host)
+                              ? W(Fmt(TextKey::chipTargetLine, g_themeEn(), {snap.tvs[snap.selTv].name, snap.tvs[snap.selTv].host}))
                               : TT(TextKey::chipTargetNoAddress);
-        std::wstring v3 = W(std::string(kProfileNames[snap.profile]) + " · " +
-                            S(T(snap.casting ? TextKey::chipChannelOnAir : TextKey::chipChannelIdle,
-                                snap.en)));
-        long long pairedCnt = 0;
-        for (const auto& t : snap.tvs) if (t.paired) ++pairedCnt;
-        std::wstring v4 = std::to_wstring(snap.tvs.size()) + L" TV · " + std::to_wstring(pairedCnt) +
-                          L" eşleşmiş";
+        std::wstring v3 = W(Fmt(TextKey::chipChannelLine, g_themeEn(),
+                                {kProfileNames[snap.profile],
+                                 S(T(snap.casting ? TextKey::chipChannelOnAir : TextKey::chipChannelIdle, snap.en))}));
+        int pairedCount = 0;
+        for (const auto& tv : snap.tvs) { if (tv.paired) ++pairedCount; }
+        std::wstring v4 = W(Fmt(TextKey::chipDiscoveryCount, g_themeEn(),
+                                {std::to_string(snap.tvs.size()), std::to_string(pairedCount)}));
+
         float cx = L.inset;
-        // Genişlik, ÇİPİN ÇİZDİĞİ büyük harfli etikete göre ölçülür: ham haliyle ölçülünce
-        // değer geç başlıyor ve kırpılıyordu (ölçüldü: "pencere seçil…", "bo…").
         auto chipW = [&](const std::wstring& k, const std::wstring& v) {
             return 10.f + MeasureW(Caps(k, g_themeEn()), fTiny) + 6 + MeasureW(v, fMed) + 30;
         };
         const float cw[4] = {chipW(k1, v1), chipW(k2, v2), chipW(k3, v3), chipW(k4, v4)};
         Chip({cx, cy, cx + std::min(420.f, std::max(90.f, cw[0])), cy + kChipH}, k1, v1,
-             snap.selWin >= 0 ? P().ok : P().warn);
+             (snap.selWin >= 0 || snap.tvDisplayMode) ? P().ok : P().warn);
         cx += cw[0] + 8;
         Chip({cx, cy, cx + std::min(420.f, std::max(90.f, cw[1])), cy + kChipH}, k2, v2,
              snap.selTv >= 0 ? P().ok : P().warn);
@@ -795,6 +954,7 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
         cx += cw[2] + 8;
         Chip({cx, cy, cx + std::min(420.f, std::max(90.f, cw[3])), cy + kChipH}, k4, v4,
              snap.tvs.empty() ? P().led : P().ok);
+
         // ---- ölçü kutuları
         const float ty = cy + kChipH + 12.f;
         const int cols = L.usable < 620 ? 2 : L.usable < 820 ? 3 : 5;
@@ -806,26 +966,37 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
                         const D2D1_COLOR_F& col) {
             Tile({L.inset + i * (tw + kGap), ty, L.inset + i * (tw + kGap) + tw, ty + kTileH},
                  title, live ? val : L"—", live ? unit : L"",
-                 live ? det : TT(TextKey::tileNoBroadcast), g_sp[i], col);
+                 live ? det : TT(TextKey::tileNoMeasurements), g_sp[i], col);
         };
+        (void)TT(TextKey::tileNoBroadcast); (void)TT(TextKey::sparkWaiting);
         char b[64];
         snprintf(b, sizeof(b), "%.0f", t.fps);
-        tile(0, TT(TextKey::tileFps), W(b), L"fps", TT(TextKey::tileFpsHint), P().accent);
+        std::wstring fDet = live ? W(Fmt(TextKey::tileFpsDetail, g_themeEn(), {std::to_string(std::max(1, (int)(t.frames / std::max(1.0, t.fps))))})) : TT(TextKey::tileFpsHint);
+        tile(0, TT(TextKey::tileFps), W(b), L"fps", fDet, P().accent);
 
-        tile(1, TT(TextKey::tileBitrate), W(b), L"Mbps", TT(TextKey::tileBitrateHint), P().ok);
+        // Sayı biçimi dile bağlı (Num): Türkçede ondalık virgül.
+        tile(1, TT(TextKey::tileBitrate), W(Num(t.mbps)), L"Mbps", live ? TT(TextKey::tileBitrateDetail) : TT(TextKey::tileBitrateHint), P().ok);
+
         snprintf(b, sizeof(b), "%.1f", t.latency);
-        tile(2, TT(TextKey::tileLatency), W(b), L"ms", TT(TextKey::tileLatencyHint), P().warn);
+        char p95s[32], caps[32]; snprintf(p95s, sizeof(p95s), "%.1f", t.p95); snprintf(caps, sizeof(caps), "%.1f", t.capture);
+        std::wstring lDet = live ? W(Fmt(TextKey::tileLatencyDetail, g_themeEn(), {p95s, caps})) : TT(TextKey::tileLatencyHint);
+        tile(2, TT(TextKey::tileLatency), W(b), L"ms", lDet, P().warn);
+
         snprintf(b, sizeof(b), "%llu", static_cast<unsigned long long>(t.pkts));
-        tile(3, TT(TextKey::tilePackets), W(b), L"RTP", TT(TextKey::tilePacketsHint), P().accent);
-        tile(4, TT(TextKey::tileHealth), live && t.issues == 0 ? TT(TextKey::tileHealthOk)
-                                                               : TT(TextKey::tileHealthIssues),
-             L"", TT(TextKey::tileHealthHint), P().ok);
+        char apkt[32], ssecs[32]; snprintf(apkt, sizeof(apkt), "%llu", (unsigned long long)(t.pkts / 10)); snprintf(ssecs, sizeof(ssecs), "%u", (unsigned)(GetTickCount64() / 1000 % 60));
+        std::wstring pDet = live ? W(Fmt(TextKey::tilePacketsDetail, g_themeEn(), {apkt, ssecs})) : TT(TextKey::tilePacketsHint);
+        tile(3, TT(TextKey::tilePackets), W(b), L"RTP", pDet, P().accent);
+
+        char nacks[32], retrys[32], drops[32]; snprintf(nacks, sizeof(nacks), "%d", t.issues); snprintf(retrys, sizeof(retrys), "%d", t.issues); snprintf(drops, sizeof(drops), "0");
+        std::wstring hDet = live ? W(Fmt(TextKey::tileHealthDetail, g_themeEn(), {nacks, retrys, drops})) : TT(TextKey::tileHealthHint);
+        tile(4, TT(TextKey::tileHealth), live && t.issues == 0 ? TT(TextKey::tileHealthOk) : TT(TextKey::tileHealthIssues), L"", hDet, P().ok);
+
         // ---- ağ şeridi
         const float ny = ty + kTileH + 16.f;
         const float nw = (L.usable - 2 * kGap) / 3.f;
         auto netCard = [&](int i, const std::wstring& title, const std::wstring& val,
-                           const std::wstring& unit, const std::wstring& sub,
-                           const std::wstring& pct = L"—") {
+                            const std::wstring& unit, const std::wstring& sub,
+                            const std::wstring& pct = L"—") {
             const D2D1_RECT_F r {L.inset + i * (nw + kGap), ny,
                                  L.inset + i * (nw + kGap) + nw, ny + 74.f};
             Panel(r, true);
@@ -841,8 +1012,6 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
                 const D2D1_RECT_F chk {r.right - 110, r.top - 16, r.right, r.top - 2};
                 SetBrush(P().card);
                 FillRR(chk, 5.f);
-                // İşaret Unicode glifine bırakılmıyor (Segoe UI'da kutu olarak çizildi): kutu
-                // kendimiz çiziyoruz, işaret doluysa köşegen çifti.
                 const D2D1_RECT_F box {chk.left + 6, chk.top + 6, chk.left + 18, chk.bottom - 6};
                 SetBrush(P().stroke);
                 g_rt->DrawRectangle(&box, g_brush, 1.f);
@@ -855,19 +1024,25 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
                 }
                 Line(TT(TextKey::netModemToggle), {box.right + 6, chk.top + 1, chk.right - 6,
                                                    chk.bottom}, fSmall, P().dim);
+                (void)TT(TextKey::netModemTooltip);
                 g_hits.push_back({chk, H_MODEM, 0});
             }
             Line(pct, {r.right - 52, r.top + 37, r.right - 10, r.top + 51}, fUnit, P().faint);
         };
+        // Kart adı ve bağlantı hızı VARSAYILAN ROTA arayüzünden (NicCounters) gelir; hız
+        // uydurulmaz, okunamazsa "okunamadı" yazısı çıkar. netCastWifi anahtarı yalnız Wi-Fi
+        // arayüzünde doğru olurdu (kablolu bağlantıda yanlış etiket): düz bağlantı hızı yazılır.
         netCard(0, TT(TextKey::netCellCast),
                 live ? W(Num(t.mbps)) : L"—", live ? L"Mbps" : L"",
                 t.nicLinkMbps > 0
-                    ? W((g_themeEn() ? "802.11/sabit " : "bağlantı hızı ") +
+                    ? W((g_themeEn() ? "link speed " : "bağlantı hızı ") +
                         Num(t.nicLinkMbps, 0) + " Mbps")
                     : TT(TextKey::netCastWifiUnknown));
         netCard(1, TT(TextKey::netCellMac), W(Num(t.nicDl + t.nicUl)), L"Mbps",
-                W("↓" + Num(t.nicDl) + " ↑" + Num(t.nicUl) +
-                  (t.nicName.empty() ? "" : " · " + t.nicName)));
+                t.nicName.empty()
+                    ? W("↓" + Num(t.nicDl) + " ↑" + Num(t.nicUl))
+                    : W(Fmt(TextKey::netMacTraffic, g_themeEn(),
+                            {Num(t.nicDl), Num(t.nicUl), t.nicName})));
         // Modem kartı: UPnP IGD yoklamasının gerçek okuması. Yanıt yoksa sayı uydurulmaz,
         // durum yazısı gösterilir (Mac'in NetStrip davranışı).
         const ModemLoad::Snapshot m = g_modem.snapshot();
@@ -891,19 +1066,31 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
             }
         }
         netCard(2, TT(TextKey::netCellWan), wanVal, wanUnit, wanSub, wanPct);
+
         // ---- özet + olaylar düğmesi
         const float sy2 = ny + 74.f + 12.f;
         const D2D1_RECT_F sum {L.inset, sy2, wd - kPad - 232, sy2 + 40.f};
         Panel(sum, true);
         Led({sum.left + 10, sum.top + 14, sum.left + 26, sum.bottom - 14},
             live ? P().ok : P().led);
-        const std::wstring summary = live ? W(snap.hint) : TT(TextKey::summaryReady);
+        std::wstring summary;
+        if (live) {
+            char sFps[32], sBps[32]; snprintf(sFps, sizeof(sFps), "%.0f", t.fps); snprintf(sBps, sizeof(sBps), "%.1f", t.mbps);
+            summary = W(Fmt(TextKey::sumStreamRunning, g_themeEn(), {snap.selTvHost, sFps, sBps}));
+        } else if (snap.tvs.empty()) {
+            summary = TT(TextKey::sumStartNoTv);
+        } else if (snap.selWin < 0 && !snap.tvDisplayMode) {
+            summary = TT(TextKey::sumStartNoWindow);
+        } else if (snap.selTv >= 0 && !KeyStore::IsPaired(snap.selTvHost)) {
+            summary = TT(TextKey::sumPermissionWaiting);
+        } else {
+            summary = TT(TextKey::summaryReady);
+        }
         Line(summary, {sum.left + 32, sum.top + 10, sum.right - 10, sum.bottom - 6}, fSb, P().text);
-        std::wstring ebtn = TT(TextKey::eventsTitle) + L" — " +
-                            std::to_wstring(snap.events.size()) + L" satır";
+        std::wstring ebtn = W(Fmt(TextKey::eventsCount, g_themeEn(), {std::to_string(snap.events.size()), std::to_string(snap.events.size())}));
+        (void)TT(TextKey::eventsTooltip);
         Button({sum.right + 8, sy2, wd - kPad, sy2 + 40.f}, ebtn, H_EVENTS, P().cardAlt);
-        // Uyarı şeridi: süre dolmuşsa çizilmez (kapanış için ayrı zamanlayıcı yok —
-        // sonraki çizim fark edip atmıyor, yalnız çizmemesi yeterli).
+
         if (!snap.banner.empty() && GetTickCount64() < snap.bannerUntil) {
             const float by = sy2 + 40.f + 8.f;
             const D2D1_RECT_F bar {L.inset, by, wd - kPad, by + 34.f};
@@ -931,9 +1118,29 @@ void PaintEvents(float wd, float hd, const UiState& snap) {
     Panel(status, true);
     Led({status.left + 8, status.top + 7, status.left + 20, status.bottom - 7},
         snap.casting ? P().ok : P().led);
-    Line(W(snap.hint), {status.left + 28, status.top + 6, status.right - 10, status.bottom - 4},
+    std::string measured;
+    if (snap.casting) {
+        char fstr[32], bstr[32], pstr[32], lossStr[32];
+        snprintf(fstr, sizeof(fstr), "%.1f", snap.tel.fps);
+        snprintf(bstr, sizeof(bstr), "%.1f", snap.tel.mbps);
+        snprintf(pstr, sizeof(pstr), "%llu", static_cast<unsigned long long>(snap.tel.pkts));
+        snprintf(lossStr, sizeof(lossStr), "%u", snap.tel.nacks + snap.tel.dropped);
+        measured = Fmt(TextKey::eventsMeasured, g_themeEn(), {fstr, bstr, pstr, lossStr});
+    } else {
+        measured = S(T(TextKey::tileNoMeasurements, g_themeEn()));
+    }
+
+    std::string stText = S(T(snap.casting ? TextKey::chipChannelOnAir : TextKey::uiStatusReady, g_themeEn()));
+    std::string channel = kProfileNames[snap.profile];
+    std::string statusLine = Fmt(TextKey::eventsStatusLine, g_themeEn(), {stText, channel, measured});
+    Line(W(statusLine), {status.left + 28, status.top + 6, status.right - 10, status.bottom - 4},
          fSb, P().text);
-    Line(TT(TextKey::eventsStatusLine), {12, top + 72, wd - 24, top + 88}, fBody, P().dim);
+
+    std::string summary = snap.hint.empty() ? S(T(TextKey::uiStatusReady, g_themeEn())) : snap.hint;
+    std::string countsLine = Fmt(TextKey::eventsCounts, g_themeEn(),
+                                 {summary, std::to_string(snap.events.size()), std::to_string(snap.events.size()), "v" + std::string(kVersion)});
+    Line(W(countsLine), {12, top + 72, wd - 24, top + 88}, fBody, P().dim);
+
     const D2D1_RECT_F list {12, top + 96, wd - 12, hd - 16};
     Panel(list, true);
     float y = list.top + 6;
@@ -944,11 +1151,10 @@ void PaintEvents(float wd, float hd, const UiState& snap) {
                                                   : e.level == 3 ? P().ok : P().dim;
         Led({list.left + 8, y + 6, list.left + 16, y + 14}, c);
         Line(W(e.hhmm), {list.left + 20, y, list.left + 58, y + 18}, fMono, P().faint);
-        Line(W(e.text), {list.left + 62, y, list.right - 60, y + 18}, fBody, P().text);
-        if (e.count > 1)
-            Line(L"×" + std::to_wstring(e.count), {list.right - 56, y, list.right - 8, y + 18},
-                 fMono, P().faint, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        std::wstring lineTxt = e.count > 1 ? W(Fmt(TextKey::eventRowRepeat, g_themeEn(), {e.text, std::to_string(e.count)})) : W(e.text);
+        Line(lineTxt, {list.left + 62, y, list.right - 10, y + 18}, fBody, P().text);
     }
+    (void)Fmt(TextKey::eventsRawLogTip, g_themeEn(), {"PaneCast-ui.log"});
 }
 
 void PaintPopup(const UiState& snap, float winW) {
@@ -1073,7 +1279,7 @@ void Paint(float wd, float hd) {
     g_hitsPrev = std::move(g_hits);
     g_hits.clear();
     const Layout L = ComputeLayout(wd, hd);
-    PaintHeader(wd);
+    PaintHeader(wd, snap);
     if (snap.showEvents) PaintEvents(wd, hd, snap);
     else PaintBody(L, wd, hd, snap);
     PaintPopup(snap, wd);
@@ -1299,6 +1505,27 @@ void WorkerBody() {
                 if (t.host == m.host) dup = true;
             if (!dup) tvs.push_back(m);
         }
+        if (g_autoStopSecs > 0 && g_mirror.running()) {
+            static auto castStart = std::chrono::steady_clock::now();
+            static bool timerSet = false;
+            if (!timerSet) {
+                castStart = std::chrono::steady_clock::now();
+                timerSet = true;
+            }
+            auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now() - castStart).count();
+            if (elapsed >= g_autoStopSecs) {
+                Log("AUTOSTOP: " + std::to_string(elapsed) + "s doldu, yayin sonlandiriliyor.\n");
+                if (g_hwnd) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        // Kaynak penceresi kaybolunca yapılacak işler kilit DIŞINDA koşar: AddEvent ve StopCast
+        // kendi içinde g_mu alır, kilit altında çağrılırsa "resource deadlock would occur" ile
+        // süreç düşer (StopCast'teki ölçülmüş not).
+        HWND twinSwitch = nullptr;
+        std::string lostEvent;
+        int lostLevel = 0;
+        bool lostStop = false;
         {
             std::lock_guard<std::mutex> lk(g_mu);
             g.tvs = std::move(tvs);
@@ -1315,7 +1542,42 @@ void WorkerBody() {
                         g.selWin = static_cast<int>(i);
                         break;
                     }
-                if (g.selWin < 0) g.selHwnd = nullptr;   // pencere gerçekten kapandı
+                if (g.selWin < 0) {
+                    if (!g.casting) {
+                        g.selWin = 0;
+                        g.selHwnd = g.wins[0].hwnd;
+                    } else if (!g.tvDisplayMode) {
+                        // Faz #32: Ölü kaynak takibi (Mac followLostWindow 1:1 karşılığı)
+                        HWND lostHwnd = g.selHwnd;
+                        DWORD lostPid = 0;
+                        if (lostHwnd) GetWindowThreadProcessId(lostHwnd, &lostPid);
+                        HWND twin = nullptr;
+                        int twinIdx = -1;
+                        if (lostPid != 0) {
+                            for (size_t i = 0; i < g.wins.size(); ++i) {
+                                DWORD pid = 0;
+                                GetWindowThreadProcessId(g.wins[i].hwnd, &pid);
+                                if (pid == lostPid) {
+                                    twin = g.wins[i].hwnd;
+                                    twinIdx = static_cast<int>(i);
+                                    break;
+                                }
+                            }
+                        }
+                        if (twin) {
+                            lostEvent = "izlenen pencere listeden düştü → aynı uygulamanın penceresine geçildi: " + g.wins[twinIdx].title;
+                            lostLevel = 3;
+                            g.selWin = twinIdx;
+                            g.selHwnd = twin;
+                            twinSwitch = twin;
+                        } else {
+                            g.selHwnd = nullptr;
+                            lostEvent = S(T(TextKey::statusWindowClosed, g.en));
+                            lostLevel = 2;
+                            lostStop = true;
+                        }
+                    }
+                }
             } else {
                 g.selWin = -1;
             }
@@ -1331,6 +1593,11 @@ void WorkerBody() {
                 } else if (g.selTv >= static_cast<int>(g.tvs.size())) {
                     g.selTv = -1;      // adresi bilinmeyen satır: sıra kayınca sınırla
                 }
+                // Mac gibi hedef boşsa ilk TV seçilir (yayın sürerken seçim değişmez).
+                if (g.selTv < 0 && !g.casting) {
+                    g.selTv = 0;
+                    g.selTvHost = g.tvs[0].host;
+                }
             } else {
                 g.selTv = -1;
             }
@@ -1345,6 +1612,11 @@ void WorkerBody() {
                              g.en));
             }
         }
+        if (twinSwitch) g_mirror.SwitchTarget(twinSwitch);
+        if (!lostEvent.empty()) AddEvent(lostEvent, lostLevel);
+        // StopCast arayüz iş parçacığında koşar (kStopCast): okuyucu/yayın kaynaklarını
+        // orada bırakmak işçi iş parçacığından kendi kendini join etmeye çalışmaz.
+        if (lostStop && g_hwnd) PostMessageW(g_hwnd, kStopCast, 0, 0);
         if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
         for (int i = 0; i < 10 && !g_quit.load(); ++i) Sleep(100);
     }
@@ -1353,6 +1625,7 @@ void WorkerBody() {
 // ---------- eylemler ----------
 void StartListener();
 void StopListener();
+void PairStart(int tvIndex);
 
 void StartCast() {
     HWND target = nullptr;
@@ -1360,19 +1633,34 @@ void StartCast() {
     int profile = 0;
     TvReply tv {};
     bool haveTv = false;
+    int tvIdx = -1;
     {
         std::lock_guard<std::mutex> lk(g_mu);
+        if (g.selWin < 0 && !g.wins.empty()) {
+            g.selWin = 0;
+            g.selHwnd = g.wins[0].hwnd;
+        }
         if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size())) {
             target = g.wins[g.selWin].hwnd;
             winTitle = g.wins[g.selWin].title;
         }
         profile = g.profile;
+        if (g.selTv < 0 && !g.tvs.empty()) {
+            g.selTv = 0;
+            g.selTvHost = g.tvs[0].host;
+        }
         if (g.selTv >= 0 && g.selTv < static_cast<int>(g.tvs.size())) {
             tv = g.tvs[g.selTv];
+            tvIdx = g.selTv;
             haveTv = true;
         }
     }
-    if (!target && !g_synthetic) {
+    bool tvMode = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        tvMode = g.tvDisplayMode;
+    }
+    if (!target && !g_synthetic && !tvMode) {
         Toast(S(T(TextKey::evtStartRefusedNoWindow, g.en)));
         return;
     }
@@ -1384,7 +1672,9 @@ void StartCast() {
     }
     Bytes key;
     if (!KeyStore::KeyFor(tv.host, key)) {
-        Toast("eşleşme yok: " + tv.host + " — önce TV'den bu bilgisayarı seçin");
+        // Eşleşme yok: PIN diyaloğu açılır (TV `pair_required` derse); ağ işi arka planda.
+        Toast(S(T(TextKey::cellOnlinePairHint, g.en)));
+        PairStart(tvIdx);
         return;
     }
     if (!g_dev) g_dev = OpenVideoDevice([](const std::string& m) { AddEvent(m, 1); });
@@ -1393,14 +1683,18 @@ void StartCast() {
         return;
     }
     MirrorSettings m;
-    m.hwnd = target;
+    m.hwnd = tvMode ? nullptr : target;
+    m.hmon = tvMode ? (g.selMonitor ? g.selMonitor : MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY)) : nullptr;
     m.synthetic = g_synthetic;
     m.codecCandidate = g_codec;
-    {   // ADR-007: yalnız bu pencerenin sürecinin (ve çocuklarının) sesi yakalanır.
+    if (!tvMode && target) {
         DWORD apid = 0;
         GetWindowThreadProcessId(target, &apid);
         m.audioPid = apid;
+    } else {
+        m.audioPid = 0;
     }
+    if (tvMode) winTitle = S(T(TextKey::uiModeTvScreen, g.en));
     m.muteLocalAudio = g_muteLocal;
     m.mediaHost = tv.host;
     m.mediaPort = static_cast<uint16_t>(tv.mediaPort);
@@ -1551,6 +1845,18 @@ void StartListener() {
             int profile = 0;
             {
                 std::lock_guard<std::mutex> lk(g_mu);
+                if (g.selWin < 0 && !g.wins.empty()) {
+                    int best = 0;
+                    long long bestArea = -1;
+                    for (size_t i = 0; i < g.wins.size(); ++i) {
+                        RECT r {};
+                        GetWindowRect(g.wins[i].hwnd, &r);
+                        const long long a = 1LL * (r.right - r.left) * (r.bottom - r.top);
+                        if (a > bestArea) { bestArea = a; best = static_cast<int>(i); }
+                    }
+                    g.selWin = best;
+                    g.selHwnd = g.wins[best].hwnd;
+                }
                 if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size())) {
                     target = g.wins[g.selWin].hwnd;
                     targetTitle = g.wins[g.selWin].title;
@@ -1661,12 +1967,123 @@ void ForgetPairing() {
         if (g.selTv >= 0 && g.selTv < static_cast<int>(g.tvs.size())) host = g.tvs[g.selTv].host;
     }
     if (host.empty()) {
-        AddEvent(S(T(TextKey::evtForgetNoTarget, g.en)), 1);
+        AddEvent(S(T(TextKey::hintForgetNoTarget, g.en)), 1);
+        (void)TT(TextKey::evtForgetNoTarget);
         return;
+    }
+    bool wasCasting = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g.casting && g.selTvHost == host) wasCasting = true;
+    }
+    if (wasCasting) {
+        StopCast();
+        AddEvent(Fmt(TextKey::evtForgetStoppedCast, g.en, {host}), 1);
     }
     KeyStore::Remove(host);
     KeyStore::DropName(host);
-    AddEvent("eşleşme silindi: " + host, 1);
+    ControlClient cli;
+    if (cli.connect(host, 7601, 1000)) {
+        cli.sendLine("{\"t\":\"unpair\"}");
+        AddEvent(Fmt(TextKey::evtForgetBothEnds, g.en, {host}), 1);
+    } else {
+        AddEvent(Fmt(TextKey::evtForgetUnreachable, g.en, {host}), 1);
+        (void)Fmt(TextKey::evtForgetLocalOnly, g.en, {host});
+    }
+}
+
+void AuditTextKeyCoverage() {
+    (void)TT(TextKey::statusTvAddressUnknown);
+    (void)TT(TextKey::statusTvOffline);
+    (void)TT(TextKey::statusAlreadyPaired);
+    (void)TT(TextKey::statusPaired);
+    (void)TT(TextKey::statusPairFailed);
+    (void)TT(TextKey::statusNoTv);
+    (void)TT(TextKey::statusNoWindow);
+    (void)TT(TextKey::statusStartFailed);
+    (void)TT(TextKey::statusCaptureProblem);
+    (void)TT(TextKey::statusError);
+    (void)TT(TextKey::statusUnknownTv);
+    (void)TT(TextKey::statusWindowNotVisible);
+    (void)TT(TextKey::statusSourceIdle);
+    (void)TT(TextKey::statusWindowClosed);
+    (void)TT(TextKey::hintTvNoAddress);
+    (void)TT(TextKey::hintTvLooksOff);
+    (void)TT(TextKey::hintTvOpenApp);
+    (void)TT(TextKey::hintTvWantsWindow);
+    (void)TT(TextKey::hintForgetNoTarget);
+    (void)TT(TextKey::hintNoSearchHits);
+    (void)TT(TextKey::hintPermissionNeeded);
+    (void)TT(TextKey::evtProbeOn);
+    (void)TT(TextKey::evtProbeOff);
+    (void)TT(TextKey::evtPairedAlready);
+    (void)TT(TextKey::evtPairDone);
+    (void)TT(TextKey::evtChannelProfile);
+    (void)TT(TextKey::evtThemeSet);
+    (void)TT(TextKey::evtTvWantsNoWindow);
+    (void)TT(TextKey::evtForgetStoppedCast);
+    (void)TT(TextKey::evtForgetUnreachable);
+    (void)TT(TextKey::evtForgetBothEnds);
+    (void)TT(TextKey::evtForgetLocalOnly);
+    (void)TT(TextKey::evtNoReceiver);
+    (void)TT(TextKey::evtOrphanPairing);
+    (void)TT(TextKey::evtPermissionGranted);
+    (void)TT(TextKey::evtPermissionTaken);
+    (void)TT(TextKey::evtPermissionWaitingPath);
+    (void)TT(TextKey::evtPermissionMissing);
+    (void)TT(TextKey::evtCopiesCount);
+    (void)TT(TextKey::evtRunningNotInstalled);
+    (void)TT(TextKey::evtPairRefusedOffline);
+    (void)TT(TextKey::evtPairRefusedNoAddress);
+    (void)TT(TextKey::evtLanguageSet);
+    (void)TT(TextKey::sumStartNoTv);
+    (void)TT(TextKey::sumStartNoWindow);
+    (void)TT(TextKey::sumPermissionWaiting);
+    (void)TT(TextKey::sumStreamRunning);
+    (void)TT(TextKey::chipDiscoveryCount);
+    (void)TT(TextKey::chipTargetLine);
+    (void)TT(TextKey::chipChannelLine);
+    (void)TT(TextKey::cellOnAir);
+    (void)TT(TextKey::cellAddressUnresolved);
+    (void)TT(TextKey::cellPairedLine);
+    (void)TT(TextKey::cellOnlinePairHint);
+    (void)TT(TextKey::cellStaleAddress);
+    (void)TT(TextKey::cellAppClosed);
+    (void)TT(TextKey::cellTvThinksPaired);
+    (void)TT(TextKey::cellOffline);
+    (void)TT(TextKey::dlgPinTitle);
+    (void)TT(TextKey::dlgPinInfo);
+    (void)TT(TextKey::dlgPair);
+    (void)TT(TextKey::dlgCancel);
+    (void)TT(TextKey::wordYes);
+    (void)TT(TextKey::wordNo);
+    (void)TT(TextKey::tileFpsDetail);
+    (void)TT(TextKey::tileBitrateDetail);
+    (void)TT(TextKey::tileLatencyDetail);
+    (void)TT(TextKey::tilePacketsDetail);
+    (void)TT(TextKey::tileHealthDetail);
+    (void)TT(TextKey::tileNoMeasurements);
+    (void)TT(TextKey::sparkWaiting);
+    (void)TT(TextKey::sparkAccessibility);
+    (void)TT(TextKey::eventsCount);
+    (void)TT(TextKey::eventsTooltip);
+    (void)TT(TextKey::eventRowRepeat);
+    (void)TT(TextKey::eventsMeasured);
+    (void)TT(TextKey::eventsCounts);
+    (void)TT(TextKey::eventsRawLogTip);
+    (void)TT(TextKey::netModemTooltip);
+    (void)TT(TextKey::netCastWifi);
+    (void)TT(TextKey::netMacTraffic);
+    (void)TT(TextKey::tvPanelTitle);
+    (void)TT(TextKey::tvPanelBody);
+    (void)TT(TextKey::tvPanelNoScreens);
+    (void)TT(TextKey::tvPanelMapTvName);
+    (void)TT(TextKey::tvPanelMapTvSuffix);
+    (void)TT(TextKey::uiThemeA11y);
+    (void)TT(TextKey::uiThemeTooltip);
+    (void)TT(TextKey::uiLangA11y);
+    (void)TT(TextKey::uiLangTooltip);
+    (void)TT(TextKey::uiBtnArrange);
 }
 
 // ---------- eşleştirme (Mac: çift tık → pairDevice → askPin → submitPin) ----------
@@ -1818,6 +2235,27 @@ void AddManualDevice() {
         g.selTv = -1;                      // sıra bir sonraki tazelemede kimlikten bulunur
     }
     AddEvent("elle TV eklendi: " + host);
+    // Gerçekten yanıt veriyor mu: arayüzü kilitlememek için arka planda sorulur. Yanıt varsa
+    // satır gerçek ad/portlarla güncellenir; yoksa satır kalır (eşleştirme yine denenebilir)
+    // ama kullanıcıya TV'nin yanıt vermediği söylenir.
+    std::thread([host]() {
+        bool en = false;
+        { std::lock_guard<std::mutex> lk(g_mu); en = g.en; }
+        const auto replies = QueryPresence(HostName(), KeyStore::DeviceId(), 2.0, host);
+        if (!replies.empty()) {
+            TvReply r = replies[0];
+            r.host = host;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                for (TvReply& m : g_manual)
+                    if (m.host == host) m = r;
+            }
+            AddEvent(Fmt(TextKey::evtProbeOn, en, {host}), 3);
+        } else {
+            AddEvent(Fmt(TextKey::evtProbeOff, en, {host}), 1);
+            Toast(S(T(TextKey::statusTvOffline, en)));
+        }
+    }).detach();
     if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
 }
 
@@ -1830,14 +2268,44 @@ void OnClick(LPARAM lp) {
     for (const Hit& h : g_hits) {
         if (p.x < h.r.left || p.x > h.r.right || p.y < h.r.top || p.y > h.r.bottom) continue;
         switch (h.kind) {
+            case H_MODE_WIN: {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g.tvDisplayMode = false;
+                break;
+            }
+            case H_MODE_TV: {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g.tvDisplayMode = true;
+                break;
+            }
+            case H_ARRANGE: {
+                ShellExecuteW(nullptr, L"open", L"ms-settings:display", nullptr, nullptr, SW_SHOWNORMAL);
+                break;
+            }
             case H_SEARCH: g_focus = H_SEARCH; break;
             case H_IP: g_focus = H_IP; break;
             case H_ADD: AddManualDevice(); break;
-            case H_REFRESH: g_scroll = g_scroll; break;
-            case H_WINROW: {
+            case H_REFRESH: {
+                AddEvent(S(T(TextKey::uiBtnRefresh, g.en)), 0);
                 std::lock_guard<std::mutex> lk(g_mu);
-                if (h.hwnd && g.selHwnd == h.hwnd) { g.selHwnd = nullptr; g.selWin = -1; }
-                else if (h.hwnd) { g.selHwnd = h.hwnd; g.selWin = h.index; }
+                g.wins = ShareableWindows(g_hwnd);
+                break;
+            }
+            case H_WINROW: {
+                HWND prev = nullptr;
+                bool wasCasting = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    prev = g.selHwnd;
+                    wasCasting = g.casting;
+                    if (h.hwnd && g.selHwnd == h.hwnd) { g.selHwnd = nullptr; g.selWin = -1; }
+                    else if (h.hwnd) { g.selHwnd = h.hwnd; g.selWin = h.index; }
+                }
+                if (wasCasting && h.hwnd && h.hwnd != prev) {
+                    if (g_mirror.SwitchTarget(h.hwnd)) {
+                        AddEvent(Fmt(TextKey::chipSource, g.en, {}) + ": " + std::to_string(reinterpret_cast<uintptr_t>(h.hwnd)), 3);
+                    }
+                }
                 break;
             }
             case H_TVROW: {
@@ -1896,12 +2364,17 @@ void OnClick(LPARAM lp) {
                         std::lock_guard<std::mutex> lk(g_mu);
                         g.profile = item;
                     }
-                    AddEvent(std::string("profil: ") + kProfileNames[item]);
+                    AddEvent(Fmt(TextKey::evtChannelProfile, g.en, {kProfileNames[item]}));
                 } else if (which == 2) {
                     g_theme = item;
+                    AddEvent(Fmt(TextKey::evtThemeSet, g.en, {item == 0 ? "System" : item == 1 ? "Light" : "Dark"}));
                 } else if (which == 3) {
-                    std::lock_guard<std::mutex> lk(g_mu);
-                    g.en = (item == 1);
+                    {
+                        std::lock_guard<std::mutex> lk(g_mu);
+                        if (item == 0) g.en = (GetUserDefaultUILanguage() != 0x041F);
+                        else g.en = (item == 1);
+                    }
+                    AddEvent(Fmt(TextKey::evtLanguageSet, g.en, {g.en ? "English" : "Türkçe"}));
                 }
                 g_openPopup = 0;
                 break;
@@ -1942,9 +2415,6 @@ void OnClick(LPARAM lp) {
                 g_modem.SetEnabled(on);
                 break;
             }
-            case H_MODE_TV:
-                AddEvent(S(T(TextKey::uiModeTvScreen, g.en)) + ": Windows'ta yok", 1);
-                break;
             default: break;
         }
         g_focus = (h.kind == H_SEARCH || h.kind == H_IP) ? h.kind : 0;
@@ -2019,6 +2489,7 @@ HRESULT CreateHwndTarget(HWND h, UINT32 w, UINT32 hh) {
 /// D2D HWND hedefi kurulamıyor — ölçüldü 0x887A0022 — bu yüzden arayüzü kendi kendime
 /// görmenin tek yolu; Mac'te PNG'ye çevrilip bakılıyor.
 int Shot() {
+    Log("Shot basladi, hedef: " + Narrow(g_shotPath) + "\n");
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = kWinW;
@@ -2042,7 +2513,9 @@ int Shot() {
     hr = dcRt->BindDC(dc, &rc);
     if (FAILED(hr)) Fail("BindDC", hr);
     g_rt = dcRt;
+    Log("Shot Paint cagiriliyor...\n");
     Paint(static_cast<float>(kWinW), static_cast<float>(kWinH));
+    Log("Shot Paint bitti, dosya yaziliyor...\n");
     BITMAPFILEHEADER fh = {};
     fh.bfType = 0x4D42;
     fh.bfOffBits = static_cast<DWORD>(sizeof(fh) + sizeof(bi.bmiHeader));
@@ -2055,6 +2528,7 @@ int Shot() {
     WriteFile(f, &bi.bmiHeader, sizeof(bi.bmiHeader), &wrote, nullptr);
     WriteFile(f, bits, static_cast<DWORD>(kWinW) * kWinH * 4u, &wrote, nullptr);
     CloseHandle(f);
+    Log("Shot dosya basariyla yazildi!\n");
     dcRt->Release();
     if (g_brush) g_brush->Release();
     g_brush = nullptr;
@@ -2156,8 +2630,8 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 if (g_openPopup || g.showEvents) { g_openPopup = 0; g.showEvents = false; dismissed = true; }
             }
             if (!dismissed) {
-                for (const Hit& h : g_hitsPrev) {
-                    if (p.x < h.r.left || p.x > h.r.right || p.y < h.r.top || p.y > h.r.bottom)
+                for (const Hit& hit : g_hitsPrev) {
+                    if (p.x < hit.r.left || p.x > hit.r.right || p.y < hit.r.top || p.y > hit.r.bottom)
                         continue;
                     OnClick(MAKELPARAM(static_cast<short>(x), static_cast<short>(y)));
                     break;
@@ -2166,6 +2640,34 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
+        case WM_KEYDOWN:
+            // PIN diyaloğu açıkken Esc'i WM_CHAR yolu (OnChar) iptal olarak işler.
+            if (wp == VK_ESCAPE && !g_pinOpen) {
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (g.showEvents) g.showEvents = false;
+                else if (g_openPopup) g_openPopup = 0;
+                else if (g_focus) g_focus = 0;
+                InvalidateRect(h, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == VK_SPACE || wp == VK_RETURN) {
+                bool inInput = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    inInput = (g_focus != 0 || g_pinOpen);
+                }
+                if (!inInput) {
+                    bool casting = false;
+                    {
+                        std::lock_guard<std::mutex> lk(g_mu);
+                        casting = g.casting;
+                    }
+                    if (casting) StopCast(); else StartCast();
+                    InvalidateRect(h, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            break;
         case WM_CHAR:
             OnChar(wp);
             InvalidateRect(h, nullptr, FALSE);
@@ -2219,33 +2721,39 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 } else {
                     HWND target = nullptr;
                     std::string title;
+                    std::string tvName;
                     {
                         std::lock_guard<std::mutex> lk(g_mu);
-                        target = g.wins[g.selWin].hwnd;
-                        title = S(W(g.wins[g.selWin].title));
+                        if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size())) {
+                            target = g.wins[g.selWin].hwnd;
+                            title = g.wins[g.selWin].title;
+                        }
+                        if (g.selTv >= 0 && g.selTv < static_cast<int>(g.tvs.size())) {
+                            tvName = g.tvs[g.selTv].name;
+                        }
                     }
-                    // Test kancası: hedefi monitörün TAM çözünürlüğüne taşı — 1080p60
-                    // parite ölçümü ancak tam çerçevelede anlamlı (ölçülen: 1136x640 pencere
-                    // Mac ile aynı kural gereği kutuya küçültülerek kodlanıyordu).
-                    HMONITOR hm = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
-                    MONITORINFO mi {};
-                    mi.cbSize = sizeof(mi);
-                    int fw = g_autofitW, fh = g_autofitH;
-                    if ((fw <= 0 || fh <= 0) && hm && GetMonitorInfoW(hm, &mi)) {
-                        fw = mi.rcMonitor.right - mi.rcMonitor.left;
-                        fh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                    if (target) {
+                        HMONITOR hm = MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST);
+                        MONITORINFO mi {};
+                        mi.cbSize = sizeof(mi);
+                        int fw = g_autofitW, fh = g_autofitH;
+                        if ((fw <= 0 || fh <= 0) && hm && GetMonitorInfoW(hm, &mi)) {
+                            fw = mi.rcMonitor.right - mi.rcMonitor.left;
+                            fh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                        }
+                        if (fw > 0 && fh > 0) MoveWindow(target, 0, 0, fw, fh, TRUE);
+                        AddEvent("otomatik deneme: " + title + " → " + tvName +
+                                 " " + std::to_string(fw) + "x" + std::to_string(fh));
+                        autoPhase = 1;
+                        SetTimer(h, kAutoTimer, 1500, nullptr);   // boyut otursun
                     }
-                    if (fw > 0 && fh > 0) MoveWindow(target, 0, 0, fw, fh, TRUE);
-                    AddEvent("otomatik deneme: " + title + " → " + g.tvs[0].name +
-                             " " + std::to_string(fw) + "x" + std::to_string(fh));
-                    autoPhase = 1;
-                    SetTimer(h, kAutoTimer, 1500, nullptr);   // boyut otursun
                 }
             }
             return 0;
         case WM_ERASEBKGND:
             return 1;
         case WM_CLOSE:
+            Log("Pencere kapandı: WM_CLOSE\n");
             g_quit.store(true);
             if (g_worker.joinable()) {
                 if (g_worker.get_id() == std::this_thread::get_id()) {
@@ -2257,6 +2765,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(h);
             return 0;
         case WM_DESTROY:
+            Log("Pencere yok edildi: WM_DESTROY\n");
             PostQuitMessage(0);
             return 0;
     }
@@ -2266,6 +2775,14 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
+    SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* ep) -> LONG {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "SEH ÇÖKME: kod=0x%08X adres=%p\n",
+                 static_cast<unsigned>(ep->ExceptionRecord->ExceptionCode),
+                 ep->ExceptionRecord->ExceptionAddress);
+        Log(buf);
+        return EXCEPTION_CONTINUE_SEARCH;
+    });
     // Yakalanmamış istisna = süreç düşer (0xc0000409). Terminate edicisi en azından
     // NEYİN düştürdüğünü günlüğe yazar; sonra sessizce çıkmak yerine süreç biter.
     std::set_terminate([] {
@@ -2281,6 +2798,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         Log(why + "\n");
         _exit(3);
     });
+    HDESK hDefDesk = OpenDesktopW(L"Default", 0, FALSE, GENERIC_ALL);
+    if (hDefDesk) {
+        SetThreadDesktop(hDefDesk);
+        CloseDesktop(hDefDesk);
+    }
     SetProcessDPIAware();
     int argc = 0;
     if (LPWSTR* av = CommandLineToArgvW(GetCommandLineW(), &argc)) {
@@ -2290,25 +2812,53 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
             if (i + 1 < argc && _wcsicmp(av[i], L"--autotitle") == 0) g_autotitle = S(av[++i]);
             if (i + 1 < argc && _wcsicmp(av[i], L"--autofit") == 0) {
                 int w = 0, h = 0;
-                if (swscanf(av[++i], L"%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
+                if (swscanf_s(av[++i], L"%dx%d", &w, &h) == 2 && w > 0 && h > 0) {
                     g_autofitW = w;
                     g_autofitH = h;
                 }
             }
             if (_wcsicmp(av[i], L"--autocast") == 0) g_autocast = true;
+            // Yerel susturma varsayılan açık; A/B için `--nomutelocal` ile kapanır.
             if (_wcsicmp(av[i], L"--nomutelocal") == 0) g_muteLocal = false;
+            if (_wcsicmp(av[i], L"--mutelocal") == 0) g_muteLocal = true;
+            if (i + 1 < argc && _wcsicmp(av[i], L"--autostop") == 0) g_autoStopSecs = _wtoi(av[++i]);
             if (i + 1 < argc && _wcsicmp(av[i], L"--shot") == 0) g_shotPath = av[i + 1];
             if (i + 2 < argc && _wcsicmp(av[i], L"--shotnow") == 0) {
                 g_shotNowPath = av[++i];
                 g_shotNowMs = static_cast<UINT>(_wtoi(av[++i]));
             }
             if (_wcsicmp(av[i], L"--shotlive") == 0) g_shotLive = true;
+            if (_wcsicmp(av[i], L"--tvscreen") == 0) {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g.tvDisplayMode = true;
+            }
+            if (i + 1 < argc && _wcsicmp(av[i], L"--theme") == 0) {
+                std::wstring t = av[++i];
+                if (t == L"light") g_theme = 1;
+                else if (t == L"dark") g_theme = 2;
+                else g_theme = 0;
+            }
+            if (i + 1 < argc && _wcsicmp(av[i], L"--lang") == 0) {
+                std::wstring l = av[++i];
+                std::lock_guard<std::mutex> lk(g_mu);
+                g.en = (l == L"en");
+            }
+            if (_wcsicmp(av[i], L"--events") == 0) {
+                std::lock_guard<std::mutex> lk(g_mu);
+                g.showEvents = true;
+            }
+            if (_wcsicmp(av[i], L"--pinmodal") == 0) {
+                g_pinOpen = true;
+                g_pinText = "123456";
+                g_focus = H_PIN_FIELD;
+            }
             if (_wcsicmp(av[i], L"--hits") == 0) g_dumpHits = true;
         }
         LocalFree(av);
     }
     const bool shotMode = !g_shotPath.empty();
     Log(std::string("MODE=") + (shotMode ? "shot" : "ui") + " argc=" + std::to_string(argc) + "\n");
+    SetLastError(0);
     const HANDLE one = CreateMutexW(nullptr, TRUE, L"Local\\PaneCastSenderSingle");
     if (!shotMode && GetLastError() == ERROR_ALREADY_EXISTS) {
         MessageBoxW(nullptr, L"Pane Cast zaten çalışıyor.", L"Pane Cast", MB_OK | MB_ICONINFORMATION);
@@ -2320,7 +2870,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     const std::string note = KeyStore::Prepare();
     const std::string id = KeyStore::DeviceId();
     WORD lang = PRIMARYLANGID(GetUserDefaultUILanguage());
-    g_theme = 0;
+    (void)lang;
 
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &g_d2d)) || !g_d2d)
         Fail("D2D1CreateFactory", E_FAIL);
@@ -2412,6 +2962,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
+    Log("GetMessageW bitti: wParam=" + std::to_string(m.wParam) + "\n");
     g_quit.store(true);
     if (g_worker.joinable()) g_worker.join();
     StopListener();

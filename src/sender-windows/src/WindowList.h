@@ -55,7 +55,13 @@ inline BOOL CALLBACK CollectWindowCb(HWND h, LPARAM lp) {
 /// `skip` kendi penceresi: kullanıcı kendi uygulamasını yayın kaynağı olarak görmemeli.
 inline std::vector<WinItem> ShareableWindows(HWND skip) {
     std::vector<WinItem> all;
-    EnumWindows(&CollectWindowCb, reinterpret_cast<LPARAM>(&all));
+    HDESK hDesk = OpenDesktopW(L"Default", 0, FALSE, DESKTOP_ENUMERATE | DESKTOP_READOBJECTS);
+    if (hDesk) {
+        EnumDesktopWindows(hDesk, &CollectWindowCb, reinterpret_cast<LPARAM>(&all));
+        CloseDesktop(hDesk);
+    } else {
+        EnumWindows(&CollectWindowCb, reinterpret_cast<LPARAM>(&all));
+    }
     std::vector<WinItem> out;
     for (const WinItem& w : all) {
         if (skip && w.hwnd == skip) continue;

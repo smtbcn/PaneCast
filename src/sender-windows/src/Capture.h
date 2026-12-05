@@ -60,6 +60,10 @@ public:
 
     /// Pencere yakalama oturumu başlatır; aygıt, kodlayıcı ile paylaşılan aygıttır.
     bool Start(HWND hwnd, ID3D11Device* dev, std::string* err);
+    /// Monitör/ekran yakalama oturumu başlatır (TV ekranı modu / sanal ekran).
+    bool StartMonitor(HMONITOR hmon, ID3D11Device* dev, std::string* err);
+    /// Yayın sırasında hedefi kesintisiz değiştirir (pencere veya monitör).
+    bool SwitchTarget(HWND hwnd, HMONITOR hmon = nullptr);
     /// Teşhis kaynağı (Mac `mirror --source synthetic` karşılığı): WGC ve pencere yok,
     /// hazır BGRA kareler döner. Etkileşimli oturum gerektirmediği için SSH'tan ölçülür.
     bool StartSynthetic(int width, int height, ID3D11Device* dev, std::string* err);

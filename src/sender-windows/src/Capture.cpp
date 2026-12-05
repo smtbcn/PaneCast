@@ -59,6 +59,16 @@ wgcap::GraphicsCaptureItem ItemForWindow(HWND hwnd) {
     return unknown.as<wgcap::GraphicsCaptureItem>();
 }
 
+wgcap::GraphicsCaptureItem ItemForMonitor(HMONITOR hmon) {
+    auto factory = winrt::get_activation_factory<wgcap::GraphicsCaptureItem>();
+    auto interop = factory.as<::IGraphicsCaptureItemInterop>();
+    winrt::com_ptr<::IUnknown> unknown;
+    winrt::check_hresult(interop->CreateForMonitor(
+        hmon, winrt::guid_of<wgcap::GraphicsCaptureItem>(),
+        reinterpret_cast<void**>(unknown.put())));
+    return unknown.as<wgcap::GraphicsCaptureItem>();
+}
+
 ID3D11Texture2D* TextureOfFrame(const wgcap::Direct3D11CaptureFrame& frame) {
     auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
     winrt::com_ptr<ID3D11Texture2D> tex;
@@ -161,9 +171,44 @@ ID3D11Device* OpenVideoDevice(const std::function<void(const std::string&)>& log
     const D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
                                        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
     ID3D11Device* dev = nullptr;
-    const HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                         D3D11_CREATE_DEVICE_VIDEO_SUPPORT, want, 4,
-                                         D3D11_SDK_VERSION, &dev, nullptr, nullptr);
+
+    // Optimus / Çift GPU: NVIDIA/AMD harici GPU varsa donanım kodlayıcı için tercih edilir
+    IDXGIFactory1* fact = nullptr;
+    IDXGIAdapter1* bestAdapter = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&fact))) && fact) {
+        IDXGIAdapter1* ad = nullptr;
+        for (UINT i = 0; fact->EnumAdapters1(i, &ad) != DXGI_ERROR_NOT_FOUND; ++i) {
+            DXGI_ADAPTER_DESC1 d = {};
+            ad->GetDesc1(&d);
+            if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
+                ad->Release();
+                continue;
+            }
+            if (d.VendorId == 0x10DE || d.VendorId == 0x1002) { // NVIDIA veya AMD
+                bestAdapter = ad; // sahiplik devralınır
+                break;
+            }
+            if (!bestAdapter && i == 0) {
+                bestAdapter = ad; // varsayılan birincil
+                continue;
+            }
+            ad->Release();
+        }
+        fact->Release();
+    }
+
+    HRESULT hr = E_FAIL;
+    if (bestAdapter) {
+        hr = D3D11CreateDevice(bestAdapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                               D3D11_CREATE_DEVICE_VIDEO_SUPPORT, want, 4,
+                               D3D11_SDK_VERSION, &dev, nullptr, nullptr);
+        bestAdapter->Release();
+    }
+    if (FAILED(hr) || !dev) {
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                               D3D11_CREATE_DEVICE_VIDEO_SUPPORT, want, 4,
+                               D3D11_SDK_VERSION, &dev, nullptr, nullptr);
+    }
     if (FAILED(hr) || !dev) {
         char b[32];
         snprintf(b, sizeof(b), "0x%08X", static_cast<unsigned>(hr));
@@ -316,6 +361,188 @@ bool ScreenCapture::Start(HWND hwnd, ID3D11Device* dev, std::string* err) {
         impl_->TeardownSession();
         impl_->ctx->Release();
         impl_.reset();
+        return false;
+    }
+}
+
+bool ScreenCapture::StartMonitor(HMONITOR hmon, ID3D11Device* dev, std::string* err) {
+    impl_ = std::make_shared<Impl>();
+    impl_->dev = dev;
+    dev->GetImmediateContext(&impl_->ctx);
+    if (!impl_->ctx) { impl_.reset(); if (err) *err = "device context yok"; return false; }
+
+    const char* step = "?";
+    try {
+        step = "D3D aygıtı";
+        impl_->dxDev = MakeDirect3DDevice(dev);
+        step = "monitör";
+        impl_->item = ItemForMonitor(hmon);
+        const wg::SizeInt32 sz = impl_->item.Size();
+        char b[128];
+        snprintf(b, sizeof(b), "monitor item=%dx%d", sz.Width, sz.Height);
+        impl_->diag = b;
+
+        step = "kare havuzu";
+        impl_->pool = wgcap::Direct3D11CaptureFramePool::CreateFreeThreaded(
+            impl_->dxDev, wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, impl_->item.Size());
+        step = "oturum";
+        impl_->session = impl_->pool.CreateCaptureSession(impl_->item);
+
+        const wg::SizeInt32 baseSize = impl_->item.Size();
+        Impl* self = impl_.get();
+        self->maxDim = baseSize.Width > baseSize.Height ? baseSize.Width : baseSize.Height;
+
+        std::weak_ptr<Impl> weak = impl_;
+        impl_->frameToken = impl_->pool.FrameArrived(
+            [weak](wgcap::Direct3D11CaptureFramePool const&, wf::IInspectable const&) {
+                auto keep = weak.lock();
+                if (!keep) return;
+                Impl* self = keep.get();
+                self->inCb.fetch_add(1);
+                struct Guard {
+                    Impl* p;
+                    ~Guard() { p->inCb.fetch_sub(1); }
+                } guard {self};
+                try {
+                    wgcap::Direct3D11CaptureFrame frame = self->pool.TryGetNextFrame();
+                    ID3D11Texture2D* tex = TextureOfFrame(frame);
+                    if (tex) {
+                        D3D11_TEXTURE2D_DESC td;
+                        tex->GetDesc(&td);
+                        ID3D11Texture2D* dst = nullptr;
+                        int slot = -1;
+                        {
+                            std::lock_guard<std::mutex> lk(self->mu);
+                            slot = self->iWrite;
+                            self->EnsureSlot(slot, static_cast<int>(td.Width),
+                                             static_cast<int>(td.Height));
+                            dst = self->slots[slot];
+                        }
+                        if (dst) {
+                            self->ctx->CopyResource(dst, tex);
+                            std::lock_guard<std::mutex> lk(self->mu);
+                            const int next = self->iReady;
+                            self->iReady = slot;
+                            self->iWrite = next;
+                        }
+                        tex->Release();
+                    }
+                    try { frame.Close(); } catch (...) {}
+                } catch (winrt::hresult_error const& e) {
+                    std::lock_guard<std::mutex> lk(self->mu);
+                    if (self->firstErr.empty())
+                        self->firstErr = "kare havuzu: " + winrt::to_string(e.message());
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(self->mu);
+                    if (self->firstErr.empty()) self->firstErr = "kare havuzu: bilinmeyen istisna";
+                }
+                std::lock_guard<std::mutex> lk(self->mu);
+                ++self->seq;
+            });
+
+        impl_->closedToken = impl_->item.Closed(
+            [weak](wf::IInspectable const&, wf::IInspectable const&) {
+                auto keep = weak.lock();
+                if (!keep) return;
+                Impl* self = keep.get();
+                std::lock_guard<std::mutex> lk(self->mu);
+                self->stopReq = true;
+            });
+
+        impl_->session.StartCapture();
+        return true;
+    } catch (winrt::hresult_error const& e) {
+        char code[24];
+        snprintf(code, sizeof(code), " (0x%08X)", static_cast<unsigned>(e.code().value));
+        if (err) *err = std::string(step) + ": " + winrt::to_string(e.message()) + code;
+        impl_->TeardownSession();
+        impl_->ctx->Release();
+        impl_.reset();
+        return false;
+    } catch (...) {
+        if (err) *err = "WGC başlatılamadı";
+        impl_->TeardownSession();
+        impl_->ctx->Release();
+        impl_.reset();
+        return false;
+    }
+}
+
+bool ScreenCapture::SwitchTarget(HWND hwnd, HMONITOR hmon) {
+    if (!impl_ || !impl_->dev) return false;
+    try {
+        wgcap::GraphicsCaptureItem newItem = (hwnd != nullptr) ? ItemForWindow(hwnd) : ItemForMonitor(hmon);
+        if (!newItem) return false;
+
+        impl_->TeardownSession();
+        {
+            // Eski kaynağın "kapandı" bayrağı yeni hedefe taşınmasın (ölü pencereden aynı
+            // uygulamanın başka penceresine geçişte yayın kendini durdurmasın).
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            impl_->stopReq = false;
+        }
+        impl_->dxDev = MakeDirect3DDevice(impl_->dev);
+        impl_->item = newItem;
+        impl_->pool = wgcap::Direct3D11CaptureFramePool::CreateFreeThreaded(
+            impl_->dxDev, wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, impl_->item.Size());
+        impl_->session = impl_->pool.CreateCaptureSession(impl_->item);
+
+        const wg::SizeInt32 baseSize = impl_->item.Size();
+        impl_->maxDim = baseSize.Width > baseSize.Height ? baseSize.Width : baseSize.Height;
+
+        std::weak_ptr<Impl> weak = impl_;
+        impl_->frameToken = impl_->pool.FrameArrived(
+            [weak](wgcap::Direct3D11CaptureFramePool const&, wf::IInspectable const&) {
+                auto keep = weak.lock();
+                if (!keep) return;
+                Impl* self = keep.get();
+                self->inCb.fetch_add(1);
+                struct Guard {
+                    Impl* p;
+                    ~Guard() { p->inCb.fetch_sub(1); }
+                } guard {self};
+                try {
+                    wgcap::Direct3D11CaptureFrame frame = self->pool.TryGetNextFrame();
+                    ID3D11Texture2D* tex = TextureOfFrame(frame);
+                    if (tex) {
+                        D3D11_TEXTURE2D_DESC td;
+                        tex->GetDesc(&td);
+                        ID3D11Texture2D* dst = nullptr;
+                        int slot = -1;
+                        {
+                            std::lock_guard<std::mutex> lk(self->mu);
+                            slot = self->iWrite;
+                            self->EnsureSlot(slot, static_cast<int>(td.Width),
+                                             static_cast<int>(td.Height));
+                            dst = self->slots[slot];
+                        }
+                        if (dst) {
+                            self->ctx->CopyResource(dst, tex);
+                            std::lock_guard<std::mutex> lk(self->mu);
+                            const int next = self->iReady;
+                            self->iReady = slot;
+                            self->iWrite = next;
+                        }
+                        tex->Release();
+                    }
+                    try { frame.Close(); } catch (...) {}
+                } catch (...) {}
+                std::lock_guard<std::mutex> lk(self->mu);
+                ++self->seq;
+            });
+
+        impl_->closedToken = impl_->item.Closed(
+            [weak](wf::IInspectable const&, wf::IInspectable const&) {
+                auto keep = weak.lock();
+                if (!keep) return;
+                Impl* self = keep.get();
+                std::lock_guard<std::mutex> lk(self->mu);
+                self->stopReq = true;
+            });
+
+        impl_->session.StartCapture();
+        return true;
+    } catch (...) {
         return false;
     }
 }

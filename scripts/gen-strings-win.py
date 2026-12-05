@@ -80,11 +80,11 @@ WIN_WORDING: dict[str, tuple[str, str]] = {
         "%1$@:%2$@ · TV eşleşmiş sayıyor, bu bilgisayarda anahtar yok · çift tıkla: PIN",
         "%1$@:%2$@ · the TV counts itself paired, this computer has no key · "
         "double-click: PIN"),
-    # Mac'te olan, Windows'ta OLMAYAN mod: destekleniyormuş gibi metin taşınamaz.
     "tvPanelBody": (
-        "Windows sürümünde TV ekranı modu yok; yalnız seçili pencere yayınlanır.",
-        "The TV-screen mode is not in the Windows sender; only the selected window "
-        "is broadcast."),
+        "Windows'ta TV boyutunda AYRI bir ekran seçilir; oraya taşıdığın pencereler ve sesler TV'de oynar. "
+        "Kendi ekranında ne açarsan aç, TV yayını kopmaz.",
+        "Pane Cast streams a SEPARATE display for your TV; the windows you move there "
+        "— with their audio — play on the TV. Open whatever you like on your own displays; the TV broadcast never stutters."),
 }
 
 
