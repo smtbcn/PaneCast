@@ -186,6 +186,13 @@ enum class TextKey {
     evtPairRefusedStarting,
     statusSourceClosedHold,
     evtFindTvDone,
+    tvVirtualRow,
+    tvVirtualRowOn,
+    evtVdispOn,
+    evtVdispOff,
+    evtVdispFailed,
+    evtVdispCloned,
+    evtTaskbarHint,
     tvScreenNoDriver,
     kCount
 };
@@ -243,7 +250,7 @@ inline constexpr TextPair kText[] = {
     {"↓%1$@ ↑%2$@ %3$@", "↓%1$@ ↑%2$@ %3$@"},
     {"↓%1$@ ↑%2$@ %3$@ · kapasite raporu tutarsız", "↓%1$@ ↑%2$@ %3$@ · capacity report is inconsistent"},
     {"TV ekranı modu", "TV screen mode"},
-    {"Aşağıdan bir ekran seç; o ekranda ne varsa TV'de görünür. Ses: Pane Cast dışındaki bütün uygulamaların sesi TV'ye gider.", "Pick a display below; whatever is on it shows on the TV. Audio: every app except Pane Cast plays on the TV."},
+    {"Yayın başlayınca bilgisayara TV için ayrı bir ekran (1920x1080) eklenir. Pencerelerini bu ekrana taşıdığında TV'de görünür; ana ekranın olduğu gibi kalır. Yayın bitince ekran kendiliğinden kaldırılır. Ses: Pane Cast dışındaki bütün uygulamaların sesi TV'ye gider.", "When the stream starts, a separate display (1920x1080) is added to this computer for the TV. Move your windows onto it and they show on the TV; your main screen stays as it is. The display is removed when the stream ends. Audio: every app except Pane Cast plays on the TV."},
     {"ekran listesi alınamadı", "the display list is unavailable"},
     {"%1$@ · TV", "%1$@ · TV"},
     {" (TV ekranı)", " (TV display)"},
@@ -372,6 +379,13 @@ inline constexpr TextPair kText[] = {
     {"Eşleşme reddi: yayın kuruluyor", "Pairing refused: a stream is starting"},
     {"Kaynak pencere kapandı; son kare yayında", "The source window closed; the last frame stays on air"},
     {"TV Bul: %1$@ TV bulundu", "Find TV: %1$@ found"},
+    {"Sanal TV ekranı · %1$@x%2$@ (yayında belirir)", "Virtual TV display · %1$@x%2$@ (appears when streaming)"},
+    {"Sanal TV ekranı · %1$@ · %2$@x%3$@ (yayında)", "Virtual TV display · %1$@ · %2$@x%3$@ (streaming)"},
+    {"Sanal ekran açıldı: %1$@ %2$@x%3$@ @%4$@,%5$@", "Virtual display on: %1$@ %2$@x%3$@ @%4$@,%5$@"},
+    {"Sanal ekran kapandı", "Virtual display off"},
+    {"Sanal ekran açılamadı (hata %1$@)", "Couldn't turn the virtual display on (error %1$@)"},
+    {"Sanal ekran yinelenmiş düzende kaldı (ayrı ekran olmadı)", "The virtual display stayed in a duplicate layout (no separate display)"},
+    {"Görev çubuğu TV ekranında da görünüyor; Ayarlar › Görev çubuğu bölümünde 'Görev çubuğunu tüm ekranlarda göster' kapatılabilir", "The taskbar also shows on the TV screen; you can turn off 'Show my taskbar on all displays' in Settings › Taskbar"},
     {"Sanal ekran sürücüsü kurulu değil; kurulum: README › TV ekranı sürücüsü. Şimdilik seçili monitör yayınlanır", "The virtual display driver isn't installed; setup: README › TV screen driver. The selected monitor is cast for now"}
 };
 
@@ -559,6 +573,13 @@ inline const char* KeyName(TextKey k) {
         "evtPairRefusedStarting",
         "statusSourceClosedHold",
         "evtFindTvDone",
+        "tvVirtualRow",
+        "tvVirtualRowOn",
+        "evtVdispOn",
+        "evtVdispOff",
+        "evtVdispFailed",
+        "evtVdispCloned",
+        "evtTaskbarHint",
         "tvScreenNoDriver"
     };
     const size_t i = static_cast<size_t>(k);

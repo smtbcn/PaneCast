@@ -34,17 +34,22 @@ struct CapturedFrame {
     int width = 0;
     int height = 0;
     uint64_t seq = 0;
+    /// WGC karesinin `SystemRelativeTime` değeri (QPC, 100 ns); 0 = bilinmiyor (sentetik).
+    int64_t time100ns = 0;
 
     CapturedFrame() = default;
     ~CapturedFrame() { if (bgra) bgra->Release(); }
     CapturedFrame(const CapturedFrame&) = delete;
     CapturedFrame& operator=(const CapturedFrame&) = delete;
     CapturedFrame(CapturedFrame&& o) noexcept
-        : bgra(o.bgra), width(o.width), height(o.height), seq(o.seq) { o.bgra = nullptr; }
+        : bgra(o.bgra), width(o.width), height(o.height), seq(o.seq), time100ns(o.time100ns) {
+        o.bgra = nullptr;
+    }
     CapturedFrame& operator=(CapturedFrame&& o) noexcept {
         if (this != &o) {
             if (bgra) bgra->Release();
             bgra = o.bgra; width = o.width; height = o.height; seq = o.seq;
+            time100ns = o.time100ns;
             o.bgra = nullptr;
         }
         return *this;

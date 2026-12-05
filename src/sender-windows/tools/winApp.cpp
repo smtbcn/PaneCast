@@ -94,6 +94,7 @@ struct Palette {
 };
 int g_theme = 0;                  // 0 sistem, 1 açık, 2 koyu
 int g_langChoice = 0;             // 0 sistem, 1 İngilizce, 2 Türkçe
+bool g_taskbarHintSeen = false;   // görev çubuğu ipucu bir kez gösterilir (ui.ini)
 
 /// Tema ve dil seçimi oturumlar arası kalır (Mac UserDefaults karşılığı): %LOCALAPPDATA%\PaneCast\ui.ini.
 std::wstring PrefsPath() {
@@ -101,9 +102,9 @@ std::wstring PrefsPath() {
     const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
     if (n == 0 || n > MAX_PATH) return {};
     std::wstring p(buf, n);
-    p += L"\PaneCast";
+    p += L"\\PaneCast";
     CreateDirectoryW(p.c_str(), nullptr);
-    return p + L"\ui.ini";
+    return p + L"\\ui.ini";
 }
 
 bool LangIsEnglish(int choice) {
@@ -128,6 +129,7 @@ void LoadPrefs() {
         int v = 0;
         if (sscanf_s(line, "theme=%d", &v) == 1 && v >= 0 && v <= 2) g_theme = v;
         else if (sscanf_s(line, "lang=%d", &v) == 1 && v >= 0 && v <= 2) g_langChoice = v;
+        else if (sscanf_s(line, "taskbarhint=%d", &v) == 1) g_taskbarHintSeen = v != 0;
     }
     fclose(fp);
 }
@@ -273,6 +275,7 @@ struct UiState {
     bool showEvents = false;
     bool modemProbe = true;      // Mac'te "modemi yokla" açık başlar (ölçülen fark)
     bool tvDisplayMode = false;
+    std::string vdispName;          // açık sanal ekranın GDI adı; boş = kapalı
     HMONITOR selMonitor = nullptr;
     std::string castInfo, codec, hint;
     /// Yayın sürerken ses TV'ye gitmiyorsa ipucu satırı nedeni gösterir (uyarı rengiyle).
@@ -942,11 +945,28 @@ void PaintTvScreenPanel(const Layout& L, float dy, const UiState& snap) {
     Line(TT(TextKey::tvPanelTitle), titleR, fSb, P().text);
 
     float y = titleR.bottom + 6.f;
+    if (g_vdispPresent) {
+        // Sürücü varken monitör seçilmez: yayın başlayınca ayrı bir sanal ekran açılır.
+        const D2D1_RECT_F bodyR {b.left + pad, y, b.right - pad, y + 82.f};
+        Line(TT(TextKey::tvPanelBody), bodyR, fWrap, P().dim);
+        y += 88.f;
+        const D2D1_RECT_F rowR {b.left + pad, y, b.right - pad, y + 40.f};
+        SetBrush(D2D1_COLOR_F{P().accent.r, P().accent.g, P().accent.b, 0.25f});
+        FillRR(rowR, 6.f);
+        SetBrush(P().accent);
+        StrokeRR(rowR, 6.f, 2.f);
+        std::string rowTxt;
+        if (snap.casting && !snap.vdispName.empty())
+            rowTxt = Fmt(TextKey::tvVirtualRowOn, g_themeEn(), {snap.vdispName, "1920", "1080"});
+        else
+            rowTxt = Fmt(TextKey::tvVirtualRow, g_themeEn(), {"1920", "1080"});
+        Line(W(rowTxt), {rowR.left + 12, rowR.top + 10, rowR.right - 12, rowR.bottom - 6}, fBody, P().accent);
+        return;
+    }
     const bool showBody = (b.bottom - b.top) >= 190.f;
     if (showBody) {
         const D2D1_RECT_F bodyR {b.left + pad, y, b.right - pad, y + 44.f};
-        if (g_vdispPresent) Line(TT(TextKey::tvPanelBody), bodyR, fSmall, P().dim);
-        else Line(TT(TextKey::tvScreenNoDriver), bodyR, fSmall, P().warn);
+        Line(TT(TextKey::tvScreenNoDriver), bodyR, fWrap, P().warn);
         y += 48.f;
     }
 
@@ -1797,6 +1817,7 @@ void WorkerBody() {
             t.mbps = std::max(0.0, (bytes - g_prevBytes) * 8.0 / dt / 1e6);
             t.latency = g_mirror.encodeP50Ms();
             t.p95 = g_mirror.encodeP95Ms();
+            t.capture = g_mirror.captureP50Ms();
             const MediaUdpSender::Counters net = g_mirror.transportCounters();
             t.nacks = net.nackRx;
             t.retries = net.rtxTx;
@@ -2136,6 +2157,21 @@ PinWait AwaitCastPin(const TvReply& tv, long long ttlMs, std::string& pinOut) {
     }
 }
 
+/// Windows 11 ikinci ekranda da görev çubuğu çizer; sanal TV ekranında bu TV'ye yansır. Sistem
+/// ayarı değiştirilmez: yalnız ilk TV ekranı yayınında bir kez bilgi verilir (ui.ini'de hatırlanır).
+/// Değer yoksa Windows varsayılanı açık sayılır.
+void ShowTaskbarHintOnce(bool en) {
+    if (g_taskbarHintSeen) return;
+    DWORD v = 1, size = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                     L"MMTaskbarEnabled", RRF_RT_REG_DWORD, nullptr, &v, &size) != ERROR_SUCCESS)
+        v = 1;
+    if (v != 1) return;
+    g_taskbarHintSeen = true;
+    SavePrefs();
+    Toast(S(T(TextKey::evtTaskbarHint, en)));
+}
+
 /// Başlat'ın ağ tarafı (arka plan): hat → hello → kanıt (ya da PIN ile eşleşme) → `start` →
 /// `started`. Anahtar boşsa ya da eskimişse TV PIN ister; eşleşme aynı bağlantıda yapılıp
 /// yayına geçilir (Mac run()). Medya, TV `started` diyene dek ağa çıkmaz; arada gelen
@@ -2144,23 +2180,55 @@ PinWait AwaitCastPin(const TvReply& tv, long long ttlMs, std::string& pinOut) {
 /// yakalama onun HMONITOR'una bağlanır. Boş dönüş = tamam ya da gerek yok.
 std::string AttachTvScreen(MirrorSettings& m) {
     if (m.hwnd || !m.hmon || m.synthetic || !g_vdispPresent) return {};
-    std::lock_guard<std::mutex> lk(g_vdispMu);
-    if (!g_vdisp.TurnOn()) {
-        const unsigned long e = g_vdisp.LastError();
-        const bool cloned = g_vdisp.Cloned();
-        g_vdisp.TurnOff(0);
-        return cloned ? "sanal ekran yinelenmiş düzende kaldı (ayrı ekran olmadı)"
-                      : "sanal ekran açılamadı (hata " + std::to_string(e) + ")";
+    const bool en = [] { std::lock_guard<std::mutex> lk(g_mu); return g.en; }();
+    std::string failure;
+    std::string onEvent, vname;
+    {
+        std::lock_guard<std::mutex> lk(g_vdispMu);
+        if (!g_vdisp.TurnOn()) {
+            const unsigned long e = g_vdisp.LastError();
+            const bool cloned = g_vdisp.Cloned();
+            g_vdisp.TurnOff(0);
+            failure = cloned ? S(T(TextKey::evtVdispCloned, en))
+                             : Fmt(TextKey::evtVdispFailed, en, {std::to_string(e)});
+        } else {
+            m.hmon = g_vdisp.Monitor();
+            MONITORINFO mi {sizeof(mi)};
+            GetMonitorInfoW(m.hmon, &mi);
+            vname = S(g_vdisp.GdiName());
+            onEvent = Fmt(TextKey::evtVdispOn, en,
+                          {vname, std::to_string(mi.rcMonitor.right - mi.rcMonitor.left),
+                           std::to_string(mi.rcMonitor.bottom - mi.rcMonitor.top),
+                           std::to_string(mi.rcMonitor.left), std::to_string(mi.rcMonitor.top)});
+        }
     }
-    m.hmon = g_vdisp.Monitor();
+    if (!failure.empty()) {
+        AddEvent(failure, 2);
+        return failure;
+    }
+    { std::lock_guard<std::mutex> lk(g_mu); g.vdispName = vname; }
+    AddEvent(onEvent, 1);
+    ShowTaskbarHintOnce(en);
     return {};
 }
 
 /// Yakalama durduktan SONRA çağrılır. Monitörün masaüstünden düşmesi beklenmez (0 ms): arayüz
 /// ipliği WM_DISPLAYCHANGE yayını sürerken bekletilmesin.
 void ReleaseTvScreen() {
-    std::lock_guard<std::mutex> lk(g_vdispMu);
-    if (g_vdisp.On()) g_vdisp.TurnOff(0);
+    bool wasOn = false;
+    {
+        std::lock_guard<std::mutex> lk(g_vdispMu);
+        wasOn = g_vdisp.On();
+        if (wasOn) g_vdisp.TurnOff(0);
+    }
+    if (!wasOn) return;
+    bool en = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g.vdispName.clear();
+        en = g.en;
+    }
+    AddEvent(S(T(TextKey::evtVdispOff, en)), 1);
 }
 
 void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) {

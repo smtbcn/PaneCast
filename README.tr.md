@@ -69,6 +69,36 @@ Uygulamada **TV ekranı (ayrı ekran)** seçilirse tek pencere yerine sanal bir 
 - Sistem Ayarları → Masaüstü ve Dock → "Ekranların ayrı Space'leri var" açık kalmalı (varsayılan).
 - Mod, macOS'un özel (herkese açık olmayan) bir API'sine dayanır (CoreGraphics sanal ekranları). Gelecekteki bir macOS güncellemesi bunu bozabilir; bozulursa uygulama çökmez, modu bir iletiyle kapatır.
 
+### Windows: sanal ekran sürücüsü (deneysel)
+
+Windows yayıncısının TV ekranı modu Mac'tekiyle aynı çalışır: yayın sürerken ayrı bir 1920x1080 ekran
+eklenir, o ekrana taşıdığın pencereler TV'de görünür, ana ekranın olduğu gibi kalır. Windows'ta ekran
+eklemenin yerleşik bir yolu olmadığından PaneCast küçük bir sanal ekran sürücüsü taşır (IddCx,
+kullanıcı kipi UMDF 2, çekirdek kodu yok). Kurulumdan sonra sürücü boşta bekler; uygulama yayın
+başlarken ekranı açar, yayın bitince kaldırır. Windows 11 görev çubuğunu ek ekranda da çizebilir; bu
+yüzden görev çubuğu TV'de de görünür (Ayarlar → Kişiselleştirme → Görev çubuğu → "Görev çubuğunu tüm
+ekranlarda göster" bunu kapatır; PaneCast bu ayara dokunmaz).
+
+Sürücü yoksa mod monitör seçiciye döner: gerçek monitörlerinden birini seçersin ve o monitör yayınlanır.
+
+Kurulum, bir kez, yönetici olarak:
+
+1. **Test imzalama.** Bu sürümün sürücüsü kendi ürettiğimiz bir test sertifikasıyla imzalıdır, çünkü
+   henüz üretim sürücü imzası yok. Windows böyle bir sürücüyü yalnız test imzalama açıkken yükler; bunun
+   için bellenimde Secure Boot kapalı olmalı. Yönetici terminalinde `bcdedit /set testsigning on`
+   çalıştırıp yeniden başlat. Masaüstünde "Sınama Modu" filigranı görünür. Test kipi, imzasız
+   sürücüleri engelleyen bir korumayı zayıflatır; sürücüyü kullanmayı bırakırsan
+   `bcdedit /set testsigning off` ile geri al.
+2. **Kurulum.** Yönetici PowerShell'de, açtığın klasörden `./install-display.ps1` çalıştır. Pakete
+   giren test sertifikasına güvenir ve `winCore install-display driver/PaneCastDisplay.inf` komutunu koşar.
+
+Kaldırmak için `./install-display.ps1 -Uninstall` (`winCore uninstall-display` koşar, test sertifikasını
+da siler).
+
+Dürüst sınırlar: sürücü ve Windows çalıştırılabilirleri dağıtım için imzasızdır; SmartScreen ve
+antivirüs uyarı verebilir. Üretim imzalı sürücü planlı, henüz yok. Windows yayıncısı hâlâ sürüm
+öncesi aşamasındadır.
+
 ## Başarım
 
 Tek bir kurulumda ölçüldü: Ethernet'te Mac mini M4, 5 GHz Wi-Fi'da Android 11 TV.

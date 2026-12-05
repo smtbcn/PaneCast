@@ -175,6 +175,25 @@ iletisi eksik olan Console yanıtını adıyla bildirir.
   deponun yakınındaki bir anahtarı Play imzalama yoluna sokar; bu ödün bu uygulama için kabul edilmedi.
 
 
+## Windows sürücü paketi
+
+Windows zip'i sanal ekran sürücüsünü `PaneCast.exe`'nin yanında taşır. Sürücü
+`scripts/build-driver.ps1` ile derlenir; `scripts/release-windows.ps1`'den önce koş.
+
+- **Girdiler:** MSVC Build Tools ile WDK ve SDK NuGet paketleri (`Microsoft.Windows.WDK.x64`,
+  `Microsoft.Windows.SDK.CPP`, `Microsoft.Windows.SDK.CPP.x64`, sürüm 10.0.28000.x),
+  `%USERPROFILE%\panecast-wdk\pkgs` altında açılmış olmalı (`-PkgRoot` ile değişir). Kurulu WDK ve
+  yönetici hakkı gerekmez.
+- **Çıktı:** `%USERPROFILE%\panecast-build\driver\package` içinde `PaneCastDisplay.dll`, `.inf`, `.cat`
+  ve `PaneCastTestSigning.cer`. Betik `VERSION`'ı INF'e işler, DLL'i ve kataloğu kendi ürettiği test
+  sertifikasıyla (geçerli kullanıcının deposunda) imzalar ve `Inf2Cat` koşar.
+- **Paketleme:** `release-windows.ps1` bu klasörü zip'te `driver/` altına koyar, `winCore.exe` ve
+  `install-display.ps1` ekler. Sürücü paketi yoksa uyarı verir ve zip'i sürücüsüz üretir (uygulama
+  o zaman monitör seçiciyi kullanır).
+- **İmza durumu:** test imzası yalnız Windows test imzalama açıkken (`bcdedit /set testsigning on`,
+  Secure Boot kapalı) yüklenir. Üretim imzası EV sertifikası ve Microsoft onaylı imzalama ister; o
+  zamana dek sürüm notunda bunu yaz, kurulumu temiz diye gösterme.
+
 ## Kapsanmayanlar
 
 - Windows yayıncısı: henüz yok.

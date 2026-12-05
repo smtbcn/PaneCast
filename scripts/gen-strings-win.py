@@ -83,10 +83,13 @@ WIN_WORDING: dict[str, tuple[str, str]] = {
         "%1$@:%2$@ · the TV counts itself paired, this computer has no key · "
         "double-click: PIN"),
     "tvPanelBody": (
-        "Aşağıdan bir ekran seç; o ekranda ne varsa TV'de görünür. "
-        "Ses: Pane Cast dışındaki bütün uygulamaların sesi TV'ye gider.",
-        "Pick a display below; whatever is on it shows on the TV. "
-        "Audio: every app except Pane Cast plays on the TV."),
+        "Yayın başlayınca bilgisayara TV için ayrı bir ekran (1920x1080) eklenir. Pencerelerini "
+        "bu ekrana taşıdığında TV'de görünür; ana ekranın olduğu gibi kalır. Yayın bitince ekran "
+        "kendiliğinden kaldırılır. Ses: Pane Cast dışındaki bütün uygulamaların sesi TV'ye gider.",
+        "When the stream starts, a separate display (1920x1080) is added to this computer for "
+        "the TV. Move your windows onto it and they show on the TV; your main screen stays as "
+        "it is. The display is removed when the stream ends. Audio: every app except Pane Cast "
+        "plays on the TV."),
 }
 
 
@@ -145,6 +148,29 @@ WIN_ONLY: dict[str, tuple[str, str]] = {
     "evtFindTvDone": (
         "TV Bul: %1$@ TV bulundu",
         "Find TV: %1$@ found"),
+    "tvVirtualRow": (
+        "Sanal TV ekranı · %1$@x%2$@ (yayında belirir)",
+        "Virtual TV display · %1$@x%2$@ (appears when streaming)"),
+    "tvVirtualRowOn": (
+        "Sanal TV ekranı · %1$@ · %2$@x%3$@ (yayında)",
+        "Virtual TV display · %1$@ · %2$@x%3$@ (streaming)"),
+    "evtVdispOn": (
+        "Sanal ekran açıldı: %1$@ %2$@x%3$@ @%4$@,%5$@",
+        "Virtual display on: %1$@ %2$@x%3$@ @%4$@,%5$@"),
+    "evtVdispOff": (
+        "Sanal ekran kapandı",
+        "Virtual display off"),
+    "evtVdispFailed": (
+        "Sanal ekran açılamadı (hata %1$@)",
+        "Couldn't turn the virtual display on (error %1$@)"),
+    "evtVdispCloned": (
+        "Sanal ekran yinelenmiş düzende kaldı (ayrı ekran olmadı)",
+        "The virtual display stayed in a duplicate layout (no separate display)"),
+    "evtTaskbarHint": (
+        "Görev çubuğu TV ekranında da görünüyor; Ayarlar › Görev çubuğu bölümünde "
+        "'Görev çubuğunu tüm ekranlarda göster' kapatılabilir",
+        "The taskbar also shows on the TV screen; you can turn off 'Show my taskbar on all "
+        "displays' in Settings › Taskbar"),
     "tvScreenNoDriver": (
         "Sanal ekran sürücüsü kurulu değil; kurulum: README › TV ekranı sürücüsü. Şimdilik seçili monitör yayınlanır",
         "The virtual display driver isn't installed; setup: README › TV screen driver. The selected monitor is cast for now"),

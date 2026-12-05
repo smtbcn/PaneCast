@@ -164,6 +164,26 @@ Console answer.
   repository-adjacent key into the Play signing path; that trade-off was rejected for this app.
 
 
+## Windows driver package
+
+The Windows zip carries the virtual display driver next to `PaneCast.exe`. The driver is built by
+`scripts/build-driver.ps1`; run it before `scripts/release-windows.ps1`.
+
+- **Inputs:** the MSVC Build Tools and the WDK and SDK NuGet packages
+  (`Microsoft.Windows.WDK.x64`, `Microsoft.Windows.SDK.CPP`, `Microsoft.Windows.SDK.CPP.x64`,
+  version 10.0.28000.x) unpacked under `%USERPROFILE%\panecast-wdk\pkgs` (override with `-PkgRoot`).
+  No installed WDK and no administrator rights are needed.
+- **Output:** `%USERPROFILE%\panecast-build\driver\package` with `PaneCastDisplay.dll`, `.inf`, `.cat`
+  and `PaneCastTestSigning.cer`. The script stamps `VERSION` into the INF, signs the DLL and the
+  catalog with a self-made test certificate (current user's store) and runs `Inf2Cat`.
+- **Packaging:** `release-windows.ps1` copies that folder to `driver/` in the zip and adds
+  `winCore.exe` and `install-display.ps1`. If the driver package is missing it warns and ships the zip
+  without the driver (the app then uses the monitor picker).
+- **Signing status:** the test signature only loads with Windows test signing on
+  (`bcdedit /set testsigning on`, Secure Boot off). A production signature needs an EV certificate and
+  Microsoft attestation signing; until then say so in the release notes and do not call the install
+  clean.
+
 ## Not covered
 
 - Windows sender: not available yet.

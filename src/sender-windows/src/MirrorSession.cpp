@@ -57,6 +57,17 @@ double HostSeconds() {
     return static_cast<double>(NowQpc().QuadPart) / f.QuadPart;
 }
 
+// WGC `SystemRelativeTime` ile aynı ölçek: QPC, 100 ns birimine çevrilmiş.
+int64_t NowQpc100ns() {
+    static const int64_t f = [] {
+        LARGE_INTEGER q { 0 };
+        QueryPerformanceFrequency(&q);
+        return static_cast<int64_t>(q.QuadPart);
+    }();
+    const int64_t c = NowQpc().QuadPart;
+    return (c / f) * 10000000LL + (c % f) * 10000000LL / f;
+}
+
 }  // namespace
 
 MirrorSession::~MirrorSession() {
@@ -263,6 +274,11 @@ void MirrorSession::PaceBody() {
     const auto tick = std::chrono::microseconds(1000000 / (settings_.fps > 0 ? settings_.fps : 60));
     int frameIndex = 0;
     uint64_t lastSeq = 0;
+    int64_t freshTime = 0;   // henüz kodlayıcıya verilmemiş yeni karenin WGC zamanı
+    {
+        std::lock_guard<std::mutex> lk(capLatMu_);
+        capLatCount_ = capLatHead_ = 0;
+    }
     int idleTicks = 0;
     int errStreak = 0;
     int capMiss = 0;       // art arda kare alınamayan tik sayısı (log seyreltme için)
@@ -305,13 +321,15 @@ void MirrorSession::PaceBody() {
             if (it - diagAt >= std::chrono::seconds(1) && settings_.onLog) {
                 const uint64_t arrived = capture_.framesArrived();
                 const int produced = encoder_.produced();
-                char b[280];
+                char b[320];
                 snprintf(b, sizeof(b),
                          "TEŞHİS-HAT tik=%d wgc=%llu yeni=%d kod=%d red=%d üretim=%d sıfırla=%d "
-                         "kayıp=%.1fms encMax=%.1fms tikMax=%.1fms kodP50=%.2f kodP95=%.2f",
+                         "kayıp=%.1fms encMax=%.1fms tikMax=%.1fms kodP50=%.2f kodP95=%.2f "
+                         "yakP50=%.2f yakP95=%.2f",
                          d.ticks, static_cast<unsigned long long>(arrived - diagArrived), d.fresh,
                          d.ok, d.fail, produced - diagProduced, d.resets, d.lostMs, d.encMaxMs,
-                         d.gapMaxMs, encoder_.encodeP50Ms(), encoder_.encodeP95Ms());
+                         d.gapMaxMs, encoder_.encodeP50Ms(), encoder_.encodeP95Ms(),
+                         CapturePercentile(50), CapturePercentile(95));
                 settings_.onLog(b);
                 d = {};
                 diagArrived = arrived;
@@ -331,6 +349,7 @@ void MirrorSession::PaceBody() {
             if (cf.seq != lastSeq) {
                 lastSeq = cf.seq;
                 last = std::move(cf);
+                freshTime = last.time100ns;
                 ++d.fresh;
             }
         } else if (!closed && !loopErr.empty() && running_.load() && settings_.onLog &&
@@ -393,6 +412,10 @@ void MirrorSession::PaceBody() {
         }
         if (keyframeWanted_.exchange(false)) encoder_.ForceKeyframe();
         if (last.bgra) {
+            if (freshTime != 0) {   // yalnız yeni kare; tekrar beslenen eski kare ölçülmez
+                NoteCaptureLatency(freshTime);
+                freshTime = 0;
+            }
             const auto encAt = std::chrono::steady_clock::now();
             const bool encoded = encoder_.Encode(last.bgra, last.width, last.height, frameIndex, &loopErr);
             d.encMaxMs = std::max(d.encMaxMs, ms(std::chrono::steady_clock::now() - encAt));
@@ -541,6 +564,28 @@ double MirrorSession::encodeP95Ms() const {
     std::lock_guard<std::mutex> ek(encMu_);
     return encoder_.encodeP95Ms();
 }
+void MirrorSession::NoteCaptureLatency(int64_t frameTime100ns) {
+    const double ms = static_cast<double>(NowQpc100ns() - frameTime100ns) / 10000.0;
+    if (ms < 0 || ms >= 5000) return;   // Mac ile aynı süzgeç
+    std::lock_guard<std::mutex> lk(capLatMu_);
+    capLat_[capLatHead_] = ms;
+    capLatHead_ = (capLatHead_ + 1) % kCapLatWindow;
+    if (capLatCount_ < kCapLatWindow) ++capLatCount_;
+}
+double MirrorSession::CapturePercentile(int pct) const {
+    double v[kCapLatWindow];
+    int n;
+    {
+        std::lock_guard<std::mutex> lk(capLatMu_);
+        n = capLatCount_;
+        std::copy(capLat_, capLat_ + n, v);
+    }
+    if (n == 0) return 0;
+    std::sort(v, v + n);
+    return v[std::min(n - 1, n * pct / 100)];
+}
+double MirrorSession::captureP50Ms() const { return CapturePercentile(50); }
+double MirrorSession::captureP95Ms() const { return CapturePercentile(95); }
 int MirrorSession::encodedFrames() const {
     std::lock_guard<std::mutex> ek(encMu_);
     return encoder_.produced();

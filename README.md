@@ -70,6 +70,38 @@ Pick **TV display (separate screen)** in the app to cast a whole virtual display
 - System Settings → Desktop & Dock → "Displays have separate Spaces" must stay on (the default).
 - The mode relies on a private macOS API (CoreGraphics virtual displays). A future macOS update could break it; the app then disables the mode with a message instead of crashing.
 
+### Windows: virtual display driver (experimental)
+
+The Windows sender's TV screen mode works like the Mac one: a separate 1920x1080 display is added
+while a stream runs, windows you move onto it show on the TV, and your main screen stays as it is.
+Windows has no built-in way to add a display, so PaneCast ships a small virtual display driver
+(IddCx, user-mode UMDF 2, no kernel code). The driver sits idle after installation; the app turns the
+display on when a stream starts and removes it when the stream ends. Windows 11 may draw its taskbar
+on the extra display, so the taskbar shows on the TV too (Settings → Personalization → Taskbar →
+"Show my taskbar on all displays" turns that off; PaneCast never changes it).
+
+Without the driver the mode falls back to the monitor picker: you choose one of your real monitors
+and that monitor is cast.
+
+Setup, once, as administrator:
+
+1. **Test signing.** This build's driver is signed with a self-made test certificate, because there is
+   no production driver signature yet. Windows loads such a driver only with test signing on, which
+   needs Secure Boot off in the firmware. In an administrator terminal run
+   `bcdedit /set testsigning on` and restart. A "Test Mode" watermark then shows on the desktop.
+   Test mode lowers a protection that blocks unsigned drivers; turn it back with
+   `bcdedit /set testsigning off` if you stop using the driver.
+2. **Install.** In an administrator PowerShell, from the extracted folder, run
+   `./install-display.ps1`. It trusts the bundled test certificate and runs
+   `winCore install-display driver/PaneCastDisplay.inf`.
+
+Remove it with `./install-display.ps1 -Uninstall` (runs `winCore uninstall-display` and removes the
+test certificate again).
+
+Honest limits: the driver and the Windows executables are unsigned for distribution, so SmartScreen
+and antivirus may warn about them. A production-signed driver is planned, not available. The Windows
+sender itself is still pre-release.
+
 ## Performance
 
 Measured on one setup: Mac mini M4 on Ethernet, Android 11 TV on 5 GHz Wi-Fi. Other

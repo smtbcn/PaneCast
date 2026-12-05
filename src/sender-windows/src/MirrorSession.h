@@ -105,6 +105,10 @@ public:
     // Telemetri: kodlama gecikmesi ve hattan geçen paketler.
     double encodeP50Ms() const;
     double encodeP95Ms() const;
+    /// Yakalama gecikmesi (Mac Dashboard `captureP50` karşılığı): WGC karesinin
+    /// SystemRelativeTime'ı → kodlayıcıya verildiği an, ms; son 600 yeni kare. Örnek yoksa 0.
+    double captureP50Ms() const;
+    double captureP95Ms() const;
     int encodedFrames() const;
     uint32_t rtpPacketsSent() const;
     size_t rtpBytesSent() const;
@@ -161,6 +165,13 @@ private:
     std::atomic<uint32_t> audioPackets_ { 0 };
     std::atomic<int> rtpPackets_{0};
     std::atomic<size_t> rtpBytes_{0};
+    void NoteCaptureLatency(int64_t frameTime100ns);
+    double CapturePercentile(int pct) const;
+    static constexpr int kCapLatWindow = 600;
+    mutable std::mutex capLatMu_;
+    double capLat_[kCapLatWindow] = {};
+    int capLatCount_ = 0;
+    int capLatHead_ = 0;
 };
 
 }  // namespace atvm

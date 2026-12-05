@@ -1,7 +1,9 @@
 ﻿# PaneCast — Windows Sürüm Paketleme Betiği
 # AGENTS.md kuralı: VERSION tek kaynaktır; Windows için "PaneCast-<sürüm>-Windows.zip" üretilir.
 param(
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    # build-driver.ps1 output; the zip ships without a driver when this folder is missing.
+    [string]$DriverPackage = (Join-Path $env:USERPROFILE "panecast-build/driver/package")
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,6 +23,7 @@ py (Join-Path $RepoRoot "scripts\gen-win-res.py")
 if (-not $SkipBuild) {
     Write-Host "Windows yayıncısı derleniyor (build-windows.ps1)..."
     & (Join-Path $RepoRoot "scripts\build-windows.ps1") -Target "winApp"
+    & (Join-Path $RepoRoot "scripts\build-windows.ps1") -Target "winCore"
 }
 
 $ExePath = Join-Path $RepoRoot "artifacts\build\winApp.exe"
@@ -39,6 +42,23 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
 # Exe adını PaneCast.exe olarak kopyala
 Copy-Item $ExePath (Join-Path $StageDir "PaneCast.exe")
+
+# Sanal ekran sürücüsü (TV ekranı modu): driver/ klasörü + kurulum betiği + winCore.exe.
+# Sürücü paketi yoksa uyar ve sürücüsüz paketle (uygulama monitör seçiciye döner).
+$DriverFiles = @("PaneCastDisplay.dll", "PaneCastDisplay.inf", "PaneCastDisplay.cat", "PaneCastTestSigning.cer")
+$DriverReady = (Test-Path $DriverPackage) -and
+    -not ($DriverFiles | Where-Object { -not (Test-Path (Join-Path $DriverPackage $_)) })
+$CoreExe = Join-Path $RepoRoot "artifacts\build\winCore.exe"
+if ($DriverReady -and (Test-Path $CoreExe)) {
+    $DriverStage = Join-Path $StageDir "driver"
+    New-Item -ItemType Directory -Force -Path $DriverStage | Out-Null
+    foreach ($f in $DriverFiles) { Copy-Item (Join-Path $DriverPackage $f) $DriverStage }
+    Copy-Item $CoreExe (Join-Path $StageDir "winCore.exe")
+    Copy-Item (Join-Path $RepoRoot "scripts\install-display.ps1") (Join-Path $StageDir "install-display.ps1")
+    Write-Host "Sürücü paketi zip'e eklendi: $DriverPackage"
+} else {
+    Write-Warning "Sürücü paketi bulunamadı ya da eksik ($DriverPackage); önce scripts\build-driver.ps1 koşulmalı. Zip sürücüsüz paketleniyor (TV ekranı modu monitör seçiciye döner)."
+}
 
 # 4. Zip arşivini üret
 $ZipPath = Join-Path $DistDir "PaneCast-$Version-Windows.zip"

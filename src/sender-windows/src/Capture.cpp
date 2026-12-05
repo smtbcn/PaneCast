@@ -88,6 +88,7 @@ struct ScreenCapture::Impl {
     ID3D11Texture2D* slots[kSlots] = {};
     int slotW[kSlots] = { 0, 0, 0 };
     int slotH[kSlots] = { 0, 0, 0 };
+    int64_t slotTime[kSlots] = { 0, 0, 0 };   // slottaki karenin SystemRelativeTime'ı (100 ns)
     int iWrite = 0;
     int iReady = 1;
     int iEncode = 2;
@@ -212,6 +213,7 @@ struct ScreenCapture::Impl {
                         ctx->CopySubresourceRegion(dst, 0, 0, 0, 0, tex, 0, &box);
                     }
                     std::lock_guard<std::mutex> lk(mu);
+                    slotTime[slot] = frame.SystemRelativeTime().count();
                     const int next = iReady;
                     iReady = slot;
                     iWrite = next;
@@ -530,6 +532,7 @@ bool ScreenCapture::Latest(CapturedFrame* out, std::string* err) {
     int w = 0;
     int h = 0;
     uint64_t s = 0;
+    int64_t t = 0;
     ID3D11Texture2D* held = nullptr;
     {
         std::lock_guard<std::mutex> lk(self->mu);
@@ -550,6 +553,7 @@ bool ScreenCapture::Latest(CapturedFrame* out, std::string* err) {
         w = self->slotW[eIdx];
         h = self->slotH[eIdx];
         s = self->seq;
+        t = self->slotTime[eIdx];
         if (self->slots[eIdx] && w > 0 && h > 0) {
             held = self->slots[eIdx];
             held->AddRef();          // çağıran bitirene dek yaşar (CapturedFrame RAII)
@@ -563,6 +567,7 @@ bool ScreenCapture::Latest(CapturedFrame* out, std::string* err) {
     out->width = w;
     out->height = h;
     out->seq = s;
+    out->time100ns = t;
     return true;
 }
 
