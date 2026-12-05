@@ -23,7 +23,7 @@ class H264DecoderRenderer {
         private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
         /** Kuyruk taşarsa GOP atlanır. 3 idi: ağ takılmasından sonra yığınla gelen geç kareler (ve
          *  büyük anahtar karenin ardındaki P'ler) kuyruğu taşırıp üst üste GOP atlatıyordu (ölçüldü:
-         *  YouTube, drop_q 5→9, ~2 sn görüntü yok). 12 kare (60 fps'te 200 ms, LATENCY_JUMP_MS
+         *  tarayıcıda video oynatılırken, drop_q 5→9, ~2 sn görüntü yok). 12 kare (60 fps'te 200 ms, LATENCY_JUMP_MS
          *  ile aynı ölçek) yığını çözücüye yutturur; sürekli geri kalmada yine GOP atlanır. */
         private const val QUEUE_CAPACITY = 12
         /** Besleme tavanı YOK: çözücü girdi verdikçe beslenir; birikinti, son çıkan karenin
@@ -69,6 +69,8 @@ class H264DecoderRenderer {
     val flushes = AtomicLong(0)
     /** true → kuyruk taşması sonrası bir sonraki anahtar kareye kadar her şey atılır. */
     private val awaitKey = AtomicBoolean(false)
+    /** Gönderim tarafı kuyruğu boşalttığında artar; döngünün elinde tuttuğu eski GOP'a ait AU düşer. */
+    private val clearGen = java.util.concurrent.atomic.AtomicInteger(0)
     /** GOP atlamasının başladığı an (nanoTime; 0 → atlama yok) ve atılan sayacın o anki tabanı:
      *  toparlanma süresi günlüğe yazılır. Yalnız ölçüm; iş parçacığı yarışı sayıyı etkilemez. */
     @Volatile private var skipSinceNs = 0L
@@ -233,14 +235,14 @@ class H264DecoderRenderer {
                 onBackpressure?.invoke()
                 return false
             }
-            queue.clear()
+            queue.clear(); clearGen.incrementAndGet()
             awaitKey.set(false)
             endSkip()
             return queue.offer(au)
         }
         if (!queue.offer(au)) {
             val cleared = queue.size
-            queue.clear()
+            queue.clear(); clearGen.incrementAndGet()
             droppedQueueFull.incrementAndGet()
             awaitKey.set(true)
             onBackpressure?.invoke()
@@ -326,11 +328,16 @@ class H264DecoderRenderer {
         var fedSinceOutput = 0
         /** Flush sonrası ilk beslenen AU anahtar kare olmalı (submit ile yarışı burada kapanır). */
         var needKey = false
+        /** Çözücüde girdi yeri yokken geri alınan AU: kuyruğun kuyruğuna değil, bir sonraki turda
+         *  ilk olarak beslenir (kuyruğa geri koymak GOP içinde sırayı bozuyordu). */
+        var held: AccessUnit? = null
+        var heldGen = 0
         while (running) {
             try {
                 flushRequest.getAndSet(null)?.let { r ->
                     awaitKey.set(true)
                     queue.clear()
+                    held = null
                     c.flush()
                     needKey = true
                     fedSinceOutput = 0
@@ -358,6 +365,7 @@ class H264DecoderRenderer {
                     val cleared = queue.size
                     awaitKey.set(true)
                     queue.clear()
+                    held = null
                     beginSkip("çözücü birikintisi", cleared)
                     droppedBacklog.incrementAndGet()
                     synchronized(latencyLock) { pending.clear() }
@@ -365,7 +373,9 @@ class H264DecoderRenderer {
                     onBackpressure?.invoke()
                 }
                 run {
-                    var au = queue.poll(4, TimeUnit.MILLISECONDS)
+                    if (held != null && heldGen != clearGen.get()) held = null
+                    var au = held ?: queue.poll(4, TimeUnit.MILLISECONDS)
+                    held = null
                     if (au != null && needKey) {
                         if (au.keyFrame) needKey = false
                         else { droppedResync.incrementAndGet(); au = null }
@@ -390,7 +400,7 @@ class H264DecoderRenderer {
                             fedSinceOutput++
                         } else {
                             droppedNoInput.incrementAndGet()
-                            queue.offer(au)     // sıra bozulmasın: AU kuyruğa geri döner
+                            heldGen = clearGen.get(); held = au   // sıra bozulmasın: AU bir sonraki turda ilk beslenir
                         }
                     }
                 }
