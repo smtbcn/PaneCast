@@ -1017,7 +1017,11 @@ bool AppAudioTap::Start(DWORD rootPid, PcmFn onPcm, LogFn log, std::string* err,
     stop_.store(false);
     {
         std::lock_guard<std::mutex> lk(mu_);
+        // Blok sayacı nesne ömrü boyunca birikir: kaynak değişiminde Start yeniden gelince
+        // sıfırlanırsa günlükteki hız farkı eksiye düşüyordu ("üretilen=-3604 blk/s").
+        const long long blocks = snap_.blocks;
         snap_ = Snapshot {};
+        snap_.blocks = blocks;
         snap_.running = true;
         lostCapture_ = false;
         mixerMuted_ = false;

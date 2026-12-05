@@ -17,6 +17,11 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
+#include <dxgi.h>
+#include <mfapi.h>
+#include <mftransform.h>
+#include <codecapi.h>
 
 #include <atomic>
 #include <chrono>
@@ -29,6 +34,7 @@
 #include <vector>
 
 using namespace atvm;
+
 
 namespace {
 
@@ -76,6 +82,159 @@ struct Stats {
     size_t maxAu = 0;
 };
 
+/// Aday × ekran kartı matrisi: her DXGI kartında ayrı D3D11 aygıtı açılır, kodlayıcılar hem
+/// kart LUID'siyle süzülmüş (MFTEnum2 + MFT_ENUM_ADAPTER_LUID) hem süzülmemiş (MFTEnumEx)
+/// listeden tek tek ActivateObject → SET_D3D_MANAGER → SetOutputType(CB) ile denenir.
+/// Satır başına bir sonuç: hangi adımda hangi hr ile düştüğü.
+HRESULT TryCandidate(IMFActivate* act, IMFDXGIDeviceManager* mgr, int w, int h, int fps,
+                     std::string* step) {
+    IMFAttributes* pre = nullptr;
+    if (SUCCEEDED(act->QueryInterface(__uuidof(IMFAttributes), reinterpret_cast<void**>(&pre))) && pre) {
+        pre->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+        pre->Release();
+    }
+    IMFTransform* t = nullptr;
+    HRESULT hr = act->ActivateObject(__uuidof(IMFTransform), reinterpret_cast<void**>(&t));
+    *step = "ActivateObject";
+    if (FAILED(hr)) {  // MF etkinleştiricisi düşerse sınıf doğrudan COM ile
+        GUID clsid = {};
+        act->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &clsid);
+        const HRESULT hc = CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IMFTransform), reinterpret_cast<void**>(&t));
+        printf("      CoCreateInstance hr=0x%08X\n", static_cast<unsigned>(hc));
+        if (SUCCEEDED(hc) && t) hr = hc;
+    }
+    if (FAILED(hr) || !t) return FAILED(hr) ? hr : E_POINTER;
+    IMFAttributes* at = nullptr;
+    if (SUCCEEDED(t->GetAttributes(&at)) && at) {
+        at->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
+        at->Release();
+    }
+    hr = t->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(mgr));
+    *step = "SET_D3D_MANAGER";
+    if (SUCCEEDED(hr)) {
+        IMFMediaType* o = nullptr;
+        MFCreateMediaType(&o);
+        o->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        o->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        o->SetUINT32(MF_MT_AVG_BITRATE, 12000000);
+        o->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        MFSetAttributeSize(o, MF_MT_FRAME_SIZE, static_cast<UINT32>(w), static_cast<UINT32>(h));
+        MFSetAttributeRatio(o, MF_MT_FRAME_RATE, static_cast<UINT32>(fps), 1);
+        MFSetAttributeRatio(o, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        o->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_ConstrainedBase);
+        hr = t->SetOutputType(0, o, 0);
+        *step = "SetOutputType(CB)";
+        if (SUCCEEDED(hr)) {
+            IMFMediaType* in = nullptr;
+            MFCreateMediaType(&in);
+            in->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            in->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+            in->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+            MFSetAttributeSize(in, MF_MT_FRAME_SIZE, static_cast<UINT32>(w), static_cast<UINT32>(h));
+            MFSetAttributeRatio(in, MF_MT_FRAME_RATE, static_cast<UINT32>(fps), 1);
+            hr = t->SetInputType(0, in, 0);
+            *step = "SetInputType(NV12)";
+            in->Release();
+        }
+        o->Release();
+    }
+    t->Release();
+    act->ShutdownObject();
+    return hr;
+}
+
+int MftMatrix(int w, int h, int fps) {
+    // NVIDIA çalışma zamanı yükleniyor mu: MFT ActivateObject'ten bağımsız taban kontrolü.
+    if (HMODULE nv = LoadLibraryW(L"nvEncodeAPI64.dll")) {
+        using MaxVer = int(__stdcall*)(unsigned*);
+        unsigned v = 0;
+        const auto fn = reinterpret_cast<MaxVer>(GetProcAddress(nv, "NvEncodeAPIGetMaxSupportedVersion"));
+        const int st = fn ? fn(&v) : -1;
+        printf("NVENC_RUNTIME=1 durum=%d sürüm=%u.%u\n", st, v >> 4, v & 0xF);
+        FreeLibrary(nv);
+    } else {
+        printf("NVENC_RUNTIME=0 hata=%lu\n", GetLastError());
+    }
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);  // doğrudan COM denemesi için
+    MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    IDXGIFactory1* fact = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&fact))) || !fact)
+        return 1;
+    const D3D_FEATURE_LEVEL want[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    MFT_REGISTER_TYPE_INFO inInfo = { MFMediaType_Video, MFVideoFormat_NV12 };
+    MFT_REGISTER_TYPE_INFO outInfo = { MFMediaType_Video, MFVideoFormat_H264 };
+    const UINT32 flags = MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+    IDXGIAdapter1* ad = nullptr;
+    for (UINT ai = 0; fact->EnumAdapters1(ai, &ad) != DXGI_ERROR_NOT_FOUND; ++ai) {
+        DXGI_ADAPTER_DESC1 d = {};
+        ad->GetDesc1(&d);
+        printf("KART[%u] %ls ven=%04X dev=%04X sw=%d LUID=%u:%u\n", ai, d.Description, d.VendorId,
+               d.DeviceId, (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? 1 : 0,
+               static_cast<unsigned>(d.AdapterLuid.HighPart), static_cast<unsigned>(d.AdapterLuid.LowPart));
+        if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) { ad->Release(); continue; }
+        ID3D11Device* dev = nullptr;
+        HRESULT hr = D3D11CreateDevice(ad, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                       D3D11_CREATE_DEVICE_VIDEO_SUPPORT, want, 2,
+                                       D3D11_SDK_VERSION, &dev, nullptr, nullptr);
+        if (FAILED(hr) || !dev) {
+            printf("  aygıt hr=0x%08X\n", static_cast<unsigned>(hr));
+            ad->Release();
+            continue;
+        }
+        ID3D11DeviceContext* ctx = nullptr;
+        dev->GetImmediateContext(&ctx);
+        ID3D11Multithread* mt = nullptr;
+        if (ctx && SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11Multithread),
+                                                 reinterpret_cast<void**>(&mt))) && mt) {
+            mt->SetMultithreadProtected(TRUE);
+            mt->Release();
+        }
+        if (ctx) ctx->Release();
+        for (int filtered = 1; filtered >= 0; --filtered) {
+            IMFActivate** acts = nullptr;
+            UINT32 count = 0;
+            if (filtered) {
+                IMFAttributes* ea = nullptr;
+                MFCreateAttributes(&ea, 1);
+                ea->SetBlob(MFT_ENUM_ADAPTER_LUID, reinterpret_cast<const UINT8*>(&d.AdapterLuid),
+                            sizeof(d.AdapterLuid));
+                hr = MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER, flags, &inInfo, &outInfo, ea, &acts, &count);
+                ea->Release();
+            } else {
+                hr = MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, &inInfo, &outInfo, &acts, &count);
+            }
+            printf("  %s hr=0x%08X aday=%u\n", filtered ? "MFTEnum2(LUID)" : "MFTEnumEx", static_cast<unsigned>(hr), count);
+            for (UINT32 i = 0; SUCCEEDED(hr) && i < count; ++i) {
+                WCHAR nm[128] = {}, ven[64] = {};
+                acts[i]->GetString(MFT_FRIENDLY_NAME_Attribute, nm, 128, nullptr);
+                acts[i]->GetString(MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, ven, 64, nullptr);
+                UINT32 lb = 0;
+                LUID al = {};
+                const bool hasLuid = SUCCEEDED(acts[i]->GetBlob(MFT_ENUM_ADAPTER_LUID,
+                    reinterpret_cast<UINT8*>(&al), sizeof(al), &lb));
+                UINT token = 0;
+                IMFDXGIDeviceManager* mgr = nullptr;
+                MFCreateDXGIDeviceManager(&token, &mgr);
+                mgr->ResetDevice(dev, token);
+                std::string step;
+                const HRESULT th = TryCandidate(acts[i], mgr, w, h, fps, &step);
+                mgr->Release();
+                printf("    [%u] %s ven=%s luid=%s -> %s %s hr=0x%08X\n", i, Narrow(nm).c_str(),
+                       ven[0] ? Narrow(ven).c_str() : "?",
+                       hasLuid ? (std::to_string(al.HighPart) + ":" + std::to_string(al.LowPart)).c_str() : "-",
+                       SUCCEEDED(th) ? "OK" : "FAIL", step.c_str(), static_cast<unsigned>(th));
+                acts[i]->Release();
+            }
+            if (acts) CoTaskMemFree(acts);
+        }
+        dev->Release();
+        ad->Release();
+    }
+    fact->Release();
+    MFShutdown();
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -91,6 +250,7 @@ int main(int argc, char** argv) {
     int codec = -1;                // donanım adayının sıra numarası (-1: aygıtla açılan ilk)
     std::string host;
     int port = 7602;
+    bool matrix = false;           // --mft-matrix: aday × ekran kartı açılış matrisi
     for (int i = 1; i < argc; ++i) {
         if (_stricmp(argv[i], "--fps") == 0 && i + 1 < argc) fps = atoi(argv[++i]);
         else if (_stricmp(argv[i], "--width") == 0 && i + 1 < argc) width = atoi(argv[++i]);
@@ -100,9 +260,11 @@ int main(int argc, char** argv) {
         else if (_stricmp(argv[i], "--codec") == 0 && i + 1 < argc) codec = atoi(argv[++i]);
         else if (_stricmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (_stricmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
+        else if (_stricmp(argv[i], "--mft-matrix") == 0) matrix = true;
         else if (argv[i][0] != '-') frames = atoi(argv[i]);
     }
     if (fps < 1) fps = 60;
+    if (matrix) return MftMatrix(width, height, fps);
 
     const auto hw = H264Encoder::EnumerateHardware();
     printf("HW_MFT=%zu", hw.size());
