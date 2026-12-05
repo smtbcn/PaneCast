@@ -3,6 +3,7 @@
 
 #include <cfgmgr32.h>
 #include <newdev.h>
+#include <sddl.h>
 #include <setupapi.h>
 #include <winioctl.h>
 
@@ -12,6 +13,7 @@
 #include <set>
 #include <vector>
 
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "cfgmgr32.lib")
 #pragma comment(lib, "newdev.lib")
 #pragma comment(lib, "setupapi.lib")
@@ -109,6 +111,75 @@ Target TargetSource(LUID luid, UINT32 targetId)
     return t;
 }
 
+bool SameLuid(const LUID& a, const LUID& b)
+{
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+// Windows yeni monitöre kendiliğinden kip kurmadıysa hedefin yolunu elle açar: etkin düzen olduğu
+// gibi kalır, hedef boş bir kaynakla eklenir, kipi ve konumu Windows seçer (SDC_ALLOW_CHANGES).
+// Klon denetiminden bağımsızdır. Dönüş: SetDisplayConfig sonucu ya da ERROR_NOT_FOUND.
+LONG ActivateTarget(LUID luid, UINT32 targetId)
+{
+    UINT32 np = 0, nm = 0;
+    LONG rc = GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm);
+    if (rc != ERROR_SUCCESS) return rc;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+    rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr);
+    if (rc != ERROR_SUCCESS) return rc;
+    paths.resize(np);
+    modes.resize(nm);
+
+    UINT32 na = 0, nma = 0;
+    rc = GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &na, &nma);
+    if (rc != ERROR_SUCCESS) return rc;
+    std::vector<DISPLAYCONFIG_PATH_INFO> all(na);
+    std::vector<DISPLAYCONFIG_MODE_INFO> allModes(nma);
+    rc = QueryDisplayConfig(QDC_ALL_PATHS, &na, all.data(), &nma, allModes.data(), nullptr);
+    if (rc != ERROR_SUCCESS) return rc;
+    for (UINT32 i = 0; i < na; ++i) {
+        DISPLAYCONFIG_PATH_INFO p = all[i];
+        if (p.targetInfo.id != targetId || !SameLuid(p.targetInfo.adapterId, luid) || !p.targetInfo.targetAvailable)
+            continue;
+        bool busy = false;
+        for (const auto& a : paths)
+            if (a.sourceInfo.id == p.sourceInfo.id && SameLuid(a.sourceInfo.adapterId, p.sourceInfo.adapterId))
+                busy = true;
+        if (busy) continue;
+        p.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        p.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        p.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        paths.push_back(p);
+        return SetDisplayConfig(UINT32(paths.size()), paths.data(), UINT32(modes.size()), modes.data(),
+                                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES |
+                                    SDC_SAVE_TO_DATABASE);
+    }
+    return ERROR_NOT_FOUND;
+}
+
+// Sürücü günlüğü klasörü (PANECAST_DRIVER_LOG_DIR). UMDF ana süreci LocalService olarak koşar;
+// klasör LocalService ve Users için değiştirme, SYSTEM/Administrators için tam izinle kurulur.
+DWORD PrepareDriverLogDir()
+{
+    wchar_t dir[MAX_PATH] = {};
+    if (!ExpandEnvironmentStringsW(PANECAST_DRIVER_LOG_DIR, dir, MAX_PATH)) return GetLastError();
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;LS)(A;OICI;0x1301bf;;;BU)", SDDL_REVISION_1, &sd,
+            nullptr))
+        return GetLastError();
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
+    DWORD err = ERROR_SUCCESS;
+    if (!CreateDirectoryW(dir, &sa)) {
+        err = GetLastError();
+        if (err == ERROR_ALREADY_EXISTS)
+            err = SetFileSecurityW(dir, DACL_SECURITY_INFORMATION, sd) ? ERROR_SUCCESS : GetLastError();
+    }
+    LocalFree(sd);
+    return err;
+}
+
 BOOL CALLBACK CollectMonitor(HMONITOR m, HDC, LPRECT, LPARAM param)
 {
     MONITORINFOEXW info = {};
@@ -169,6 +240,8 @@ DWORD VirtualDisplay::InstallDevice(const std::wstring& infPath, bool* rebootReq
         SetupDiDestroyDeviceInfoList(set);
         if (err != ERROR_SUCCESS) return err;
     }
+    // Günlük klasörü sürücü başlamadan hazır olmalı; olmazsa sürücü kendi geçici klasörüne yazar.
+    PrepareDriverLogDir();
     BOOL reboot = FALSE;
     if (!UpdateDriverForPlugAndPlayDevicesW(nullptr, kHardwareId, inf, INSTALLFLAG_FORCE, &reboot))
         return GetLastError();
@@ -224,7 +297,11 @@ bool VirtualDisplay::TurnOn(DWORD timeoutMs)
     on_ = true;
 
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    // Windows'a yeni monitörü kendisi bağlaması için 1 sn tanınır; sonra yol bir kez elle açılır.
+    const ULONGLONG activateAt = GetTickCount64() + 1000;
     bool extended = false;
+    bool activated = false;
+    LONG activateRc = ERROR_SUCCESS;
     do {
         PaneCastDisplayStatus st = {};
         if (Send(IOCTL_PANECAST_STATUS, &st, sizeof(st)) && st.MonitorOn) {
@@ -253,11 +330,17 @@ bool VirtualDisplay::TurnOn(DWORD timeoutMs)
                     gdiName_ = fresh[0].second;
                     return true;
                 }
+                // Hedef hiçbir etkin yolda yok: monitör geldi ama masaüstüne bağlanmadı.
+                if (!activated && GetTickCount64() >= activateAt) {
+                    activated = true;
+                    activateRc = ActivateTarget(st.OsAdapterLuid, st.OsTargetId);
+                }
             }
         }
         Sleep(kPollMs);
     } while (GetTickCount64() < deadline);
-    err_ = cloned_ ? ERROR_INVALID_STATE : ERROR_TIMEOUT;   // klon düzen genişletilemedi
+    // klon düzen genişletilemedi / elle açma reddedildi (SetDisplayConfig kodu) / zaman aşımı
+    err_ = cloned_ ? ERROR_INVALID_STATE : (activateRc != ERROR_SUCCESS ? DWORD(activateRc) : ERROR_TIMEOUT);
     return false;
 }
 

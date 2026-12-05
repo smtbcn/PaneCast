@@ -14,6 +14,10 @@ DEFINE_GUID(GUID_DEVINTERFACE_PANECAST_DISPLAY,
 
 #define PANECAST_STATUS_VERSION 1
 
+// Driver diagnostics log folder (environment-expanded). The driver host runs as LocalService, so
+// `winCore install-display` creates this folder with write access for it.
+#define PANECAST_DRIVER_LOG_DIR L"%ProgramData%\\PaneCast"
+
 typedef struct PaneCastDisplayStatus {
     UINT32 Version;
     UINT32 AdapterReady;

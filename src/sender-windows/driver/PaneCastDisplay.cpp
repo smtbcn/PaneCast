@@ -12,6 +12,8 @@
 #include <iddcx.h>
 #include <dxgi1_5.h>
 #include <d3d11.h>
+#include <cstdarg>
+#include <cstdio>
 #include <new>
 
 #include <initguid.h>
@@ -28,6 +30,51 @@ constexpr UINT kModeCount = sizeof(kModes) / sizeof(kModes[0]);
 constexpr GUID kContainerId = { 0xb3e07c21, 0x58a4, 0x4d7b, { 0x8f, 0x16, 0x0c, 0x9d, 0x2e, 0x4a, 0x7f, 0x35 } };
 
 BYTE g_edid[128];
+
+// Diagnostics: one line per callback with its status. The UMDF host runs as LocalService;
+// `winCore install-display` creates the folder writable for it. Falls back to the host's temp folder.
+SRWLOCK g_logLock = SRWLOCK_INIT;
+
+void Log(const char* fmt, ...)
+{
+    char line[512];
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    int n = snprintf(line, sizeof(line), "%02u:%02u:%02u.%03u [%lu] ", t.wHour, t.wMinute, t.wSecond,
+                     t.wMilliseconds, GetCurrentThreadId());
+    if (n < 0) return;
+    va_list ap;
+    va_start(ap, fmt);
+    const int room = int(sizeof(line)) - n - 2;
+    int m = vsnprintf(line + n, size_t(room), fmt, ap);
+    va_end(ap);
+    if (m < 0) return;
+    n += m < room ? m : room - 1;
+    line[n++] = '\r';
+    line[n++] = '\n';
+    OutputDebugStringA(line);
+
+    AcquireSRWLockExclusive(&g_logLock);
+    wchar_t path[MAX_PATH];
+    HANDLE f = INVALID_HANDLE_VALUE;
+    if (ExpandEnvironmentStringsW(PANECAST_DRIVER_LOG_DIR L"\\driver.log", path, MAX_PATH))
+        f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) {
+        DWORD len = GetTempPathW(MAX_PATH - 32, path);
+        if (len && len < MAX_PATH - 32) {
+            wcscat_s(path, L"PaneCastDisplay.log");
+            f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+        }
+    }
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD wrote = 0;
+        WriteFile(f, line, DWORD(n), &wrote, nullptr);
+        CloseHandle(f);
+    }
+    ReleaseSRWLockExclusive(&g_logLock);
+}
 
 void PutTiming(BYTE* d, UINT clk10k, UINT ha, UINT hb, UINT va, UINT vb,
                UINT hfp, UINT hs, UINT vfp, UINT vs, UINT wmm, UINT hmm, BYTE flags)
@@ -157,6 +204,7 @@ DWORD WINAPI DrainLoop(void* param)
         hr = IddCxSwapChainFinishedProcessingFrame(r->chain);
         if (WaitForSingleObject(r->stop, 0) == WAIT_OBJECT_0) break;
     }
+    Log("DrainLoop exit hr=0x%08lX", hr);
     // Deleting the swap-chain tells the OS to hand out a new one if the monitor is still there.
     WdfObjectDelete(reinterpret_cast<WDFOBJECT>(r->chain));
     r->chain = nullptr;
@@ -217,9 +265,12 @@ NTSTATUS MonitorOn(Display* d)
         in.pMonitorInfo = &info;
         IDARG_OUT_MONITORCREATE out = {};
         st = IddCxMonitorCreate(d->adapter, &in, &out);
+        Log("IddCxMonitorCreate st=0x%08lX", st);
         if (NT_SUCCESS(st)) {
             IDARG_OUT_MONITORARRIVAL arrival = {};
             st = IddCxMonitorArrival(out.MonitorObject, &arrival);
+            Log("IddCxMonitorArrival st=0x%08lX luid=%08lX:%08lX target=%u", st, arrival.OsAdapterLuid.HighPart,
+                arrival.OsAdapterLuid.LowPart, arrival.OsTargetId);
             if (NT_SUCCESS(st)) {
                 d->monitor = out.MonitorObject;
                 d->osLuid = arrival.OsAdapterLuid;
@@ -230,6 +281,7 @@ NTSTATUS MonitorOn(Display* d)
         }
     }
     ReleaseSRWLockExclusive(&d->lock);
+    Log("MonitorOn st=0x%08lX", st);
     return st;
 }
 
@@ -239,6 +291,7 @@ NTSTATUS MonitorOff(Display* d)
     AcquireSRWLockExclusive(&d->lock);
     if (d->monitor) {
         st = IddCxMonitorDeparture(d->monitor);
+        Log("IddCxMonitorDeparture st=0x%08lX", st);
         d->monitor = nullptr;
         d->osLuid = {};
         d->osTarget = 0;
@@ -288,11 +341,18 @@ NTSTATUS NTAPI EvtAdapterInitFinished(IDDCX_ADAPTER, const IDARG_IN_ADAPTER_INIT
     AcquireSRWLockExclusive(&g_display->lock);
     g_display->adapterReady = NT_SUCCESS(in->AdapterInitStatus);
     ReleaseSRWLockExclusive(&g_display->lock);
+    Log("AdapterInitFinished status=0x%08lX", in->AdapterInitStatus);
     return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI EvtAdapterCommitModes(IDDCX_ADAPTER, const IDARG_IN_COMMITMODES*)
+NTSTATUS NTAPI EvtAdapterCommitModes(IDDCX_ADAPTER, const IDARG_IN_COMMITMODES* in)
 {
+    Log("CommitModes paths=%u", in->PathCount);
+    for (UINT i = 0; i < in->PathCount; ++i) {
+        const DISPLAYCONFIG_VIDEO_SIGNAL_INFO& s = in->pPaths[i].TargetVideoSignalInfo;
+        Log("  path %u flags=0x%X %ldx%ld vsync=%u/%u", i, UINT(in->pPaths[i].Flags), s.activeSize.cx,
+            s.activeSize.cy, s.vSyncFreq.Numerator, s.vSyncFreq.Denominator);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -302,6 +362,8 @@ NTSTATUS NTAPI EvtParseMonitorDescription(const IDARG_IN_PARSEMONITORDESCRIPTION
     // The only description we ever pass in is our own EDID, so the mode list is known.
     out->MonitorModeBufferOutputCount = kModeCount;
     out->PreferredMonitorModeIdx = 0;
+    Log("ParseMonitorDescription type=%d size=%u buffer=%u", int(in->MonitorDescription.Type),
+        in->MonitorDescription.DataSize, in->MonitorModeBufferInputCount);
     if (in->MonitorModeBufferInputCount == 0) return STATUS_SUCCESS;
     if (in->MonitorModeBufferInputCount < kModeCount) return STATUS_BUFFER_TOO_SMALL;
     for (UINT i = 0; i < kModeCount; ++i) {
@@ -314,17 +376,31 @@ NTSTATUS NTAPI EvtParseMonitorDescription(const IDARG_IN_PARSEMONITORDESCRIPTION
     return STATUS_SUCCESS;
 }
 
-NTSTATUS NTAPI EvtGetDefaultDescriptionModes(IDDCX_MONITOR, const IDARG_IN_GETDEFAULTDESCRIPTIONMODES*,
-                                             IDARG_OUT_GETDEFAULTDESCRIPTIONMODES*)
+NTSTATUS NTAPI EvtGetDefaultDescriptionModes(IDDCX_MONITOR, const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* in,
+                                             IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* out)
 {
-    // Only called for monitors without a description; ours always has an EDID.
-    return STATUS_NOT_IMPLEMENTED;
+    // Only called for monitors without a description; ours always has an EDID. Answered anyway so
+    // the OS never ends up with an empty monitor mode list.
+    Log("GetDefaultDescriptionModes buffer=%u", in->DefaultMonitorModeBufferInputCount);
+    out->DefaultMonitorModeBufferOutputCount = kModeCount;
+    out->PreferredMonitorModeIdx = 0;
+    if (in->DefaultMonitorModeBufferInputCount == 0) return STATUS_SUCCESS;
+    if (in->DefaultMonitorModeBufferInputCount < kModeCount) return STATUS_BUFFER_TOO_SMALL;
+    for (UINT i = 0; i < kModeCount; ++i) {
+        IDDCX_MONITOR_MODE& m = in->pDefaultMonitorModes[i];
+        m = {};
+        m.Size = sizeof(m);
+        m.Origin = IDDCX_MONITOR_MODE_ORIGIN_DRIVER;
+        m.MonitorVideoSignalInfo = Signal(kModes[i], 0);
+    }
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS NTAPI EvtQueryTargetModes(IDDCX_MONITOR, const IDARG_IN_QUERYTARGETMODES* in,
                                    IDARG_OUT_QUERYTARGETMODES* out)
 {
     out->TargetModeBufferOutputCount = kModeCount;
+    Log("QueryTargetModes buffer=%u", in->TargetModeBufferInputCount);
     if (in->TargetModeBufferInputCount == 0) return STATUS_SUCCESS;
     if (in->TargetModeBufferInputCount < kModeCount) return STATUS_BUFFER_TOO_SMALL;
     for (UINT i = 0; i < kModeCount; ++i) {
@@ -332,7 +408,8 @@ NTSTATUS NTAPI EvtQueryTargetModes(IDDCX_MONITOR, const IDARG_IN_QUERYTARGETMODE
         m = {};
         m.Size = sizeof(m);
         m.TargetVideoSignalInfo.targetVideoSignalInfo = Signal(kModes[i], 1);
-        m.RequiredBandwidth = UINT64(kModes[i].w) * kModes[i].h * kModes[i].hz;
+        // RequiredBandwidth stays 0: the OS never picks modes whose sum exceeds
+        // IDDCX_ADAPTER_CAPS.MaxDisplayPipelineRate, and that is 0 (no pipeline limit).
     }
     return STATUS_SUCCESS;
 }
@@ -340,6 +417,7 @@ NTSTATUS NTAPI EvtQueryTargetModes(IDDCX_MONITOR, const IDARG_IN_QUERYTARGETMODE
 NTSTATUS NTAPI EvtAssignSwapChain(IDDCX_MONITOR, const IDARG_IN_SETSWAPCHAIN* in)
 {
     Display* d = g_display;
+    Log("AssignSwapChain render=%08lX:%08lX", in->RenderAdapterLuid.HighPart, in->RenderAdapterLuid.LowPart);
     StopDrain(d);
     Drain* r = new (std::nothrow) Drain();
     if (r) r->device = CreateDeviceOn(in->RenderAdapterLuid);
@@ -356,6 +434,7 @@ NTSTATUS NTAPI EvtAssignSwapChain(IDDCX_MONITOR, const IDARG_IN_SETSWAPCHAIN* in
             if (r->device) r->device->Release();
             delete r;
         }
+        Log("AssignSwapChain: no D3D device, swap-chain returned");
         WdfObjectDelete(reinterpret_cast<WDFOBJECT>(in->hSwapChain));
         return STATUS_SUCCESS;
     }
@@ -367,6 +446,7 @@ NTSTATUS NTAPI EvtAssignSwapChain(IDDCX_MONITOR, const IDARG_IN_SETSWAPCHAIN* in
 
 NTSTATUS NTAPI EvtUnassignSwapChain(IDDCX_MONITOR)
 {
+    Log("UnassignSwapChain");
     StopDrain(g_display);
     return STATUS_SUCCESS;
 }
@@ -402,6 +482,7 @@ NTSTATUS EvtD0Entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE)
     in.ObjectAttributes = &attr;
     IDARG_OUT_ADAPTER_INIT out = {};
     NTSTATUS st = IddCxAdapterInitAsync(&in, &out);
+    Log("IddCxAdapterInitAsync st=0x%08lX", st);
     if (NT_SUCCESS(st)) {
         AcquireSRWLockExclusive(&d->lock);
         d->adapter = out.AdapterObject;
@@ -438,6 +519,7 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER, PWDFDEVICE_INIT init)
     cfg.EvtIddCxMonitorAssignSwapChain = EvtAssignSwapChain;
     cfg.EvtIddCxMonitorUnassignSwapChain = EvtUnassignSwapChain;
     NTSTATUS st = IddCxDeviceInitConfig(init, &cfg);
+    Log("DeviceAdd IddCxDeviceInitConfig st=0x%08lX", st);
     if (!NT_SUCCESS(st)) return st;
 
     g_display = new (std::nothrow) Display();
@@ -455,7 +537,9 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER, PWDFDEVICE_INIT init)
     }
     st = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_PANECAST_DISPLAY, nullptr);
     if (!NT_SUCCESS(st)) return st;
-    return IddCxDeviceInitialize(device);
+    st = IddCxDeviceInitialize(device);
+    Log("DeviceAdd IddCxDeviceInitialize st=0x%08lX", st);
+    return st;
 }
 
 } // namespace
@@ -463,6 +547,7 @@ NTSTATUS EvtDeviceAdd(WDFDRIVER, PWDFDEVICE_INIT init)
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT driverObject, PUNICODE_STRING registryPath)
 {
     BuildEdid();
+    Log("DriverEntry");
     WDF_DRIVER_CONFIG cfg;
     WDF_DRIVER_CONFIG_INIT(&cfg, EvtDeviceAdd);
     return WdfDriverCreate(driverObject, registryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);

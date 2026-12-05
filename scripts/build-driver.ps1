@@ -61,10 +61,13 @@ $cmd = "call `"$vcvars`" >nul && set `"INCLUDE=!VCToolsInstallDir!include;$($inc
 cmd.exe /v:on /c $cmd
 if ($LASTEXITCODE -ne 0) { Write-Error "Derleme basarisiz"; exit 2 }
 
-# INF: stamp version into the output copy; the repo copy stays as is.
+# INF: stamp version into the output copy; the repo copy stays as is. The fourth DriverVer field
+# is a build number (two-second ticks since midnight, fits 16 bits) so a rebuild on the same day
+# with the same VERSION still ranks newer and `pnputil /add-driver /install` takes it.
 $inf = Join-Path $OutDir "PaneCastDisplay.inf"
 Copy-Item (Join-Path $DrvSrc "PaneCastDisplay.inf") $inf -Force
-& "$Wdk\bin\$KitVer\x64\stampinf.exe" -f $inf -a amd64 -d * -v "$Version.0"
+$build = [int][math]::Floor((Get-Date).TimeOfDay.TotalSeconds / 2)
+& "$Wdk\bin\$KitVer\x64\stampinf.exe" -f $inf -a amd64 -d * -v "$Version.$build"
 if ($LASTEXITCODE -ne 0) { Write-Error "stampinf basarisiz"; exit 3 }
 
 # Test certificate in the current user's store (no admin).
