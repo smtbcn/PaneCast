@@ -354,7 +354,8 @@ struct H264Encoder::Impl {
     int accepted = 0;               // ProcessInput'i GERÇEKTEN geçen kare (fed ≠ accepted)
     int produced = 0;
     int needCredits = 0;              // METransformNeedInput biriktirir; Encode bunu tüketir
-    std::vector<IMFSample*> pending;  // kredisi gelene dek bekleyen örnekler (havuz sınırlar)
+    std::vector<IMFSample*> pending;  // kredisi gelene dek bekleyen örnek (en çok 1, sıra korunur)
+    bool pumping = false;             // PumpPending kuyruktan aldığı örneği o anda veriyor
     std::atomic<int> evNeed { 0 };
     std::atomic<int> evHave { 0 };
     int outLogged = 0;
@@ -424,11 +425,15 @@ struct H264Encoder::Impl {
     void PumpPending() {
         while (running.load()) {
             IMFSample* s = nullptr;
+            int needAtPop = 0;
             {
                 std::lock_guard<std::recursive_mutex> lk(mu);
-                if (pending.empty()) return;
+                // Tek pompalayıcı: kare sırası korunur, iki iş parçacığı aynı anda girdi vermez.
+                if (pending.empty() || pumping) return;
                 s = pending.front();
                 pending.erase(pending.begin());
+                pumping = true;
+                needAtPop = evNeed.load();
             }
             const HRESULT hr = mft->ProcessInput(0, s, 0);
             if (log) {
@@ -440,11 +445,16 @@ struct H264Encoder::Impl {
             if (hr == MF_E_NOTACCEPTING) {
                 std::lock_guard<std::recursive_mutex> lk(mu);
                 pending.insert(pending.begin(), s);      // örnek kuyrukta kalır
+                pumping = false;
                 cv.notify_all();
+                // ProcessInput sürerken NeedInput geldiyse geri çağrı pompalayamadı (pumping):
+                // kredi şimdi var, bir kez daha dene. Gelmediyse sonraki NeedInput pompalar.
+                if (evNeed.load() != needAtPop) continue;
                 return;
             }
             {
                 std::lock_guard<std::recursive_mutex> lk(mu);
+                pumping = false;
                 if (FAILED(hr)) {
                     --fed;                               // slot boş kaldı
                 } else {
@@ -756,6 +766,7 @@ public:
                 ++impl->needCredits;
             }
             impl->cv.notify_all();
+            impl->PumpPending();   // Encode krediyi beklemeden kuyruğa koyduysa şimdi verilir
         } else if (mt == METransformHaveOutput) {
             // Tam BİR ProcessOutput: mftAsyncProbe'un sözleşmesi bu. Olay başına döngüyle
             // (64'e dek) tekrar aramak E_UNEXPECTED üretiyor ve async sarmalayıcının durum
@@ -1128,17 +1139,23 @@ bool H264Encoder::Encode(ID3D11Texture2D* bgra, int bgraWidth, int bgraHeight, i
         if (err) *err = "kodlayıcı kapalı";
         return false;
     }
+    // Kredi yokken kare beklemeden 1 derinlikli kuyruğa girer, NeedInput gelince geri çağrı
+    // verir. Önceden burada 35 ms'ye dek kredi bekleniyordu: tek karede geç kalan NeedInput
+    // pace döngüsünü durdurup tik sıfırlatıyordu (encMax 40-50 ms, üretim 58 fps).
+    // Yalnız kuyrukta hâlâ kare varsa beklenir (ardışık iki kare verilemiyor = gerçekten meşgul).
     int slot = 0;
+    bool direct = false;
     {
         std::unique_lock<std::recursive_mutex> lk(impl_->mu);
         if (!impl_->cv.wait_for(lk, std::chrono::milliseconds(35), [&] {
-                return impl_->needCredits > 0 || !impl_->running.load();
+                return (impl_->pending.empty() && !impl_->pumping) || !impl_->running.load();
             })) {
             if (err) *err = "kodlayıcı meşgul (kredi yok)";
             return false;
         }
         if (!impl_->running.load()) return false;
-        --impl_->needCredits;
+        direct = impl_->needCredits > 0;
+        if (direct) --impl_->needCredits;
         slot = impl_->fed % Impl::kPool;
         ++impl_->fed;
         impl_->fedAt[frameIndex] = NowQpc();
@@ -1149,7 +1166,7 @@ bool H264Encoder::Encode(ID3D11Texture2D* bgra, int bgraWidth, int bgraHeight, i
             std::lock_guard<std::recursive_mutex> lk(impl_->mu);
             impl_->fedAt.erase(frameIndex);
             --impl_->fed;
-            ++impl_->needCredits;
+            if (direct) ++impl_->needCredits;
         }
         if (err) *err = HrOf("VideoProcessorBlt", hr);
         return false;
@@ -1162,7 +1179,7 @@ bool H264Encoder::Encode(ID3D11Texture2D* bgra, int bgraWidth, int bgraHeight, i
             std::lock_guard<std::recursive_mutex> lk(impl_->mu);
             impl_->fedAt.erase(frameIndex);
             --impl_->fed;
-            ++impl_->needCredits;
+            if (direct) ++impl_->needCredits;
         }
         if (err) *err = HrOf("DXGI yüzey örneği", h);
         return false;
@@ -1175,7 +1192,7 @@ bool H264Encoder::Encode(ID3D11Texture2D* bgra, int bgraWidth, int bgraHeight, i
             std::lock_guard<std::recursive_mutex> lk(impl_->mu);
             impl_->fedAt.erase(frameIndex);
             --impl_->fed;
-            ++impl_->needCredits;
+            if (direct) ++impl_->needCredits;
         }
         if (err) *err = HrOf("örnek oluşturulamadı", h);
         return false;
@@ -1185,18 +1202,27 @@ bool H264Encoder::Encode(ID3D11Texture2D* bgra, int bgraWidth, int bgraHeight, i
     s->SetSampleTime(static_cast<LONGLONG>(frameIndex) * impl_->frameTick);
     s->SetSampleDuration(impl_->frameTick);
 
-    const HRESULT hIn = impl_->mft->ProcessInput(0, s, 0);
+    const HRESULT hIn = direct ? impl_->mft->ProcessInput(0, s, 0) : MF_E_NOTACCEPTING;
+    if (hIn == MF_E_NOTACCEPTING) {
+        // Kuyruğa: sahiplik pending'e geçer. Kilit bırakıldıktan sonra gelen NeedInput'un
+        // geri çağrısı kuyruğu boş görmüş olabilir → kredi varsa burada hemen pompalanır.
+        bool tryNow = false;
+        {
+            std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+            if (direct) impl_->needCredits = 0;   // kredi bayattı: MFT girdi istemiyor
+            impl_->pending.push_back(s);
+            tryNow = impl_->needCredits > 0;
+        }
+        if (tryNow) impl_->PumpPending();
+        return true;
+    }
     s->Release();
     if (FAILED(hIn)) {
         {
             std::lock_guard<std::recursive_mutex> lk(impl_->mu);
             impl_->fedAt.erase(frameIndex);
             --impl_->fed;
-            if (hIn == MF_E_NOTACCEPTING) {
-                impl_->needCredits = 0;
-            } else {
-                ++impl_->needCredits;
-            }
+            ++impl_->needCredits;
         }
         if (err) *err = HrOf("ProcessInput", hIn);
         return false;

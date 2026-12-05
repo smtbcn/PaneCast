@@ -70,8 +70,10 @@ public:
     /// `snapshot().lastError`'da). `muteLocal`: ses yalnız TV'de (Mac'in `muteLocally`
     /// karşılığı). Windows oturumu susturunca yakalama da susar; bu yüzden oturum düzeyi -100 dB'e
     /// kısılır ve yakalama aynı oranda geri büyütülür (AppAudioTap.cpp kDuck). Yayın bitince düzey
-    /// geri gelir.
-    bool Start(DWORD rootPid, PcmFn onPcm, LogFn log, std::string* err, bool muteLocal);
+    /// geri gelir. `excludeRoot`: yakalanan küme rootPid ağacının DIŞIDIR (EXCLUDE kipi; ekran
+    /// yayınında rootPid = bizim süreç → bütün uygulamalar bizim hariç); kısma da o kümeye uygulanır.
+    bool Start(DWORD rootPid, PcmFn onPcm, LogFn log, std::string* err, bool muteLocal,
+               bool excludeRoot = false);
 
     /// Çöken/öldürülen bir koşumun kısık bıraktığı oturum düzeylerini geri kurar; eski
     /// sürümlerin hedef ağaçta bıraktığı susturmayı da kaldırır. rootPid 0 → bütün oturumlar.
@@ -109,6 +111,7 @@ private:
 
     DWORD rootPid_ = 0;
     bool muteLocal_ = false;
+    bool exclude_ = false;
     PcmFn onPcm_;
     LogFn log_;
     std::atomic<bool> stop_ { false };

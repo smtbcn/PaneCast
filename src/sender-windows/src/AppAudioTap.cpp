@@ -186,6 +186,9 @@ struct Shared {
     std::atomic<double> lastChange { 0.0 };  // son kısma/düzeltme anı
     std::mutex treeMu;
     std::unordered_set<DWORD> tree;          // son bilinen süreç ağacı
+    /// true → yakalanan küme ağacın DIŞI (EXCLUDE kipi: ekran yayınında bizim süreç dışındaki
+    /// bütün uygulamalar); false → ağacın kendisi (pencere yayını).
+    bool exclude = false;
 
     ~Shared() {
         if (wake) CloseHandle(wake);
@@ -201,9 +204,10 @@ struct Shared {
         double cur = hold.load();
         while (cur < until && !hold.compare_exchange_weak(cur, until)) {}
     }
-    bool InTree(DWORD pid) {
+    /// Oturumun sesi yakalamaya giriyor mu (kısılacak küme).
+    bool Captured(DWORD pid) {
         std::lock_guard<std::mutex> lk(treeMu);
-        return tree.count(pid) != 0;
+        return (tree.count(pid) != 0) != exclude;
     }
 };
 
@@ -277,7 +281,7 @@ public:
             if (SUCCEEDED(created->QueryInterface(__uuidof(IAudioSessionControl2),
                                                   reinterpret_cast<void**>(&c2))) && c2) {
                 DWORD pid = 0;
-                if (SUCCEEDED(c2->GetProcessId(&pid))) hold = sh_->InTree(pid);
+                if (SUCCEEDED(c2->GetProcessId(&pid))) hold = sh_->Captured(pid);
                 c2->Release();
             }
         }
@@ -483,14 +487,16 @@ int UnduckAll(const std::vector<Endpoint>& eps, const std::unordered_set<DWORD>*
 /// Oturum GUID'iyle açılan LOOPBACK bunu YAPMAZ: o parametre yalnız yakalama akışımızın
 /// katılacağı oturumu seçer, yakalanan şey uç noktanın bütün karışımıdır (ölçüldü: hedef dışı
 /// 1 kHz ton da geliyordu). Başarısızlıkta çıkışlar null kalır.
-HRESULT OpenCapture(DWORD pid, HANDLE ready, IAudioClient** outClient,
+HRESULT OpenCapture(DWORD pid, bool exclude, HANDLE ready, IAudioClient** outClient,
                     IAudioCaptureClient** outCap) {
     *outClient = nullptr;
     *outCap = nullptr;
     AUDIOCLIENT_ACTIVATION_PARAMS ap {};
     ap.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
     ap.ProcessLoopbackParams.TargetProcessId = pid;
-    ap.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+    ap.ProcessLoopbackParams.ProcessLoopbackMode =
+        exclude ? PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                : PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
     PROPVARIANT pv {};
     pv.vt = VT_BLOB;
     pv.blob.cbSize = sizeof(ap);
@@ -730,17 +736,19 @@ private:
             sh_->tree = tree;
         }
         treePids_ = static_cast<int>(tree.size());
-        // Hedef ağaç dışında kısık görünen oturum (çöken önceki koşum, ağaçtan çıkan süreç)
+        const bool exclude = sh_->exclude;
+        auto captured = [&](DWORD pid) { return (tree.count(pid) > 0) != exclude; };
+        // Yakalanan küme dışında kısık görünen oturum (çöken önceki koşum, ağaçtan çıkan süreç)
         // kullanıcının uygulamasıdır: açılır.
         const int freed = UnduckAll(eps_, nullptr, [&](const SessionRef& s) {
-            return !s.systemSounds && tree.count(s.pid) > 0;
+            return !s.systemSounds && captured(s.pid);
         });
         if (freed > 0)
             Note("ses: kısık kalmış " + std::to_string(freed) + " oturum geri açıldı");
         for (Tracked& t : tracked_) t.seen = false;
         sessions_ = 0;
         ForEachSession(eps_, [&](const SessionRef& s) {
-            if (s.systemSounds || tree.count(s.pid) == 0) return;
+            if (s.systemSounds || !captured(s.pid)) return;
             ++sessions_;
             for (Tracked& t : tracked_) {
                 if (t.key == s.instance) {
@@ -991,7 +999,7 @@ void AppAudioTap::SignalInit(int state) {
 }
 
 bool AppAudioTap::Start(DWORD rootPid, PcmFn onPcm, LogFn log, std::string* err,
-                          bool muteLocal) {
+                          bool muteLocal, bool excludeRoot) {
     std::lock_guard<std::mutex> lifeLk(lifeMu_);
     if (worker_.joinable()) {
         if (err) *err = "yakalayıcı zaten koşuyor";
@@ -1003,6 +1011,7 @@ bool AppAudioTap::Start(DWORD rootPid, PcmFn onPcm, LogFn log, std::string* err,
     }
     rootPid_ = rootPid;
     muteLocal_ = muteLocal;
+    exclude_ = excludeRoot;
     onPcm_ = std::move(onPcm);
     log_ = std::move(log);
     stop_.store(false);
@@ -1057,10 +1066,11 @@ void AppAudioTap::Loop() {
 
     Shared* sh = new Shared();
     sh->ducking.store(muteLocal_);
+    sh->exclude = exclude_;
     IAudioClient* client = nullptr;
     IAudioCaptureClient* cap = nullptr;
     HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    const HRESULT oh = OpenCapture(rootPid_, ready, &client, &cap);
+    const HRESULT oh = OpenCapture(rootPid_, exclude_, ready, &client, &cap);
     if (FAILED(oh)) {
         // Process loopback bu Windows sürümünde açılamadı (desteklenen asgari sürüm ölçülmedi).
         // Sistem karışımına düşülmez: TV'ye bildirimler ve başka uygulamalar giderdi.
@@ -1127,7 +1137,7 @@ void AppAudioTap::Loop() {
         sh->Release();
     };
     const auto openCapture = [&]() -> HRESULT {
-        HRESULT hr = OpenCapture(rootPid_, ready, &client, &cap);
+        HRESULT hr = OpenCapture(rootPid_, exclude_, ready, &client, &cap);
         if (SUCCEEDED(hr)) {
             hr = client->Start();
             if (FAILED(hr)) closeCapture();
@@ -1144,7 +1154,8 @@ void AppAudioTap::Loop() {
     }
     SignalInit(1);
     note(std::string("ses: uygulama sesi yakalanıyor (process loopback, pid=") +
-         std::to_string(rootPid_) + " ağacı, 48 kHz float)" +
+         std::to_string(rootPid_) + (exclude_ ? " ağacı HARİÇ bütün uygulamalar" : " ağacı") +
+         ", 48 kHz float)" +
          (muteLocal_ ? " · bu bilgisayarda kısılacak" : " · yerel susturma kapalı"));
 
     double tripWindow = 0.0;

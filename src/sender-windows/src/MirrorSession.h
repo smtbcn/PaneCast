@@ -45,6 +45,10 @@ struct MirrorSettings {
     /// Pencere yayınında hedef pencerenin sürecinin (ve çocuklarının) sesi yakalanır — ADR-007.
     /// Süreç AppAudioTap::TargetPid ile seçilir; Explorer penceresinde ses kapalı kalır.
     bool audio = false;
+    /// Ekran (monitör) yayınında ses kaynağı: bizim süreç ağacımız dışındaki bütün uygulamalar
+    /// (process loopback EXCLUDE). Mac TV ekranı modunda o ekrandaki uygulamaların sesini taşır;
+    /// Windows'ta ses uç noktası ekran bazlı olmadığından karşılığı budur. `audio` ile birlikte.
+    bool audioAllButSelf = false;
     /// Ses yalnız TV'den gelir (Mac `muteLocally` karşılığı). Windows'ta oturum susturması
     /// yakalamayı da susturur (ölçüldü 05.12.2026: TV'ye -240 dBFS); bu yüzden oturum
     /// kısılır ve yakalama aynı oranda büyütülür (AppAudioTap kDuck). Süreç öldürülürse kısık

@@ -2061,7 +2061,10 @@ MirrorSettings CastSettings(bool tvMode, HWND target, HMONITOR monitor, int prof
     m.hmon = tvMode ? ResolveMonitor(monitor, g_hwnd) : nullptr;
     m.synthetic = g_synthetic;
     m.codecCandidate = g_codec;
-    m.audio = m.hwnd != nullptr;   // ADR-007: yalnız bu pencerenin sürecinin (ve çocuklarının) sesi
+    // ADR-007: pencere yayınında yalnız bu pencerenin sürecinin (ve çocuklarının) sesi; ekran
+    // yayınında bizim süreç dışındaki bütün uygulamaların sesi (Mac: o ekrandaki uygulamalar).
+    m.audio = m.hwnd != nullptr || m.hmon != nullptr;
+    m.audioAllButSelf = m.hwnd == nullptr;
     m.muteLocalAudio = g_muteLocal;
     m.fps = kProfileFps[profile];
     m.bitrate = kProfileBps[profile];

@@ -186,9 +186,10 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
     // Açılamazsa hata sessiz geçilmez: günlüğe yazılır, arayüz audioProblem() ile uyarır.
     audioPid_ = 0;
     audioProblem_.store(static_cast<int>(AppAudioTap::Problem::None));
-    if (settings_.audio && settings_.hwnd != nullptr) {
+    const bool allButSelf = settings_.audioAllButSelf && settings_.hwnd == nullptr;
+    if (settings_.audio && (settings_.hwnd != nullptr || allButSelf)) {
         std::string why;
-        audioPid_ = AppAudioTap::TargetPid(settings_.hwnd, &why);
+        audioPid_ = allButSelf ? GetCurrentProcessId() : AppAudioTap::TargetPid(settings_.hwnd, &why);
         if (audioPid_ == 0) {
             audioProblem_.store(static_cast<int>(AppAudioTap::Problem::Shell));
             if (settings_.onLog) settings_.onLog("ses kapalı: " + why);
@@ -226,7 +227,8 @@ bool MirrorSession::StartAudio(DWORD pid, std::string* err) {
             audioSender_->SendPcm(pcm, frames, hostSeconds);
             audioPackets_.store(audioSender_->packetsSent());
         },
-        settings_.onLog, err, settings_.muteLocalAudio);
+        settings_.onLog, err, settings_.muteLocalAudio,
+        settings_.audioAllButSelf && settings_.hwnd == nullptr);
     audioOn_.store(ok);
     return ok;
 }
