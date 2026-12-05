@@ -58,7 +58,12 @@ EXEMPT = {"scripts/privacy-patterns.local.txt", "scripts/signing.local.sh",
           "scripts/signing.local.sh.example", "receiver/local.properties"}
 
 # Bildirim/e-posta adresi gibi görünen ama kamuya açık olması sorun olmayan değerler.
-ALLOW_VALUES = {"noreply@github.com", "opensource@example.com"}
+ALLOW_VALUES = {"noreply@github.com", "opensource@example.com",
+                # Sanal ekran sürücüsünün sabit GUID'leri: Windows Display sınıfı (kamuya açık)
+                # ve bizim arabirim/kap kimliklerimiz. Kişi ya da cihaz kimliği değil.
+                "4D36E968-E325-11CE-BFC1-08002BE10318", "08002BE10318",
+                "6C1A9E4B-3D52-4F8A-9B7E-2A41C0D5E813", "2A41C0D5E813",
+                "B3E07C21-58A4-4D7B-8F16-0C9D2E4A7F35", "0C9D2E4A7F35"}
 
 
 def load_local(path: str) -> dict[str, str]:

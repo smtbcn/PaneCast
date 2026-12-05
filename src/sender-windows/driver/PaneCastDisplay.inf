@@ -1,0 +1,69 @@
+; Pane Cast virtual display (IddCx, UMDF 2). One root-enumerated device, monitor off until the
+; sender asks for it.
+
+[Version]
+PnpLockdown=1
+Signature="$Windows NT$"
+ClassGUID={4D36E968-E325-11CE-BFC1-08002BE10318}
+Class=Display
+ClassVer=2.0
+Provider=%Provider%
+CatalogFile=PaneCastDisplay.cat
+DriverVer=01/01/2026,0.0.0.0
+
+[Manufacturer]
+%Provider%=PaneCast,NTamd64
+
+[PaneCast.NTamd64]
+%DeviceName%=PaneCastDisplay_Install,Root\PaneCastDisplay
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+PaneCastDisplay.dll=1
+
+[DestinationDirs]
+PaneCastDisplay_Files=13
+
+[PaneCastDisplay_Files]
+PaneCastDisplay.dll
+
+[PaneCastDisplay_Install.NT]
+CopyFiles=PaneCastDisplay_Files
+
+[PaneCastDisplay_Install.NT.hw]
+AddReg=PaneCastDisplay_HwAddReg
+
+[PaneCastDisplay_HwAddReg]
+HKR,,"UpperFilters",0x00010000,"IndirectKmd"
+; SYSTEM and Administrators full access, interactive user read/write so the sender can send IOCTLs.
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+
+[PaneCastDisplay_Install.NT.Services]
+AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[WUDFRD_ServiceInstall]
+DisplayName=%WudfRdDisplayName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\WUDFRd.sys
+
+[PaneCastDisplay_Install.NT.Wdf]
+UmdfService=PaneCastDisplay,PaneCastDisplay_UmdfInstall
+UmdfServiceOrder=PaneCastDisplay
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+UmdfFileObjectPolicy=AllowNullAndUnknownFileObjects
+UmdfMethodNeitherAction=Copy
+
+[PaneCastDisplay_UmdfInstall]
+UmdfLibraryVersion=2.33.0
+ServiceBinary=%13%\PaneCastDisplay.dll
+UmdfExtensions=IddCx0102
+
+[Strings]
+Provider="Pane Cast"
+DeviceName="Pane Cast TV Display"
+DiskName="Pane Cast Display Driver"
+WudfRdDisplayName="Windows Driver Foundation - User-mode Driver Framework Reflector"
