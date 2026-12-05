@@ -3,6 +3,13 @@
 # dist/RELEASE_NOTES.md (from docs/release-notes-template.md).
 #
 # Usage:  ./scripts/release-all.sh
+# The Windows zips are built on the Windows PC (scripts/release-windows.ps1) and copied into dist/
+# first: PaneCast-<version>-Windows.zip is required (the script stops before building if it is
+# missing); PaneCast-<version>-Windows-VirtualDisplay-TestSigned.zip is optional (warning only,
+# and the notes still list it, so edit them by hand if it is not published). A build run keeps
+# these two files and clears the rest of dist/.
+# Optional: PANECAST_SKIP_BUILD=1 skips the macOS and Android builds and leaves dist/ untouched, to
+#           regenerate SHA256SUMS.txt and RELEASE_NOTES.md from the files already there.
 # Optional: RELEASE_CHANGES_FILE=<markdown file> for the "What's new" section and
 #           RELEASE_CHANGES_TR_FILE=<markdown file> for its Turkish twin ("Neler yeni").
 # The notes are bilingual by design: the template carries both languages, so a release
@@ -15,14 +22,32 @@ VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
 DIST="$ROOT/dist"
 TEMPLATE="$ROOT/docs/release-notes-template.md"
 
-rm -rf "$DIST"
-"$ROOT/scripts/release-macos.sh"
-"$ROOT/scripts/release-android.sh"
+WIN_ZIP="PaneCast-$VERSION-Windows.zip"
+WIN_DRIVER_ZIP="PaneCast-$VERSION-Windows-VirtualDisplay-TestSigned.zip"
+
+if [[ ! -f "$DIST/$WIN_ZIP" ]]; then
+  echo "error: dist/$WIN_ZIP is missing. Build it on the Windows PC (scripts/release-windows.ps1) and copy it into dist/ first." >&2
+  exit 1
+fi
+
+if [[ "${PANECAST_SKIP_BUILD:-}" == "1" ]]; then
+  echo "# PANECAST_SKIP_BUILD=1: builds skipped, using the files already in dist/"
+else
+  # Keep this version's Windows zips (they are not built on this Mac); clear everything else.
+  find "$DIST" -mindepth 1 ! -name "$WIN_ZIP" ! -name "$WIN_DRIVER_ZIP" -delete
+  "$ROOT/scripts/release-macos.sh"
+  "$ROOT/scripts/release-android.sh"
+fi
+
+SUM_FILES=("PaneCast-$VERSION-macOS.dmg" "PaneCast-$VERSION-macOS.zip" "PaneCast-Receiver-$VERSION.apk" "$WIN_ZIP")
+if [[ -f "$DIST/$WIN_DRIVER_ZIP" ]]; then
+  SUM_FILES+=("$WIN_DRIVER_ZIP")
+else
+  echo "warning: dist/$WIN_DRIVER_ZIP not found; it is left out of SHA256SUMS.txt but the release notes still list it" >&2
+fi
 
 echo "# checksums"
-(cd "$DIST" && shasum -a 256 \
-  "PaneCast-$VERSION-macOS.dmg" "PaneCast-$VERSION-macOS.zip" "PaneCast-Receiver-$VERSION.apk" \
-  > SHA256SUMS.txt)
+(cd "$DIST" && shasum -a 256 "${SUM_FILES[@]}" > SHA256SUMS.txt)
 cat "$DIST/SHA256SUMS.txt"
 
 CHANGES="No change notes were provided for this release."
@@ -45,12 +70,13 @@ PANECAST_SUMS="$DIST/SHA256SUMS.txt" PANECAST_TEMPLATE="$TEMPLATE" PANECAST_NOTE
 /usr/bin/python3 - <<'PY'
 import os
 t = open(os.environ["PANECAST_TEMPLATE"], encoding="utf-8").read()
-status = os.environ["PANECAST_MACOS_STATUS"].strip()
+# Şablon cümlenin sonuna kendi noktasını koyar; durum dosyasındaki sondaki nokta atılır.
+status = os.environ["PANECAST_MACOS_STATUS"].strip().rstrip(".")
 # Durum satırı İngilizce üretiliyor (release-macos.sh); Türkçe bölümde çevrilmiş hâli görünsün.
 # Bilinmeyen bir cümle gelirse çeviri uydurulmaz, İngilizce metin kalır.
 STATUS_TR = {
-    "Developer ID signed, notarized and stapled.":
-        "Developer ID ile imzalı, Apple tarafından noter onaylı ve dosyaya demetlenmiş.",
+    "Developer ID signed, notarized and stapled":
+        "Developer ID ile imzalı, Apple tarafından noter onaylı ve dosyaya demetlenmiş",
 }
 values = {
     "{{CHANGES}}": os.environ["PANECAST_CHANGES"].strip(),
