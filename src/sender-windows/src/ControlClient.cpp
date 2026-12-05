@@ -39,11 +39,14 @@ ControlClient::ControlClient() = default;
 ControlClient::~ControlClient() { close(); }
 
 void ControlClient::close() {
-    if (sock_ != -1) {
-        closesocket(static_cast<SOCKET>(sock_));
-        sock_ = -1;
-    }
+    const long long s = sock_.exchange(-1);
+    if (s != -1) closesocket(static_cast<SOCKET>(s));
     recv_.clear();
+}
+
+void ControlClient::interrupt() {
+    const long long s = sock_.load();
+    if (s != -1) shutdown(static_cast<SOCKET>(s), SD_BOTH);
 }
 
 bool ControlClient::connect(const std::string& ipv4, uint16_t port, int timeoutMs) {

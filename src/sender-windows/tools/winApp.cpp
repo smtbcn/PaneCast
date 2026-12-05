@@ -74,6 +74,7 @@ constexpr UINT kRefresh = WM_APP + 1;
 constexpr UINT kStopCast = WM_APP + 3;
 constexpr UINT kPairAskPin = WM_APP + 4;   // TV PIN istedi: diyalog açılsın
 constexpr UINT kPairDone = WM_APP + 5;     // eşleştirme yolu bitti: listeyi tazele
+constexpr UINT kClosed = WM_APP + 6;       // kapanış iş parçacığı kaynakları bıraktı
 
 // ---------- palet (koyu = referans ekran görüntüsünden) ----------
 struct Palette {
@@ -230,9 +231,22 @@ MirrorSession g_mirror;
 ID3D11Device* g_dev = nullptr;
 /// PC → TV ileri yön kontrol kanalı (Başlat): `started` sonrası açık kalır, IDR ve
 /// durdurma oradan gelir.
-std::unique_ptr<ControlClient> g_fwd;
+std::shared_ptr<ControlClient> g_fwd;
 std::thread g_fwdReader;
 std::atomic<bool> g_fwdRun { false };
+/// Başlat'ın el sıkışması bu iş parçacığında koşar: arayüz TV'nin yanıtını beklerken donmasın.
+std::thread g_castThread;
+/// Yayın kurulurken (Başlat el sıkışması ya da TV'nin `resume`u) true; g_mu altında.
+/// İkinci bir başlatma bu sürede reddedilir, Durdur ise g_castAbort ile kurulumu iptal eder.
+bool g_starting = false;
+bool g_castAbort = false;
+/// Kurulmakta olan ileri yön bağlantısı (g_mu altında): Durdur bekleyen okumayı uyandırır.
+std::shared_ptr<ControlClient> g_pendingCli;
+/// TV'nin başlattığı yayının oturumu (g_mu altında): Durdur `stopped`'ı buraya yazar.
+std::shared_ptr<TvSession> g_tvSession;
+/// Kapanış: kaynaklar ayrı iş parçacığında bırakılır, arayüz mesaj döngüsü dönmeye devam eder.
+std::thread g_closer;
+bool g_closing = false;
 bool g_synthetic = false;
 /// Donanım kodlayıcı adayı (-1 otomatik). A/B ölçümü: `--codec 0` / `--codec 1`.
 int g_codec = -1;
@@ -1418,7 +1432,7 @@ void WorkerBody() {
     auto last = std::chrono::steady_clock::now();
     while (!g_quit.load()) {
         std::vector<TvReply> tvs = QueryPresence(host, id, 1.0);
-        std::vector<WinItem> wins = ShareableWindows(g_hwnd);
+        std::vector<WinItem> wins = ShareableWindows();
         std::string hint;
         Telemetry t {};
         double dt = 1.0;
@@ -1468,7 +1482,7 @@ void WorkerBody() {
         {
             bool casting = false;
             { std::lock_guard<std::mutex> lk(g_mu); casting = g.casting; }
-            if (casting && g_mirror.selfStopped() && !g_mirror.running() && g_hwnd)
+            if (casting && g_mirror.selfStopped() && g_hwnd)
                 PostMessageW(g_hwnd, kStopCast, 0, 0);
         }
         // Ses teşhisi: ÜRETİM hızı (blok/s) ile GÖNDERİM hızı (paket/s) ayrımı. Alıcı
@@ -1627,107 +1641,101 @@ void StartListener();
 void StopListener();
 void PairStart(int tvIndex);
 
-void StartCast() {
-    HWND target = nullptr;
-    std::string winTitle;
-    int profile = 0;
-    TvReply tv {};
-    bool haveTv = false;
-    int tvIdx = -1;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (g.selWin < 0 && !g.wins.empty()) {
-            g.selWin = 0;
-            g.selHwnd = g.wins[0].hwnd;
-        }
-        if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size())) {
-            target = g.wins[g.selWin].hwnd;
-            winTitle = g.wins[g.selWin].title;
-        }
-        profile = g.profile;
-        if (g.selTv < 0 && !g.tvs.empty()) {
-            g.selTv = 0;
-            g.selTvHost = g.tvs[0].host;
-        }
-        if (g.selTv >= 0 && g.selTv < static_cast<int>(g.tvs.size())) {
-            tv = g.tvs[g.selTv];
-            tvIdx = g.selTv;
-            haveTv = true;
-        }
-    }
-    bool tvMode = false;
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        tvMode = g.tvDisplayMode;
-    }
-    if (!target && !g_synthetic && !tvMode) {
-        Toast(S(T(TextKey::evtStartRefusedNoWindow, g.en)));
-        return;
-    }
-    if (!haveTv) {
-        // TV seçilmedi: ileri yön yayın kurulamaz; dinleyici açık kalır, TV seçerse o başlatır.
-        StartListener();
-        Toast(S(T(TextKey::evtStartRefusedNoTv, g.en)));
-        return;
-    }
-    Bytes key;
-    if (!KeyStore::KeyFor(tv.host, key)) {
-        // Eşleşme yok: PIN diyaloğu açılır (TV `pair_required` derse); ağ işi arka planda.
-        Toast(S(T(TextKey::cellOnlinePairHint, g.en)));
-        PairStart(tvIdx);
-        return;
-    }
-    if (!g_dev) g_dev = OpenVideoDevice([](const std::string& m) { AddEvent(m, 1); });
-    if (!g_dev) {
-        Toast("D3D11 aygıtı açılamadı");
-        return;
-    }
+/// Arayüzdeki kaynak modu, seçim ve profil → yayın ayarı (Başlat ve TV'nin `resume`u ortak).
+MirrorSettings CastSettings(bool tvMode, HWND target, HMONITOR monitor, int profile) {
     MirrorSettings m;
     m.hwnd = tvMode ? nullptr : target;
-    m.hmon = tvMode ? (g.selMonitor ? g.selMonitor : MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY)) : nullptr;
+    m.hmon = tvMode ? (monitor ? monitor : MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY))
+                    : nullptr;
     m.synthetic = g_synthetic;
     m.codecCandidate = g_codec;
-    if (!tvMode && target) {
+    if (m.hwnd) {   // ADR-007: yalnız bu pencerenin sürecinin (ve çocuklarının) sesi yakalanır.
         DWORD apid = 0;
-        GetWindowThreadProcessId(target, &apid);
+        GetWindowThreadProcessId(m.hwnd, &apid);
         m.audioPid = apid;
-    } else {
-        m.audioPid = 0;
     }
-    if (tvMode) winTitle = S(T(TextKey::uiModeTvScreen, g.en));
     m.muteLocalAudio = g_muteLocal;
-    m.mediaHost = tv.host;
-    m.mediaPort = static_cast<uint16_t>(tv.mediaPort);
     m.fps = kProfileFps[profile];
     m.bitrate = kProfileBps[profile];
     m.boxWidth = kProfileW[profile];
     m.boxHeight = kProfileH[profile];
     m.onLog = [](const std::string& x) { AddEvent(x); };
+    return m;
+}
+
+void ForwardReader();
+
+/// Başlat'ın ağ tarafı (arka plan): hat → hello → kanıt → `start` → `started`. Medya,
+/// TV `started` diyene dek ağa çıkmaz; arada gelen idr_request vb. satırlar beklemeyi bozmaz.
+void CastHandshake(MirrorSettings m, TvReply tv, Bytes key, std::string winTitle, bool en) {
+    std::shared_ptr<ControlClient> cli;
+    // Başarısız/iptal yolunda bırakma g_starting düşmeden yapılır: aksi hâlde arada başlayan
+    // yeni bir yayını (ör. TV'nin resume'u) bu iş parçacığının g_mirror.Stop'u keserdi.
+    auto finish = [&](const std::string& failure) {
+        std::unique_lock<std::mutex> lk(g_mu);
+        g_pendingCli.reset();
+        const bool aborted = g_castAbort;
+        const bool ok = failure.empty() && !aborted;
+        if (ok) {
+            g.casting = true;
+            g.castInfo = std::to_string(m.boxWidth) + "x" + std::to_string(m.boxHeight) + " · " +
+                         std::to_string(m.fps) + " fps · " + g_mirror.codecName();
+            g.codec = g_mirror.codecName();
+            g_fwd = cli;
+            g_fwdRun.store(true);
+            g_fwdReader = std::thread(ForwardReader);
+            g_starting = false;
+            lk.unlock();
+            Toast(Fmt(TextKey::evtStarted, en, {winTitle, tv.host,
+                                                std::to_string(g_mirror.profile().width),
+                                                std::to_string(g_mirror.profile().height),
+                                                std::to_string(m.fps)}) +
+                  " · " + g_mirror.codecName());
+        } else {
+            lk.unlock();
+            if (failure.empty() && cli) cli->sendLine("{\"t\":\"stop\"}");   // TV açmıştı: kapatsın
+            if (cli) cli->close();
+            g_mirror.Stop();
+            lk.lock();
+            g_starting = false;
+            lk.unlock();
+            if (aborted) AddEvent(S(T(TextKey::evtStopped, en)), 1);
+            else Toast(failure);
+        }
+        if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
+    };
     std::string err;
     if (!g_mirror.Start(g_dev, m, &err)) {
-        Toast("yayın hattı açılamadı (" + winTitle + "): " + err);
+        finish("yayın hattı açılamadı (" + winTitle + "): " + err);
         return;
     }
-    // İleri yön: TV'nin 7601 kanalına hello → kanıt → `start`; `started` gelmeden akış
-    // "yayında" sayılmaz (ölçülen kusur: bu el sıkışma yapılmadan kodlama başlatılıp
-    // arayüzde yayın açık gösteriliyordu).
-    auto cli = std::make_unique<ControlClient>();
+    cli = std::make_shared<ControlClient>();
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_pendingCli = cli;
+    }
     if (!cli->connect(tv.host, static_cast<uint16_t>(tv.controlPort))) {
-        Toast("TV'ye bağlanılamadı: " + tv.host + ":" + std::to_string(tv.controlPort));
-        g_mirror.Stop();
+        finish("TV'ye bağlanılamadı: " + tv.host + ":" + std::to_string(tv.controlPort));
+        return;
+    }
+    bool abortNow = false;
+    {   // bağlanırken gelen Durdur: interrupt bağlantıdan önce etkisizdi, burada yakalanır
+        std::lock_guard<std::mutex> lk(g_mu);
+        abortNow = g_castAbort;
+    }
+    if (abortNow) {
+        finish("iptal");
         return;
     }
     FlatJson reply;
     std::string e2;
     const auto greet = cli->hello(HostName(), KeyStore::DeviceId(), &reply, &e2);
     if (greet != ControlClient::Greet::Challenged) {
-        Toast("selamlama kabul edilmedi: " + (e2.empty() ? std::string("PIN gerekiyor") : e2));
-        g_mirror.Stop();
+        finish("selamlama kabul edilmedi: " + (e2.empty() ? std::string("PIN gerekiyor") : e2));
         return;
     }
     if (!cli->authenticate(key, reply, &e2)) {
-        Toast("kanıt doğrulanamadı: " + e2);
-        g_mirror.Stop();
+        finish("kanıt doğrulanamadı: " + e2);
         return;
     }
     JsonObject o;
@@ -1748,200 +1756,291 @@ void StartCast() {
     o.set("video_rtp_base", static_cast<long long>(g_mirror.videoRtpBase()));
     o.set("audio_rtp_base", static_cast<long long>(g_mirror.audioRtpBase()));
     if (!cli->sendLine(o.dump())) {
-        Toast("start gönderilemedi");
-        g_mirror.Stop();
+        finish("start gönderilemedi");
         return;
     }
-    const auto ack = cli->readLine(8000);
-    if (!ack || ack->str("t") != "started") {
-        const std::string why = ack ? ack->str("reason") : "yanıt yok";
-        Toast("TV yayını açmadı: " + (why.empty() ? std::string("reddedildi") : why));
-        g_mirror.Stop();
-        return;
-    }
-    const std::string info = std::to_string(m.boxWidth) + "x" + std::to_string(m.boxHeight) +
-                             " · " + std::to_string(m.fps) + " fps · " + g_mirror.codecName();
-    // TV UDP dinleyicisini `started`'ı göndermeden hemen önce açıyor; kodlayıcının İLK
-    // anahtar karesi el sıkışma sürerken yola çıkmış ve kaybolmuş olabiliyor — ölçüldü
-    // 01.11.2026: alıcı art arda 4 NAL'li ~419 baytlık P-kareleri besledi, hiç IDR
-    // görmedi, rendered=0 ile oturumu 1,0 sn sonra kapattı. Taze IDR bunu çözer.
-    g_mirror.RequestKeyframe();
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        g.casting = true;
-        g.castInfo = info;
-        g.codec = g_mirror.codecName();
-    }
-    Toast(Fmt(TextKey::evtStarted, g.en, {winTitle, tv.host,
-                                          std::to_string(g_mirror.profile().width),
-                                          std::to_string(g_mirror.profile().height),
-                                          std::to_string(m.fps)}) +
-          " · " + g_mirror.codecName());
-    // TV'nin kontrol kanalı açık kalır: idr_request / oradan gelen durdurma burada okunur.
-    g_fwdRun.store(true);
-    g_fwd = std::move(cli);
-    if (g_fwdReader.joinable()) {
-        if (g_fwdReader.get_id() == std::this_thread::get_id()) {
-            Log("kendi kendine join engellendi: ileri okuyucu\n");
-            g_fwdReader.detach();
-        } else g_fwdReader.join();
-    }
-    g_fwdReader = std::thread([] {
-        while (g_fwdRun.load()) {
-            const auto r = g_fwd->readLine(1000);
-            if (!r) {
-                // Sessizlik kopma değildir: TV yalnız idr_request/durdurma yollar.
-                // (Ölçüldü: zaman aşımı soketi kapatınca alıcı "istemci koptu" ile
-                // oturumu 1 sn'de sonlandırıyordu.)
-                if (g_fwd->connected()) continue;
-                break;
-            }
-            const std::string t = r->str("t");
-            if (t == "idr_request") g_mirror.RequestKeyframe();
-            else if (t == "stopped") { AddEvent(S(T(TextKey::evtStoppedByTv, false)), 1); break; }
+    // Yanıt `started`, `cap_error` ya da `denied`dir; arada gelen başka satır (ölçüldü:
+    // `started`'dan önce idr_request) beklemeyi bitirmez.
+    const ULONGLONG deadline = GetTickCount64() + 8000;
+    for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        const auto ack = now < deadline ? cli->readLine(static_cast<int>(deadline - now))
+                                        : std::optional<FlatJson>();
+        if (!ack) {
+            finish("TV yayını açmadı: yanıt yok");
+            return;
         }
-        // Döngü kendi çıktıysa (TV koptu ya da `stopped`) hattı arayüz ipliği kapatsın;
-        // kullanıcı Durdur'a bastıysa StopCast zaten işi yapıyor, ikinci kez çağırmayız.
-        const bool kendiKoptu = g_fwdRun.exchange(false);
-        if (kendiKoptu) {
-            if (g_hwnd) PostMessageW(g_hwnd, kStopCast, 0, 0);
-        } else {
-            std::lock_guard<std::mutex> lk(g_mu);
-            g.casting = false;
-            if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
+        const std::string t = ack->str("t");
+        if (t == "started") break;
+        if (t == "cap_error" || t == "denied") {
+            const std::string why = ack->str("reason");
+            finish("TV yayını açmadı: " + t + (why.empty() ? "" : " (" + why + ")"));
+            return;
         }
-    });
+        Log("start yanıtı beklenirken: " + t + "\n");
+    }
+    g_mirror.OpenMedia();
+    finish("");
 }
 
-void StopCast() {
-    g_fwdRun.store(false);
-    if (g_fwd) g_fwd->close();
-    if (g_fwdReader.joinable()) {
-        if (g_fwdReader.get_id() == std::this_thread::get_id()) {
-            Log("kendi kendine join engellendi: ileri okuyucu\n");
-            g_fwdReader.detach();
-        } else g_fwdReader.join();
+/// İleri yön kanalı yayın boyunca açık kalır: idr_request ve TV'den gelen durdurma burada okunur.
+void ForwardReader() {
+    while (g_fwdRun.load()) {
+        const auto r = g_fwd->readLine(1000);
+        if (!r) {
+            // Sessizlik kopma değildir: TV yalnız idr_request/durdurma yollar.
+            // (Ölçüldü: zaman aşımı soketi kapatınca alıcı "istemci koptu" ile
+            // oturumu 1 sn'de sonlandırıyordu.)
+            if (g_fwd->connected()) continue;
+            break;
+        }
+        const std::string t = r->str("t");
+        if (t == "idr_request") g_mirror.RequestKeyframe();
+        else if (t == "stopped") { AddEvent(S(T(TextKey::evtStoppedByTv, false)), 1); break; }
     }
-    g_fwd.reset();
-    g_mirror.Stop();
+    // Döngü kendi çıktıysa (TV koptu ya da `stopped`) hattı arayüz ipliği kapatsın;
+    // kullanıcı Durdur'a bastıysa StopCast zaten işi yapıyor.
+    if (g_fwdRun.exchange(false) && g_hwnd) PostMessageW(g_hwnd, kStopCast, 0, 0);
+}
+
+void StartCast() {
+    HWND target = nullptr;
+    std::string winTitle;
+    int profile = 0;
+    TvReply tv {};
+    bool haveTv = false;
+    int tvIdx = -1;
+    bool tvMode = false;
+    HMONITOR monitor = nullptr;
+    bool en = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        g.casting = false;
+        if (g_quit.load() || g_starting || g.casting) return;
+        if (g.selWin < 0 && !g.wins.empty()) {
+            g.selWin = 0;
+            g.selHwnd = g.wins[0].hwnd;
+        }
+        if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size())) {
+            target = g.wins[g.selWin].hwnd;
+            winTitle = g.wins[g.selWin].title;
+        }
+        profile = g.profile;
+        if (g.selTv < 0 && !g.tvs.empty()) {
+            g.selTv = 0;
+            g.selTvHost = g.tvs[0].host;
+        }
+        if (g.selTv >= 0 && g.selTv < static_cast<int>(g.tvs.size())) {
+            tv = g.tvs[g.selTv];
+            tvIdx = g.selTv;
+            haveTv = true;
+        }
+        tvMode = g.tvDisplayMode;
+        monitor = g.selMonitor;
+        en = g.en;
     }
+    if (!target && !g_synthetic && !tvMode) {
+        Toast(S(T(TextKey::evtStartRefusedNoWindow, en)));
+        return;
+    }
+    if (!haveTv) {
+        // TV seçilmedi: ileri yön yayın kurulamaz; dinleyici açık kalır, TV seçerse o başlatır.
+        StartListener();
+        Toast(S(T(TextKey::evtStartRefusedNoTv, en)));
+        return;
+    }
+    Bytes key;
+    if (!KeyStore::KeyFor(tv.host, key)) {
+        // Eşleşme yok: PIN diyaloğu açılır (TV `pair_required` derse); ağ işi arka planda.
+        Toast(S(T(TextKey::cellOnlinePairHint, en)));
+        PairStart(tvIdx);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_starting || g.casting) return;
+        g_starting = true;
+        g_castAbort = false;
+    }
+    if (!g_dev) g_dev = OpenVideoDevice([](const std::string& m) { AddEvent(m, 1); });
+    if (!g_dev) {
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_starting = false;
+        }
+        Toast("D3D11 aygıtı açılamadı");
+        return;
+    }
+    MirrorSettings m = CastSettings(tvMode, target, monitor, profile);
+    if (tvMode) winTitle = S(T(TextKey::uiModeTvScreen, en));
+    m.mediaHost = tv.host;
+    m.mediaPort = static_cast<uint16_t>(tv.mediaPort);
+    if (g_castThread.joinable()) g_castThread.join();   // önceki el sıkışma çoktan bitti
+    g_castThread = std::thread(CastHandshake, std::move(m), tv, std::move(key), winTitle, en);
+}
+
+/// Yayını bitirir ve TV'ye bildirir: ileri yönde `stop`, TV başlattıysa onun bağlantısından
+/// `stopped` gider (Mac stopStreaming). Kurulum sürüyorsa yalnız iptal edilir; bırakmayı
+/// kuran iş parçacığı yapar, arayüz beklemez.
+void StopCast() {
+    std::shared_ptr<TvSession> tvSession;
+    bool en = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        en = g.en;
+        if (g_starting) {
+            g_castAbort = true;
+            if (g_pendingCli) g_pendingCli->interrupt();
+            return;
+        }
+        if (!g.casting) return;
+        g.casting = false;
+        tvSession = std::move(g_tvSession);
+    }
+    g_fwdRun.store(false);
+    if (g_fwd) {
+        g_fwd->sendLine("{\"t\":\"stop\"}");
+        g_fwd->interrupt();
+    }
+    if (g_fwdReader.joinable()) g_fwdReader.join();
+    g_fwd.reset();
+    g_mirror.Stop();
+    if (tvSession) tvSession->NotifyStopped("sender_stop");
     // AddEvent kendi kilidini alır: kilit ALTINDA çağrılırsa std::system_error
     // "resource deadlock would occur" fırlayıp süreci düşürüyordu (ölçüldü 0.2.14 —
     // Durdur'a basınca çökme).
-    AddEvent(S(T(TextKey::evtStopped, g.en)), 1);
+    AddEvent(S(T(TextKey::evtStopped, en)), 1);
+}
+
+/// TV bu bilgisayarı seçti (`resume`): Mac startForTV gibi, yayın sürüyorsa istek yok sayılır.
+void OnTvResume(const std::shared_ptr<TvSession>& s) {
+    HWND target = nullptr;
+    std::string targetTitle;
+    bool en = false;
+    bool tvMode = false;
+    HMONITOR monitor = nullptr;
+    int profile = 0;
+    bool busy = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        en = g.en;
+        busy = g_quit.load() || g_starting || g.casting;
+        if (!busy) {
+            tvMode = g.tvDisplayMode;
+            monitor = g.selMonitor;
+            if (!tvMode && g.selWin < 0 && !g.wins.empty()) {
+                int best = 0;
+                long long bestArea = -1;
+                for (size_t i = 0; i < g.wins.size(); ++i) {
+                    RECT r {};
+                    GetWindowRect(g.wins[i].hwnd, &r);
+                    const long long a = 1LL * (r.right - r.left) * (r.bottom - r.top);
+                    if (a > bestArea) { bestArea = a; best = static_cast<int>(i); }
+                }
+                g.selWin = best;
+                g.selHwnd = g.wins[best].hwnd;
+            }
+            if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size())) {
+                target = g.wins[g.selWin].hwnd;
+                targetTitle = g.wins[g.selWin].title;
+            }
+            profile = g.profile;
+            g_starting = true;
+            g_castAbort = false;
+        }
+    }
+    if (busy) {
+        AddEvent("yayın zaten sürüyor; TV'nin yeni isteği yok sayıldı: " + s->host(), 1);
+        return;
+    }
+    auto refuse = [&](const std::string& reason) {
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_starting = false;
+        }
+        s->Reject(reason);
+        if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
+    };
+    if (!target && !g_synthetic && !tvMode) {
+        Toast(S(T(TextKey::evtStartRefusedNoWindow, en)));
+        refuse("cap_error: pencere seçilmedi");
+        return;
+    }
+    if (!g_dev) g_dev = OpenVideoDevice([](const std::string& m) { AddEvent(m, 1); });
+    if (!g_dev) {
+        refuse("cap_error: D3D11 aygıtı yok");
+        return;
+    }
+    MirrorSettings m = CastSettings(tvMode, target, monitor, profile);
+    if (tvMode) targetTitle = S(T(TextKey::uiModeTvScreen, en));
+    m.mediaHost = s->mediaHost();
+    m.mediaPort = s->mediaPort();
+    std::string err;
+    if (!g_mirror.Start(g_dev, m, &err)) {
+        AddEvent("yayın hattı açılamadı: " + err, 2);
+        refuse("cap_error: " + err);
+        return;
+    }
+    StartInfo si;
+    si.width = g_mirror.profile().width;
+    si.height = g_mirror.profile().height;
+    si.fps = m.fps;
+    si.bitrate = m.bitrate;
+    si.ssrc = g_mirror.videoSsrc();
+    si.mediaPort = s->mediaPort();
+    si.payloadType = RtpVideoSender::kVideoPayloadType;
+    si.sync = true;
+    si.videoRtpBase = g_mirror.videoRtpBase();
+    si.audioSsrc = static_cast<long long>(g_mirror.audioSsrc());
+    si.audioPayloadType = g_mirror.audioEnabled() ? RtpAudioSender::kAudioPayloadType : -1;
+    si.audioSampleRate = AppAudioTap::kRate;
+    si.audioChannels = AppAudioTap::kChannels;
+    si.audioRtpBase = g_mirror.audioRtpBase();
+    const bool ok = s->AnnounceStart(si);
+    if (ok) g_mirror.OpenMedia();
+    std::unique_lock<std::mutex> lk(g_mu);
+    const bool aborted = g_castAbort;
+    if (ok && !aborted) {
+        g.casting = true;
+        g.castInfo = std::to_string(si.width) + "x" + std::to_string(si.height) + " · " +
+                     std::to_string(m.fps) + " fps · " + g_mirror.codecName();
+        g.codec = g_mirror.codecName();
+        g_tvSession = s;
+        g_starting = false;
+        lk.unlock();
+        AddEvent(Fmt(TextKey::evtStarted, en,
+                     {targetTitle, s->host(), std::to_string(si.width),
+                      std::to_string(si.height), std::to_string(m.fps)}) +
+                     " · " + g_mirror.codecName(),
+                 3);
+    } else {
+        lk.unlock();
+        g_mirror.Stop();
+        if (ok) s->NotifyStopped("sender_stop");
+        lk.lock();
+        g_starting = false;
+        lk.unlock();
+        AddEvent(aborted ? S(T(TextKey::evtStopped, en)) : "TV yayını açmadı: " + s->host(), 2);
+    }
+    if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
 }
 
 void StartListener() {
     if (!g_srv) {
         g_srv = new SenderServer();
         g_srv->onLog = [](const std::string& s) { AddEvent(s); };
-        g_srv->onResume = [](const std::shared_ptr<TvSession>& s) {
-            HWND target = nullptr;
-            std::string targetTitle;
-            bool en = false;
-            int profile = 0;
-            {
-                std::lock_guard<std::mutex> lk(g_mu);
-                if (g.selWin < 0 && !g.wins.empty()) {
-                    int best = 0;
-                    long long bestArea = -1;
-                    for (size_t i = 0; i < g.wins.size(); ++i) {
-                        RECT r {};
-                        GetWindowRect(g.wins[i].hwnd, &r);
-                        const long long a = 1LL * (r.right - r.left) * (r.bottom - r.top);
-                        if (a > bestArea) { bestArea = a; best = static_cast<int>(i); }
-                    }
-                    g.selWin = best;
-                    g.selHwnd = g.wins[best].hwnd;
-                }
-                if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size())) {
-                    target = g.wins[g.selWin].hwnd;
-                    targetTitle = g.wins[g.selWin].title;
-                }
-                profile = g.profile;
-                en = g.en;
-            }
-            if (!target && !g_synthetic) {
-                Toast(S(T(TextKey::evtStartRefusedNoWindow, en)));
-                s->Reject("cap_error: pencere seçilmedi");
-                return;
-            }
-            if (!g_dev) g_dev = OpenVideoDevice([](const std::string& m) { AddEvent(m, 1); });
-            if (!g_dev) {
-                s->Reject("cap_error: D3D11 aygıtı yok");
-                return;
-            }
-            MirrorSettings m;
-            m.hwnd = target;
-            m.synthetic = g_synthetic;
-            m.codecCandidate = g_codec;
-            {   // ADR-007: yalnız bu pencerenin sürecinin (ve çocuklarının) sesi yakalanır.
-                DWORD apid = 0;
-                GetWindowThreadProcessId(target, &apid);
-                m.audioPid = apid;
-            }
-            m.muteLocalAudio = g_muteLocal;
-            m.mediaHost = s->mediaHost();
-            m.mediaPort = s->mediaPort();
-            m.fps = kProfileFps[profile];
-            m.bitrate = kProfileBps[profile];
-            m.boxWidth = kProfileW[profile];
-            m.boxHeight = kProfileH[profile];
-            m.onLog = [](const std::string& x) { AddEvent(x); };
-            std::string err;
-            if (!g_mirror.Start(g_dev, m, &err)) {
-                AddEvent("yayın hattı açılamadı: " + err, 2);
-                s->Reject("cap_error: " + err);
-                return;
-            }
-            StartInfo si;
-            si.width = g_mirror.profile().width;
-            si.height = g_mirror.profile().height;
-            si.fps = m.fps;
-            si.bitrate = m.bitrate;
-            si.ssrc = g_mirror.videoSsrc();
-            si.mediaPort = s->mediaPort();
-            si.payloadType = RtpVideoSender::kVideoPayloadType;
-            si.sync = true;
-            si.videoRtpBase = g_mirror.videoRtpBase();
-            si.audioSsrc = static_cast<long long>(g_mirror.audioSsrc());
-            si.audioPayloadType = g_mirror.audioEnabled()
-                                      ? RtpAudioSender::kAudioPayloadType
-                                      : -1;
-            si.audioSampleRate = AppAudioTap::kRate;
-            si.audioChannels = AppAudioTap::kChannels;
-            si.audioRtpBase = g_mirror.audioRtpBase();
-            const bool ok = s->AnnounceStart(si);
-            const std::string info = std::to_string(si.width) + "x" + std::to_string(si.height) +
-                                     " · " + std::to_string(m.fps) + " fps · " +
-                                     g_mirror.codecName();
-            {
-                std::lock_guard<std::mutex> lk(g_mu);
-                g.casting = ok;
-                g.castInfo = info;
-                g.codec = g_mirror.codecName();
-            }
-            AddEvent(Fmt(TextKey::evtStarted, g.en,
-                         {targetTitle, s->host(), std::to_string(si.width),
-                          std::to_string(si.height), std::to_string(m.fps)}) +
-                         " · " + g_mirror.codecName(),
-                     ok ? 3 : 2);
-            if (!ok) g_mirror.Stop();
-            if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
-        };
-        g_srv->onIdrRequest = [](const std::string& h) {
-            g_mirror.RequestKeyframe();
-        };
+        g_srv->onResume = OnTvResume;
+        g_srv->onIdrRequest = [](const std::string&) { g_mirror.RequestKeyframe(); };
+        // TV kendi yayınını kesti ya da bağlantısı koptu: bildirim gereksiz, yalnız bırakılır.
         g_srv->onTvStop = [](const std::string& h) {
-            g_mirror.Stop();
+            bool mine = false;
             {
                 std::lock_guard<std::mutex> lk(g_mu);
-                g.casting = false;
+                mine = g_tvSession && g_tvSession->host() == h;
+                if (mine) g_tvSession.reset();
             }
+            if (!mine) return;
             AddEvent(S(T(TextKey::evtStoppedByTv, g.en)), 1);
+            if (g_hwnd) PostMessageW(g_hwnd, kStopCast, 0, 0);
         };
     }
     const bool ok = g_srv->Start(7610, true);
@@ -1952,12 +2051,31 @@ void StartListener() {
 }
 
 void StopListener() {
-    g_mirror.Stop();
     if (g_srv) g_srv->Stop();
     std::lock_guard<std::mutex> lk(g_mu);
     g.listening = false;
     g.advertised = false;
-    g.casting = false;
+}
+
+/// Kapanışın bırakma işi (kapanış iş parçacığında, ya da pencere başka yoldan yok edildiyse
+/// mesaj döngüsünden sonra): işçi durur, kurulum iptal edilir, yayın TV'ye bildirilerek biter.
+void ReleaseForExit() {
+    g_quit.store(true);
+    if (g_worker.joinable()) g_worker.join();
+    StopCast();                      // kurulum sürüyorsa iptal eder
+    if (g_castThread.joinable()) g_castThread.join();
+    StopListener();                  // TV'nin resume'u sürüyorsa o da burada biter
+    StopCast();                      // iptalden önce yayına geçmiş olan oturum
+}
+
+/// Başlat/Durdur düğmesi: kurulum sürerken basış da durdurma (iptal) sayılır.
+void ToggleCast() {
+    bool busy = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        busy = g.casting || g_starting;
+    }
+    if (busy) StopCast(); else StartCast();
 }
 
 void ForgetPairing() {
@@ -2288,7 +2406,7 @@ void OnClick(LPARAM lp) {
             case H_REFRESH: {
                 AddEvent(S(T(TextKey::uiBtnRefresh, g.en)), 0);
                 std::lock_guard<std::mutex> lk(g_mu);
-                g.wins = ShareableWindows(g_hwnd);
+                g.wins = ShareableWindows();
                 break;
             }
             case H_WINROW: {
@@ -2379,9 +2497,7 @@ void OnClick(LPARAM lp) {
                 g_openPopup = 0;
                 break;
             }
-            case H_START:
-                if (casting) StopCast(); else StartCast();
-                break;
+            case H_START: ToggleCast(); break;
             case H_FIND: AddEvent(S(T(TextKey::uiBtnFindTv, g.en)) + "…"); break;
             case H_FORGET: ForgetPairing(); break;
             case H_EVENTS: {
@@ -2583,7 +2699,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         case kStopCast:
-            StopCast();
+            if (!g_closing) StopCast();
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         case WM_LBUTTONDOWN:
@@ -2657,12 +2773,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                     inInput = (g_focus != 0 || g_pinOpen);
                 }
                 if (!inInput) {
-                    bool casting = false;
-                    {
-                        std::lock_guard<std::mutex> lk(g_mu);
-                        casting = g.casting;
-                    }
-                    if (casting) StopCast(); else StartCast();
+                    ToggleCast();
                     InvalidateRect(h, nullptr, FALSE);
                     return 0;
                 }
@@ -2753,15 +2864,20 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_ERASEBKGND:
             return 1;
         case WM_CLOSE:
-            Log("Pencere kapandı: WM_CLOSE\n");
+            // Bırakma ayrı iş parçacığında: arayüz burada join ederse, onu bekleyen iş
+            // parçacıklarıyla (pencere metni, olay gönderimi) kilitleniyordu (ölçüldü).
+            if (g_closing) return 0;
+            g_closing = true;
             g_quit.store(true);
-            if (g_worker.joinable()) {
-                if (g_worker.get_id() == std::this_thread::get_id()) {
-                    Log("kendi kendine join engellendi: isci\n");
-                    g_worker.detach();
-                } else g_worker.join();
-            }
-            StopListener();
+            Log("Pencere kapandı: WM_CLOSE\n");
+            ShowWindow(h, SW_HIDE);
+            g_closer = std::thread([h] {
+                ReleaseForExit();
+                PostMessageW(h, kClosed, 0, 0);
+            });
+            return 0;
+        case kClosed:
+            if (g_closer.joinable()) g_closer.join();
             DestroyWindow(h);
             return 0;
         case WM_DESTROY:
@@ -2963,9 +3079,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
         DispatchMessageW(&m);
     }
     Log("GetMessageW bitti: wParam=" + std::to_string(m.wParam) + "\n");
-    g_quit.store(true);
-    if (g_worker.joinable()) g_worker.join();
-    StopListener();
+    if (g_closer.joinable()) g_closer.join();
+    ReleaseForExit();
     delete g_srv;
     g_srv = nullptr;
     if (g_dev) { g_dev->Release(); g_dev = nullptr; }

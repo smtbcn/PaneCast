@@ -62,12 +62,13 @@ public:
     bool Start(HWND hwnd, ID3D11Device* dev, std::string* err);
     /// Monitör/ekran yakalama oturumu başlatır (TV ekranı modu / sanal ekran).
     bool StartMonitor(HMONITOR hmon, ID3D11Device* dev, std::string* err);
-    /// Yayın sırasında hedefi kesintisiz değiştirir (pencere veya monitör).
+    /// Yayın sırasında hedefi kesintisiz değiştirir (pencere veya monitör). Yeni hedef
+    /// kurulamazsa false döner ve eski hedef yakalanmaya devam eder.
     bool SwitchTarget(HWND hwnd, HMONITOR hmon = nullptr);
     /// Teşhis kaynağı (Mac `mirror --source synthetic` karşılığı): WGC ve pencere yok,
     /// hazır BGRA kareler döner. Etkileşimli oturum gerektirmediği için SSH'tan ölçülür.
     bool StartSynthetic(int width, int height, ID3D11Device* dev, std::string* err);
-    /// Kum havuzu oturumunu durdurur (bloklamaz).
+    /// Oturumu durdurur; koşmakta olan kare geri çağrısı bitene dek bekler.
     void Stop();
 
     /// En son yakalanan çerçevenin ödünç BGRA yüzeyi; seq: kare no (artmazsa yeni kare
@@ -86,6 +87,8 @@ public:
     std::string diagnostics() const;
 
 private:
+    bool StartItem(HWND hwnd, HMONITOR hmon, ID3D11Device* dev, std::string* err);
+
     struct Impl;
     // Paylaşımlı: WGC kare geri çağrısı kendi iş parçacığında GEC gelebilir;
     // lambda zayıf tutar, yayın kapanmışsa dokunmaz (ölçülen çökme 0xc0000409:

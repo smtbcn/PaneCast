@@ -215,12 +215,8 @@ int CaptureSelfTest(double secs, bool otherWindow) {
     HWND target = h;
     std::string targetName = "kendi-pencere";
     if (otherWindow) {
-        const DWORD selfPid = GetCurrentProcessId();
         long long best = -1;
-        for (const WinItem& wi : ShareableWindows(h)) {
-            DWORD pid = 0;
-            GetWindowThreadProcessId(wi.hwnd, &pid);
-            if (pid == selfPid) continue;
+        for (const WinItem& wi : ShareableWindows()) {
             RECT r {};
             GetWindowRect(wi.hwnd, &r);
             const long long area = 1LL * (r.right - r.left) * (r.bottom - r.top);
@@ -295,7 +291,7 @@ int ModemProbe(double secs) {
 }
 
 int ListWindows() {
-    const std::vector<WinItem> wins = ShareableWindows(nullptr);
+    const std::vector<WinItem> wins = ShareableWindows();
     printf("WIN_COUNT=%zu\n", wins.size());
     for (const auto& w : wins) {
         printf("WINDOW hwnd=%llu title=\"%s\" process=%s\n",
@@ -373,7 +369,8 @@ int ServeWindows(double secs, HWND hwnd, int fps, long long bitrate, bool synthe
         printf("ANNOUNCE=%d start=%s %dx%d base=%08x ssrc=%08x\n", ok ? 1 : 0,
                si.sync ? "sync" : "plain", si.width, si.height, si.videoRtpBase,
                static_cast<unsigned>(si.ssrc));
-        if (!ok) st.mirror.Stop();
+        if (ok) st.mirror.OpenMedia();
+        else st.mirror.Stop();
     };
     srv.onIdrRequest = [&st](const std::string& h) {
         printf("IDR host=%s\n", h.c_str());

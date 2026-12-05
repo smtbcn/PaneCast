@@ -5,6 +5,7 @@
 
 #include "Json.h"
 
+#include <atomic>
 #include <optional>
 #include <string>
 
@@ -25,6 +26,9 @@ public:
     bool connected() const { return sock_ != -1; }
     bool connect(const std::string& ipv4, uint16_t port, int timeoutMs = 4000);
     void close();
+    /// Başka iş parçacığından çağrılır: bekleyen readLine'ı hemen döndürür. Soketi
+    /// kapatmaz; kapatma okuyan iş parçacığında kalır.
+    void interrupt();
 
     bool sendLine(const std::string& json);
     /// Bir satır okur; akış kapanır ya da satır tavanı aşılırsa nullopt ve bağlantı kapalı.
@@ -48,7 +52,7 @@ public:
     std::string session() const { return session_; }
 
 private:
-    long long sock_ = -1;
+    std::atomic<long long> sock_ { -1 };
     std::string recv_;
     std::string session_;
 };

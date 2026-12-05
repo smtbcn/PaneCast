@@ -121,6 +121,13 @@ void TvSession::Reject(const std::string& reason) {
     Send(d);
 }
 
+void TvSession::NotifyStopped(const std::string& reason) {
+    JsonObject d;
+    d.set("t", std::string("stopped"));
+    d.set("reason", reason);
+    if (Send(d)) owner_->Log("TV'ye durdurma bildirildi: " + host_);
+}
+
 bool TvSession::AnnounceStart(const StartInfo& info, int timeoutMs) {
     if (!ready_) return false;
     JsonObject o;

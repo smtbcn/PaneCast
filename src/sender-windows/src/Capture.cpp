@@ -81,7 +81,6 @@ ID3D11Texture2D* TextureOfFrame(const wgcap::Direct3D11CaptureFrame& frame) {
 struct ScreenCapture::Impl {
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
-    int maxDim = 0;
 
     // Halka: [0] yaz (FrameArrived), [1] sun (son tamam), [2] kodla (Latest).
     static constexpr int kSlots = 3;
@@ -100,15 +99,45 @@ struct ScreenCapture::Impl {
     uint64_t synIdx = 0;
     bool synthetic = false;
 
+    /// Bir yakalama kaynağı: öğe + havuz + oturum ve iki olay kaydı birlikte açılır ve kapanır.
+    struct Source {
+        wgcap::GraphicsCaptureItem item { nullptr };
+        wgcap::Direct3D11CaptureFramePool pool { nullptr };
+        wgcap::GraphicsCaptureSession session { nullptr };
+        winrt::event_token frameToken {};
+        winrt::event_token closedToken {};
+
+        void Close() {
+            if (session) {
+                try { session.Close(); } catch (...) {}
+                session = nullptr;
+            }
+            if (pool) {
+                if (frameToken.value != 0) {
+                    try { pool.FrameArrived(frameToken); } catch (...) {}   // token aşırı yükü kaydı kaldırır
+                    frameToken = {};
+                }
+                try { pool.Close(); } catch (...) {}
+                pool = nullptr;
+            }
+            if (item) {
+                if (closedToken.value != 0) {
+                    try { item.Closed(closedToken); } catch (...) {}
+                    closedToken = {};
+                }
+                item = nullptr;
+            }
+        }
+    };
+
     wgdx::Direct3D11::IDirect3DDevice dxDev { nullptr };
-    wgcap::GraphicsCaptureItem item { nullptr };
-    wgcap::Direct3D11CaptureFramePool pool { nullptr };
-    wgcap::GraphicsCaptureSession session { nullptr };
-    winrt::event_token frameToken {};
-    winrt::event_token closedToken {};
+    Source src;
 
     std::mutex mu;
-    std::atomic<int> inCb { 0 };   // o anda koşan WGC geri çağrısı
+    // Kare geri çağrısı gövdesini bu kilit altında koşar; Stop `closing`'i aynı kilitle kurar,
+    // yani koşmakta olan geri çağrı bitmeden doku ve bağlam bırakılmaz, sonrakiler hiç girmez.
+    std::mutex cbMu;
+    bool closing = false;
     uint64_t seq = 0;      // mu altında artan kare no
     uint64_t servedSeq = 0;  // Latest'e verilen son kare no: dönüş ancak yeniyse
     bool stopReq = false;
@@ -143,27 +172,86 @@ struct ScreenCapture::Impl {
         for (auto& s : synTex) { if (s) { s->Release(); s = nullptr; } }
     }
 
-    void TeardownSession() {
-        if (session) {
-            try { session.Close(); } catch (...) {}
-            session = nullptr;
-        }
-        if (pool) {
-            if (frameToken.value != 0) {
-                try { pool.FrameArrived(frameToken); } catch (...) {}   // token aşırı yükü kaydı kaldırır
-                frameToken = {};
+    void OnFrame(wgcap::Direct3D11CaptureFramePool const& pool) {
+        std::lock_guard<std::mutex> cb(cbMu);
+        if (closing) return;
+        // Kare, olayı getiren havuzdan alınır: SwitchTarget havuzu değiştirirken eski
+        // havuzun geç gelen olayı yeni nesneye dokunmasın.
+        try {
+            wgcap::Direct3D11CaptureFrame frame = pool.TryGetNextFrame();
+            ID3D11Texture2D* tex = frame ? TextureOfFrame(frame) : nullptr;
+            if (tex) {
+                D3D11_TEXTURE2D_DESC td;
+                tex->GetDesc(&td);
+                ID3D11Texture2D* dst = nullptr;
+                int slot = -1;
+                {   // slot seçimi + kurma: indeksler iki iş parçacığınca döndürülüyor
+                    std::lock_guard<std::mutex> lk(mu);
+                    slot = iWrite;
+                    EnsureSlot(slot, static_cast<int>(td.Width), static_cast<int>(td.Height));
+                    dst = slots[slot];
+                }
+                if (dst) {
+                    ctx->CopyResource(dst, tex);   // GPU kopyası mu kilidi DIŞINDA
+                    std::lock_guard<std::mutex> lk(mu);
+                    const int next = iReady;
+                    iReady = slot;
+                    iWrite = next;
+                }
+                tex->Release();
             }
-            try { pool.Close(); } catch (...) {}
-            pool = nullptr;
+            // Havuz tamponu çabuk serbest: kareyi derhâl kapat.
+            if (frame) try { frame.Close(); } catch (...) {}
+        } catch (winrt::hresult_error const& e) {
+            std::lock_guard<std::mutex> lk(mu);
+            if (firstErr.empty()) firstErr = "kare havuzu: " + winrt::to_string(e.message());
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(mu);
+            if (firstErr.empty()) firstErr = "kare havuzu: bilinmeyen istisna";
         }
-        if (item) {
-            if (closedToken.value != 0) {
-                try { item.Closed(closedToken); } catch (...) {}
-                closedToken = {};
-            }
-            item = nullptr;
+        std::lock_guard<std::mutex> lk(mu);
+        ++seq;
+    }
+
+    /// Öğe için havuz + oturum kurar, olaylara abone olur ve yakalamayı başlatır. Hata
+    /// istisna olarak çıkar ve yarım kurulan parçalar kapatılır; çağıranın elindeki eski
+    /// kaynak bu sürede hiç değişmez.
+    static Source Open(const std::shared_ptr<Impl>& impl, wgcap::GraphicsCaptureItem const& item,
+                       const char** step) {
+        Source s;
+        s.item = item;
+        try {
+            *step = "kare havuzu";
+            // CreateFreeThreaded: Create() FrameArrived'ı kurucu iş parçacığının MESAJ POMPASINA
+            // bağlar; pompa olmayan iş parçacığında kurulduğunda hiç kare gelmiyordu
+            // (ölçüldü: `arrived=0 err=-`, istisna yok).
+            s.pool = wgcap::Direct3D11CaptureFramePool::CreateFreeThreaded(
+                impl->dxDev, wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,  // havuz tampon sayısı: SDK örneğiyle aynı
+                item.Size());
+            *step = "oturum";
+            s.session = s.pool.CreateCaptureSession(item);
+            // Geri çağrılar zayıf tutar: yayın kapandıktan sonra gelen olay bırakılmış Impl'e
+            // yazmasın (ölçülen çökme 0xc0000409).
+            std::weak_ptr<Impl> weak = impl;
+            s.frameToken = s.pool.FrameArrived(
+                [weak](wgcap::Direct3D11CaptureFramePool const& pool, wf::IInspectable const&) {
+                    if (auto keep = weak.lock()) keep->OnFrame(pool);
+                });
+            s.closedToken = s.item.Closed(
+                [weak](wgcap::GraphicsCaptureItem const&, wf::IInspectable const&) {
+                    auto keep = weak.lock();
+                    if (!keep) return;
+                    std::lock_guard<std::mutex> lk(keep->mu);
+                    keep->stopReq = true;   // kaynak kapandı: MirrorSession sourceClosed() ile görür
+                });
+            *step = "başlatma";
+            s.session.StartCapture();
+            return s;
+        } catch (...) {
+            s.Close();
+            throw;
         }
-        dxDev = nullptr;
     }
 };
 
@@ -243,6 +331,14 @@ ID3D11Device* OpenVideoDevice(const std::function<void(const std::string&)>& log
 ScreenCapture::ScreenCapture() = default;ScreenCapture::~ScreenCapture() = default;
 
 bool ScreenCapture::Start(HWND hwnd, ID3D11Device* dev, std::string* err) {
+    return StartItem(hwnd, nullptr, dev, err);
+}
+
+bool ScreenCapture::StartMonitor(HMONITOR hmon, ID3D11Device* dev, std::string* err) {
+    return StartItem(nullptr, hmon, dev, err);
+}
+
+bool ScreenCapture::StartItem(HWND hwnd, HMONITOR hmon, ID3D11Device* dev, std::string* err) {
     impl_ = std::make_shared<Impl>();
     impl_->dev = dev;   // AddRef yok — ömür MirrorSession (aynı sahibi yazar) aşar
     dev->GetImmediateContext(&impl_->ctx);
@@ -255,296 +351,54 @@ bool ScreenCapture::Start(HWND hwnd, ID3D11Device* dev, std::string* err) {
     try {
         step = "D3D aygıtı";
         impl_->dxDev = MakeDirect3DDevice(dev);
-        step = "öğe";
-        impl_->item = ItemForWindow(hwnd);
-        {   // Teşhis: kare gelmemesinin en olası sebebi küçültülmüş/ölçüsü bozuk pencere.
+        step = hwnd ? "öğe" : "monitör";
+        const wgcap::GraphicsCaptureItem item = hwnd ? ItemForWindow(hwnd) : ItemForMonitor(hmon);
+        const wg::SizeInt32 sz = item.Size();
+        char b[192];
+        if (hwnd) {   // Teşhis: kare gelmemesinin en olası sebebi küçültülmüş/ölçüsü bozuk pencere.
             RECT wr {};
             GetWindowRect(hwnd, &wr);
-            const wg::SizeInt32 sz = impl_->item.Size();
-            char b[192];
-            snprintf(b, sizeof(b),
-                     "item=%dx%d rect=%ldx%ld iconic=%d cloaked=%d", sz.Width, sz.Height,
-                     static_cast<long>(wr.right - wr.left), static_cast<long>(wr.bottom - wr.top),
-                     IsIconic(hwnd) ? 1 : 0, [&] {
-                         int c = 0;
-                         DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &c, sizeof(c));
-                         return c;
-                     }());
-            impl_->diag = b;
+            int cloaked = 0;
+            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+            snprintf(b, sizeof(b), "item=%dx%d rect=%ldx%ld iconic=%d cloaked=%d", sz.Width,
+                     sz.Height, static_cast<long>(wr.right - wr.left),
+                     static_cast<long>(wr.bottom - wr.top), IsIconic(hwnd) ? 1 : 0, cloaked);
+        } else {
+            snprintf(b, sizeof(b), "monitor item=%dx%d", sz.Width, sz.Height);
         }
-        // CreateFreeThreaded: Create() FrameArrived'ı kurucu iş parçacığının MESAJ POMPASINA
-        // bağlar; yayın işçisi/pompa olmayan iş parçacığında kurulduğunda hiç kare
-        // gelmiyordu (ölçüldü: `arrived=0 err=-`, istisna yok).
-        step = "kare havuzu";
-        impl_->pool = wgcap::Direct3D11CaptureFramePool::CreateFreeThreaded(
-            impl_->dxDev, wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,  // havuz tampon sayısı: SDK örneğiyle aynı
-            impl_->item.Size());
-        step = "oturum";
-        impl_->session = impl_->pool.CreateCaptureSession(impl_->item);
-
-        const wg::SizeInt32 baseSize = impl_->item.Size();
-        Impl* self = impl_.get();
-        self->maxDim = baseSize.Width > baseSize.Height ? baseSize.Width : baseSize.Height;
-
-        std::weak_ptr<Impl> weak = impl_;
-        impl_->frameToken = impl_->pool.FrameArrived(
-            [weak](wgcap::Direct3D11CaptureFramePool const&, wf::IInspectable const&) {
-                auto keep = weak.lock();
-                if (!keep) return;                 // yayın çoktan kapatıldı
-                Impl* self = keep.get();
-                self->inCb.fetch_add(1);
-                struct Guard {
-                    Impl* p;
-                    ~Guard() { p->inCb.fetch_sub(1); }
-                } guard {self};
-                // Gerçek kare havuzdan alınır: event yalnız bildirim taşır.
-                try {
-                    wgcap::Direct3D11CaptureFrame frame = self->pool.TryGetNextFrame();
-                    ID3D11Texture2D* tex = TextureOfFrame(frame);
-                    if (tex) {
-                        D3D11_TEXTURE2D_DESC td;
-                        tex->GetDesc(&td);
-                        ID3D11Texture2D* dst = nullptr;
-                        int slot = -1;
-                        {   // slot seçimi + kurma: indeksler iki iş parçacığınca döndürülüyor
-                            std::lock_guard<std::mutex> lk(self->mu);
-                            slot = self->iWrite;
-                            self->EnsureSlot(slot, static_cast<int>(td.Width),
-                                             static_cast<int>(td.Height));
-                            dst = self->slots[slot];
-                        }
-                        if (dst) {
-                            self->ctx->CopyResource(dst, tex);   // GPU kopyası kilit DIŞINDA
-                            std::lock_guard<std::mutex> lk(self->mu);
-                            const int next = self->iReady;
-                            self->iReady = slot;
-                            self->iWrite = next;
-                        }
-                        tex->Release();
-                    }
-                    // Havuz tamponu çabuk serbest: kareyi derhâl kapat.
-                    try { frame.Close(); } catch (...) {}
-                } catch (winrt::hresult_error const& e) {
-                    std::lock_guard<std::mutex> lk(self->mu);
-                    if (self->firstErr.empty())
-                        self->firstErr = "kare havuzu: " + winrt::to_string(e.message());
-                } catch (...) {
-                    std::lock_guard<std::mutex> lk(self->mu);
-                    if (self->firstErr.empty()) self->firstErr = "kare havuzu: bilinmeyen istisna";
-                }
-                std::lock_guard<std::mutex> lk(self->mu);
-                ++self->seq;
-            });
-
-        impl_->closedToken = impl_->item.Closed(
-            [weak](wf::IInspectable const&, wf::IInspectable const&) {
-                auto keep = weak.lock();
-                if (!keep) return;
-                Impl* self = keep.get();
-                std::lock_guard<std::mutex> lk(self->mu);
-                self->stopReq = true;   // pencere kapandı: MirrorSession Latest'te görür
-            });
-
-        impl_->session.StartCapture();
-        return true;
-    } catch (winrt::hresult_error const& e) {
-        char code[24];
-        snprintf(code, sizeof(code), " (0x%08X)", static_cast<unsigned>(e.code().value));
-        if (err) *err = std::string(step) + ": " + winrt::to_string(e.message()) + code;
-        impl_->TeardownSession();
-        impl_->ctx->Release();
-        impl_.reset();
-        return false;
-    } catch (...) {
-        if (err) *err = "WGC başlatılamadı";
-        impl_->TeardownSession();
-        impl_->ctx->Release();
-        impl_.reset();
-        return false;
-    }
-}
-
-bool ScreenCapture::StartMonitor(HMONITOR hmon, ID3D11Device* dev, std::string* err) {
-    impl_ = std::make_shared<Impl>();
-    impl_->dev = dev;
-    dev->GetImmediateContext(&impl_->ctx);
-    if (!impl_->ctx) { impl_.reset(); if (err) *err = "device context yok"; return false; }
-
-    const char* step = "?";
-    try {
-        step = "D3D aygıtı";
-        impl_->dxDev = MakeDirect3DDevice(dev);
-        step = "monitör";
-        impl_->item = ItemForMonitor(hmon);
-        const wg::SizeInt32 sz = impl_->item.Size();
-        char b[128];
-        snprintf(b, sizeof(b), "monitor item=%dx%d", sz.Width, sz.Height);
         impl_->diag = b;
-
-        step = "kare havuzu";
-        impl_->pool = wgcap::Direct3D11CaptureFramePool::CreateFreeThreaded(
-            impl_->dxDev, wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, impl_->item.Size());
-        step = "oturum";
-        impl_->session = impl_->pool.CreateCaptureSession(impl_->item);
-
-        const wg::SizeInt32 baseSize = impl_->item.Size();
-        Impl* self = impl_.get();
-        self->maxDim = baseSize.Width > baseSize.Height ? baseSize.Width : baseSize.Height;
-
-        std::weak_ptr<Impl> weak = impl_;
-        impl_->frameToken = impl_->pool.FrameArrived(
-            [weak](wgcap::Direct3D11CaptureFramePool const&, wf::IInspectable const&) {
-                auto keep = weak.lock();
-                if (!keep) return;
-                Impl* self = keep.get();
-                self->inCb.fetch_add(1);
-                struct Guard {
-                    Impl* p;
-                    ~Guard() { p->inCb.fetch_sub(1); }
-                } guard {self};
-                try {
-                    wgcap::Direct3D11CaptureFrame frame = self->pool.TryGetNextFrame();
-                    ID3D11Texture2D* tex = TextureOfFrame(frame);
-                    if (tex) {
-                        D3D11_TEXTURE2D_DESC td;
-                        tex->GetDesc(&td);
-                        ID3D11Texture2D* dst = nullptr;
-                        int slot = -1;
-                        {
-                            std::lock_guard<std::mutex> lk(self->mu);
-                            slot = self->iWrite;
-                            self->EnsureSlot(slot, static_cast<int>(td.Width),
-                                             static_cast<int>(td.Height));
-                            dst = self->slots[slot];
-                        }
-                        if (dst) {
-                            self->ctx->CopyResource(dst, tex);
-                            std::lock_guard<std::mutex> lk(self->mu);
-                            const int next = self->iReady;
-                            self->iReady = slot;
-                            self->iWrite = next;
-                        }
-                        tex->Release();
-                    }
-                    try { frame.Close(); } catch (...) {}
-                } catch (winrt::hresult_error const& e) {
-                    std::lock_guard<std::mutex> lk(self->mu);
-                    if (self->firstErr.empty())
-                        self->firstErr = "kare havuzu: " + winrt::to_string(e.message());
-                } catch (...) {
-                    std::lock_guard<std::mutex> lk(self->mu);
-                    if (self->firstErr.empty()) self->firstErr = "kare havuzu: bilinmeyen istisna";
-                }
-                std::lock_guard<std::mutex> lk(self->mu);
-                ++self->seq;
-            });
-
-        impl_->closedToken = impl_->item.Closed(
-            [weak](wf::IInspectable const&, wf::IInspectable const&) {
-                auto keep = weak.lock();
-                if (!keep) return;
-                Impl* self = keep.get();
-                std::lock_guard<std::mutex> lk(self->mu);
-                self->stopReq = true;
-            });
-
-        impl_->session.StartCapture();
+        impl_->src = Impl::Open(impl_, item, &step);
         return true;
     } catch (winrt::hresult_error const& e) {
         char code[24];
         snprintf(code, sizeof(code), " (0x%08X)", static_cast<unsigned>(e.code().value));
         if (err) *err = std::string(step) + ": " + winrt::to_string(e.message()) + code;
-        impl_->TeardownSession();
-        impl_->ctx->Release();
-        impl_.reset();
-        return false;
     } catch (...) {
         if (err) *err = "WGC başlatılamadı";
-        impl_->TeardownSession();
-        impl_->ctx->Release();
-        impl_.reset();
-        return false;
     }
+    impl_->dxDev = nullptr;
+    impl_->ctx->Release();
+    impl_.reset();
+    return false;
 }
 
 bool ScreenCapture::SwitchTarget(HWND hwnd, HMONITOR hmon) {
-    if (!impl_ || !impl_->dev) return false;
+    if (!impl_ || impl_->synthetic) return false;
+    // Yeni kaynak önce tamamen kurulur; kurulamazsa eski kaynak yakalamayı sürdürür.
+    Impl::Source next;
     try {
-        wgcap::GraphicsCaptureItem newItem = (hwnd != nullptr) ? ItemForWindow(hwnd) : ItemForMonitor(hmon);
-        if (!newItem) return false;
-
-        impl_->TeardownSession();
-        {
-            // Eski kaynağın "kapandı" bayrağı yeni hedefe taşınmasın (ölü pencereden aynı
-            // uygulamanın başka penceresine geçişte yayın kendini durdurmasın).
-            std::lock_guard<std::mutex> lk(impl_->mu);
-            impl_->stopReq = false;
-        }
-        impl_->dxDev = MakeDirect3DDevice(impl_->dev);
-        impl_->item = newItem;
-        impl_->pool = wgcap::Direct3D11CaptureFramePool::CreateFreeThreaded(
-            impl_->dxDev, wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, impl_->item.Size());
-        impl_->session = impl_->pool.CreateCaptureSession(impl_->item);
-
-        const wg::SizeInt32 baseSize = impl_->item.Size();
-        impl_->maxDim = baseSize.Width > baseSize.Height ? baseSize.Width : baseSize.Height;
-
-        std::weak_ptr<Impl> weak = impl_;
-        impl_->frameToken = impl_->pool.FrameArrived(
-            [weak](wgcap::Direct3D11CaptureFramePool const&, wf::IInspectable const&) {
-                auto keep = weak.lock();
-                if (!keep) return;
-                Impl* self = keep.get();
-                self->inCb.fetch_add(1);
-                struct Guard {
-                    Impl* p;
-                    ~Guard() { p->inCb.fetch_sub(1); }
-                } guard {self};
-                try {
-                    wgcap::Direct3D11CaptureFrame frame = self->pool.TryGetNextFrame();
-                    ID3D11Texture2D* tex = TextureOfFrame(frame);
-                    if (tex) {
-                        D3D11_TEXTURE2D_DESC td;
-                        tex->GetDesc(&td);
-                        ID3D11Texture2D* dst = nullptr;
-                        int slot = -1;
-                        {
-                            std::lock_guard<std::mutex> lk(self->mu);
-                            slot = self->iWrite;
-                            self->EnsureSlot(slot, static_cast<int>(td.Width),
-                                             static_cast<int>(td.Height));
-                            dst = self->slots[slot];
-                        }
-                        if (dst) {
-                            self->ctx->CopyResource(dst, tex);
-                            std::lock_guard<std::mutex> lk(self->mu);
-                            const int next = self->iReady;
-                            self->iReady = slot;
-                            self->iWrite = next;
-                        }
-                        tex->Release();
-                    }
-                    try { frame.Close(); } catch (...) {}
-                } catch (...) {}
-                std::lock_guard<std::mutex> lk(self->mu);
-                ++self->seq;
-            });
-
-        impl_->closedToken = impl_->item.Closed(
-            [weak](wf::IInspectable const&, wf::IInspectable const&) {
-                auto keep = weak.lock();
-                if (!keep) return;
-                Impl* self = keep.get();
-                std::lock_guard<std::mutex> lk(self->mu);
-                self->stopReq = true;
-            });
-
-        impl_->session.StartCapture();
-        return true;
+        const char* step = "?";
+        next = Impl::Open(impl_, hwnd ? ItemForWindow(hwnd) : ItemForMonitor(hmon), &step);
     } catch (...) {
         return false;
     }
+    impl_->src.Close();
+    impl_->src = next;
+    // Eski kaynağın "kapandı" bayrağı yeni hedefe taşınmasın (ölü pencereden aynı
+    // uygulamanın başka penceresine geçişte yayın kendini durdurmasın).
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->stopReq = false;
+    return true;
 }
 
 bool ScreenCapture::StartSynthetic(int width, int height, ID3D11Device* dev, std::string* err) {
@@ -592,10 +446,13 @@ bool ScreenCapture::StartSynthetic(int width, int height, ID3D11Device* dev, std
 
 void ScreenCapture::Stop() {
     if (!impl_) return;
-    // Bırakmadan önce o anda koşan kare/kapanma geri çağrısının bitmesi beklenir.
-    const ULONGLONG deadline = GetTickCount64() + 1000;
-    while (impl_->inCb.load() > 0 && GetTickCount64() < deadline) Sleep(2);
-    impl_->TeardownSession();
+    // Koşan kare geri çağrısı bitene dek beklenir; sonra gelenler `closing` görüp çıkar.
+    {
+        std::lock_guard<std::mutex> cb(impl_->cbMu);
+        impl_->closing = true;
+    }
+    impl_->src.Close();
+    impl_->dxDev = nullptr;
     impl_->ReleaseTextures();
     impl_->ctx->Release();
     impl_.reset();

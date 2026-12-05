@@ -73,6 +73,8 @@ public:
     bool Send(const JsonObject& obj);
     /// Yayın açılamayınca TV'ye gerekçe bildirilir; boşuna akış beklenmez.
     void Reject(const std::string& reason);
+    /// Yayını bilgisayar bitirdi: TV son karede donmasın, listesine dönsün (Mac notifyStopped).
+    void NotifyStopped(const std::string& reason);
 
     /// Akış parametrelerini TV'nin kendi bağlantısına yazar, `started`/`cap_error` bekler.
     /// Bağlantı kapanır ya da süre dolarsa false — bekleyen istek askıda kalmaz.

@@ -32,14 +32,18 @@ inline BOOL CALLBACK CollectWindowCb(HWND h, LPARAM lp) {
     // `arrived=0` ve DWM çerçevesi 1920x360 gibi bozuk ölçüler).
     if (IsIconic(h)) return TRUE;
     if (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+    // Kendi pencerelerimiz hem listede yer almaz hem de GetWindowTextW'ye hiç gitmez:
+    // aynı süreçteki pencere için bu çağrı WM_GETTEXT'i arayüz iş parçacığına gönderip
+    // bekliyor; arayüz bu iş parçacığını join ederken kapanış kilitleniyordu (ölçüldü).
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid == GetCurrentProcessId()) return TRUE;
     int cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
         cloaked != 0)
         return TRUE;
     WCHAR title[256] = {};
     if (GetWindowTextW(h, title, 256) < 1) return TRUE;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
     std::string pname;
     HANDLE pr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (pr) {
@@ -52,8 +56,8 @@ inline BOOL CALLBACK CollectWindowCb(HWND h, LPARAM lp) {
     return TRUE;
 }
 
-/// `skip` kendi penceresi: kullanıcı kendi uygulamasını yayın kaynağı olarak görmemeli.
-inline std::vector<WinItem> ShareableWindows(HWND skip) {
+/// Bu sürecin pencereleri dışarıda kalır: kullanıcı kendi uygulamasını yayın kaynağı olarak görmemeli.
+inline std::vector<WinItem> ShareableWindows() {
     std::vector<WinItem> all;
     HDESK hDesk = OpenDesktopW(L"Default", 0, FALSE, DESKTOP_ENUMERATE | DESKTOP_READOBJECTS);
     if (hDesk) {
@@ -62,12 +66,7 @@ inline std::vector<WinItem> ShareableWindows(HWND skip) {
     } else {
         EnumWindows(&CollectWindowCb, reinterpret_cast<LPARAM>(&all));
     }
-    std::vector<WinItem> out;
-    for (const WinItem& w : all) {
-        if (skip && w.hwnd == skip) continue;
-        out.push_back(w);
-    }
-    return out;
+    return all;
 }
 
 }  // namespace atvm

@@ -95,7 +95,7 @@ void MirrorSession::CloseSocket() {
 void MirrorSession::OnEncodedAccessUnit(const uint8_t* au, size_t len, int frameIndex, bool key) {
     (void)frameIndex;
     (void)key;
-    if (!sender_) return;
+    if (!mediaOpen_.load() || !sender_) return;
     const size_t sent = sender_->SendAnnexB(au, len, HostSeconds());
     if (sent > 0) {
         rtpPackets_ = sender_->packetsSent();
@@ -104,9 +104,18 @@ void MirrorSession::OnEncodedAccessUnit(const uint8_t* au, size_t len, int frame
 }
 
 bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std::string* err) {
+    std::lock_guard<std::mutex> lk(lifeMu_);
+    if (running_.load() || pace_.joinable()) {
+        if (err) *err = "yayın zaten sürüyor";
+        return false;
+    }
     settings_ = settings;
     profile_ = ProfileForWindow(settings_.hwnd, settings_);
     epoch_ = SessionEpoch::Now(HostSeconds());
+    error_.clear();
+    selfStopped_.store(false);
+    mediaOpen_.store(false);
+    audioPackets_.store(0);
 
     OpenSocket(err);
     if (sock_ == INVALID_SOCKET) return false;   // OpenSocket hata açıklamasını yazdı
@@ -123,6 +132,31 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
     sender_ = std::make_unique<RtpVideoSender>(sock_, dst, ssrc_,
                                                RtpVideoSender::kVideoPayloadType, epoch_);
 
+    // Kodlayıcının kendi tanısı (ProcessOutput hr'sı vb.) arayüz günlüğüne düşsün:
+    // GUI'de `produced=0` ama `evHave=1` görüldü — hata kodu olmadan neden olduğu bulunamıyordu.
+    encoder_.SetLog(settings_.onLog);
+    std::string stepErr;
+    auto onOut = [this](const uint8_t* au, size_t len, int idx, bool key) {
+        OnEncodedAccessUnit(au, len, idx, key);
+    };
+    bool ok = encoder_.Open(dev, profile_, std::move(onOut), &stepErr, settings_.codecCandidate);
+    if (!ok) {
+        stepErr = "kodlayıcı açılmadı: " + stepErr;
+    } else {
+        ok = settings_.synthetic
+                 ? capture_.StartSynthetic(profile_.width, profile_.height, dev, &stepErr)
+                 : (settings_.hwnd != nullptr ? capture_.Start(settings_.hwnd, dev, &stepErr)
+                                              : capture_.StartMonitor(settings_.hmon, dev, &stepErr));
+        if (!ok) stepErr = "yakalama açılmadı: " + stepErr;
+    }
+    if (!ok) {
+        error_ = stepErr;
+        if (settings_.onLog) settings_.onLog(stepErr);
+        StopLocked();
+        if (err) *err = stepErr;
+        return false;
+    }
+
     // Ses: yalnız yayındaki pencerenin süreç ağacının oturumları yakalanır (ADR-007).
     // Oturum-çevrimiçi olamayabilir (sessiz uygulama) — o durumda hatayı sessiz geçmeyiz.
     if (settings_.audioPid != 0) {
@@ -132,55 +166,14 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
         audioSender_ = std::make_unique<RtpAudioSender>(sock_, dst, audioSsrc_, epoch_);
         audioSender_->SetLog(settings_.onLog);
         std::string aerr;
-        const DWORD pid = static_cast<DWORD>(settings_.audioPid);
-        if (audio_.Start(pid,
-                         [this](const int16_t* pcm, size_t frames, double hostSeconds) {
-                             if (audioSender_) audioSender_->SendPcm(pcm, frames, hostSeconds);
-                         },
-                         settings_.onLog, &aerr, settings_.muteLocalAudio)) {
-            audioOn_.store(true);
-        } else {
+        if (!StartAudio(static_cast<DWORD>(settings_.audioPid), &aerr)) {
             if (settings_.onLog) settings_.onLog("ses yakalama açılamadı: " + aerr);
             audioSender_.reset();
             audioSsrc_ = 0;
         }
     }
 
-    std::string encErr;
-    auto onOut = [this](const uint8_t* au, size_t len, int idx, bool key) {
-        OnEncodedAccessUnit(au, len, idx, key);
-    };
-    // Kodlayıcının kendi tanısı (ProcessOutput hr'sı vb.) arayüz günlüğüne düşsün:
-    // GUI'de `produced=0` ama `evHave=1` görüldü — hata kodu olmadan neden olduğu bulunamıyordu.
-    encoder_.SetLog(settings_.onLog);
-    if (!encoder_.Open(dev, profile_, std::move(onOut), &encErr, settings_.codecCandidate)) {
-        if (settings_.onLog) settings_.onLog("kodlayıcı açılmadı: " + encErr);
-        error_ = encErr;
-        CloseSocket();
-        sender_.reset();
-        if (err) *err = encErr;
-        return false;
-    }
-    std::string capErr;
-    const bool capOk = settings_.synthetic
-                           ? capture_.StartSynthetic(profile_.width, profile_.height, dev, &capErr)
-                           : (settings_.hwnd != nullptr
-                                  ? capture_.Start(settings_.hwnd, dev, &capErr)
-                                  : capture_.StartMonitor(settings_.hmon, dev, &capErr));
-    if (!capOk) {
-        error_ = capErr;
-        if (settings_.onLog) settings_.onLog("yakalama açılmadı: " + capErr);
-        audio_.Stop();
-        encoder_.Stop();
-        CloseSocket();
-        sender_.reset();
-        audioSender_.reset();
-        audioOn_.store(false);
-        if (err) *err = capErr;
-        return false;
-    }
     running_.store(true);
-    selfStopped_.store(false);
     pace_ = std::thread([this] { PaceLoop(); });
     if (settings_.onLog) {
         settings_.onLog("yayın hattı hazır: " + settings_.mediaHost + ":" +
@@ -190,20 +183,41 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
     return true;
 }
 
+bool MirrorSession::StartAudio(DWORD pid, std::string* err) {
+    const bool ok = audio_.Start(
+        pid,
+        [this](const int16_t* pcm, size_t frames, double hostSeconds) {
+            if (!mediaOpen_.load() || !audioSender_) return;
+            audioSender_->SendPcm(pcm, frames, hostSeconds);
+            audioPackets_.store(audioSender_->packetsSent());
+        },
+        settings_.onLog, err, settings_.muteLocalAudio);
+    audioOn_.store(ok);
+    return ok;
+}
+
+void MirrorSession::OpenMedia() {
+    mediaOpen_.store(true);
+    RequestKeyframe();
+}
+
 void MirrorSession::PaceLoop() {
     // Döngü gövdesi sarmalanır: C++/WinRT hataları İSTİSNA atar ve iş parçacığında
     // yakalanmayan istisna terminate → abort → 0xc0000409 ile süreci düşürüyor
     // (ölçüldü 0.2.14: durdur→başlat döngülerinde çökme). Şimdi adıyla günlüğe yazılır
     // ve yayın kapanır; süreç ayakta kalır.
+    // Kendiliğinden biten döngü (istisna ya da kapanan kaynak) selfStopped bırakır; iş
+    // parçacığı yine de Stop'ta join edilir.
     try {
         PaceBody();
     } catch (const std::exception& e) {
-        running_.store(false);
+        selfStopped_.store(true);
         if (settings_.onLog) settings_.onLog(std::string("yayın iş parçacığı istisnası: ") + e.what());
     } catch (...) {
-        running_.store(false);
+        selfStopped_.store(true);
         if (settings_.onLog) settings_.onLog("yayın iş parçacığı istisnası: bilinmeyen");
     }
+    if (selfStopped_.load()) running_.store(false);
 }
 
 void MirrorSession::PaceBody() {
@@ -293,49 +307,53 @@ void MirrorSession::RequestKeyframe() {
 }
 
 bool MirrorSession::SwitchTarget(HWND hwnd, HMONITOR hmon) {
+    std::lock_guard<std::mutex> lk(lifeMu_);
     if (!running_.load()) return false;
-    const bool ok = capture_.SwitchTarget(hwnd, hmon);
-    if (ok) {
-        settings_.hwnd = hwnd;
-        settings_.hmon = hmon;
-        RequestKeyframe();
-        if (hwnd) {
-            DWORD apid = 0;
-            GetWindowThreadProcessId(hwnd, &apid);
-            if (apid != 0 && apid != settings_.audioPid) {
-                settings_.audioPid = apid;
-                audio_.Stop();
-                std::string aerr;
-                if (audio_.Start(apid,
-                                 [this](const int16_t* pcm, size_t frames, double hostSeconds) {
-                                     if (audioSender_) audioSender_->SendPcm(pcm, frames, hostSeconds);
-                                 },
-                                 settings_.onLog, &aerr, settings_.muteLocalAudio)) {
-                    audioOn_.store(true);
-                }
-            }
+    if (!capture_.SwitchTarget(hwnd, hmon)) {
+        if (settings_.onLog) settings_.onLog("yeni hedef yakalanamadı; önceki kaynak yayında kalıyor");
+        return false;
+    }
+    settings_.hwnd = hwnd;
+    settings_.hmon = hmon;
+    RequestKeyframe();
+    if (hwnd && audioSender_) {
+        DWORD apid = 0;
+        GetWindowThreadProcessId(hwnd, &apid);
+        if (apid != 0 && apid != settings_.audioPid) {
+            settings_.audioPid = apid;
+            audio_.Stop();
+            std::string aerr;
+            if (!StartAudio(apid, &aerr) && settings_.onLog)
+                settings_.onLog("ses yakalama açılamadı: " + aerr);
         }
     }
-    return ok;
+    return true;
 }
 
 void MirrorSession::Stop() {
+    std::lock_guard<std::mutex> lk(lifeMu_);
+    StopLocked();
+}
+
+void MirrorSession::StopLocked() {
     // Adım adımı günlük: durdurma sırasında çökme ölçüldü (0xc0000409) ve hangi
     // bırakmanın öldürdüğü ancak son satırdan bulunabiliyordu.
     auto note = [this](const char* step) {
         if (settings_.onLog) settings_.onLog(std::string("durdurma: ") + step);
     };
     note("iş parçacığı");
-    if (running_.exchange(false)) {
+    running_.store(false);
+    mediaOpen_.store(false);
+    // Döngü kendiliğinden bitmiş olsa da iş parçacığı join edilir: joinable kalan
+    // std::thread bir sonraki Start'ta atanınca terminate ediyordu.
+    if (pace_.joinable()) {
         // Kendini-join koruması: pace iş parçacığı durdurmaya kendi içinden ulaşırsa
         // std::thread::join() "resource deadlock would occur" atıyor ve süreç çöküyor
         // (ölçüldü 0.2.14). Site adıyla loglanır, join yerine detach edilir.
-        if (pace_.joinable()) {
-            if (pace_.get_id() == std::this_thread::get_id()) {
-                if (settings_.onLog) settings_.onLog("kendi kendine join engellendi: pace");
-                pace_.detach();
-            } else pace_.join();
-        }
+        if (pace_.get_id() == std::this_thread::get_id()) {
+            if (settings_.onLog) settings_.onLog("kendi kendine join engellendi: pace");
+            pace_.detach();
+        } else pace_.join();
     }
     note("ses");
     audio_.Stop();        // yakalama iş parçacığı soketi kullanır: soketten önce durur

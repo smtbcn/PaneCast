@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -59,18 +60,24 @@ public:
     MirrorSession(const MirrorSession&) = delete;
     MirrorSession& operator=(const MirrorSession&) = delete;
 
-    /// Yayınlama hattını kurar ve hızlandırıcı iş parçacığını koşar.
+    /// Yayınlama hattını kurar ve hızlandırıcı iş parçacığını koşar. Medya, OpenMedia()
+    /// çağrılana dek ağa çıkmaz (Mac gibi TV `started` demeden paket gönderilmez).
+    /// Yayın zaten sürüyorsa false döner.
     bool Start(ID3D11Device* dev, const MirrorSettings& settings, std::string* err);
+    /// TV `started` dedi: görüntü ve ses gönderilmeye başlar, ilk kare anahtar karedir.
+    void OpenMedia();
     /// TV'nin idr_request'i: sonraki kare anahtar kare.
     void RequestKeyframe();
-    /// Yayın sırasında hedefi kesintisiz değiştirir (pencere veya monitör).
+    /// Yayın sırasında hedefi kesintisiz değiştirir (pencere veya monitör). Başarısızsa
+    /// eski hedef yayında kalır.
     bool SwitchTarget(HWND hwnd, HMONITOR hmon = nullptr);
     /// kaynak bırakma sırası (ADR kuralları): yakalama → kodlayıcı → soket.
     void Stop();
 
     bool running() const { return running_; }
-    /// Pacer kendi kendine durduysa (kaynak pencere kapandı) arayüz de yayını
+    /// Pacer kendi kendine durduysa (kaynak pencere kapandı ya da istisna) arayüz de yayını
     /// sonlandırıp TV'ye bildirmeli: bu ayrım yoksa UI "yayında" görünmeye devam eder.
+    /// Bu durumda running() da false olur.
     bool selfStopped() const { return selfStopped_.load(); }
     uint32_t videoRtpBase() const { return epoch_.videoBase(); }
     /// `start.ssrc`: alıcı bu değerle RTP akışını kilitler (0 = alıcı test moduna düşer).
@@ -81,7 +88,7 @@ public:
     uint32_t audioSsrc() const { return audioSsrc_; }
     uint32_t audioRtpBase() const { return epoch_.audioBase(); }
     AppAudioTap::Snapshot audioStats() const { return audio_.snapshot(); }
-    uint32_t audioPacketsSent() const { return audioSender_ ? audioSender_->packetsSent() : 0; }
+    uint32_t audioPacketsSent() const { return audioPackets_.load(); }
 
     // Telemetri: kodlama gecikmesi ve hattan geçen paketler.
     double encodeP50Ms() const;
@@ -101,7 +108,12 @@ private:
     void OnEncodedAccessUnit(const uint8_t* au, size_t len, int frameIndex, bool key);
     void OpenSocket(std::string* err);
     void CloseSocket();
+    bool StartAudio(DWORD pid, std::string* err);
+    void StopLocked();
 
+    /// Start/Stop/SwitchTarget aynı anda koşamaz: UI, TV'nin başlattığı yol ve işçi iş
+    /// parçacığı üçü de bu girişleri çağırıyor.
+    std::mutex lifeMu_;
     MirrorSettings settings_;
     EncodeProfile profile_;
     SessionEpoch epoch_;
@@ -118,6 +130,8 @@ private:
     uint32_t audioSsrc_ = 0;
     std::atomic<bool> audioOn_ { false };
     std::atomic<bool> selfStopped_ { false };
+    std::atomic<bool> mediaOpen_ { false };
+    std::atomic<uint32_t> audioPackets_ { 0 };
     std::atomic<int> rtpPackets_{0};
     std::atomic<size_t> rtpBytes_{0};
 };
