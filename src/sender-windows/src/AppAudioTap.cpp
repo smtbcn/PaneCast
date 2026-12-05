@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -150,6 +151,7 @@ void ConsiderCoreWindow(HWND w, CoreFind* f, bool matchTitle) {
 
 constexpr size_t kBlock = 240;          // 5 ms @48 kHz (Mac AudioRtp.samplesPerPacket)
 constexpr size_t kMaxPend = 4800;       // 100 ms: bu taşarsa en eski atılır (kilitlenme değil)
+constexpr size_t kCatchUp = 960;        // 20 ms: birikme bunu aşarsa turda birden çok blok
 constexpr size_t kRamp = 144;           // 3 ms: sessizliğe giriş/çıkış rampası
 
 /// Yerel susturmanın Windows karşılığı. Oturum susturması (SetMute) ve ses düzeyi 0, process
@@ -204,13 +206,13 @@ struct Shared {
         double cur = hold.load();
         while (cur < until && !hold.compare_exchange_weak(cur, until)) {}
     }
-    /// Oturumun sesi yakalamaya giriyor mu (kısılacak küme). Sistem sesleri oturumu (bildirim,
-    /// aygıt takıldı sesi) pencere yayınında hiçbir ağaca ait sayılmaz; EXCLUDE kipinde ise
-    /// yakalamaya girer: sanal ekran açılırken Explorer'ın çaldığı "aygıt bağlandı" sesi
+    /// Oturumun sesi yakalamaya giriyor mu (kısılacak küme). EXCLUDE kipinde her sistem sesleri
+    /// oturumu yakalamaya girer: sanal ekran açılırken Explorer'ın çaldığı "aygıt bağlandı" sesi
     /// kısılmadan karışıyor, koruma tetikleniyor ve yerel kısma bütün yayın için bırakılıyordu
-    /// (ölçüldü 05.12.2026: ses hem PC'den hem TV'den).
+    /// (ölçüldü 05.12.2026: ses hem PC'den hem TV'den). Pencere yayınında sistem sesleri
+    /// oturumu da süreç kimliğiyle karar verir: hedefin kendi uyarı sesi ağacın içindedir.
     bool Captured(DWORD pid, bool systemSounds) {
-        if (systemSounds) return exclude;
+        if (systemSounds && exclude) return true;
         std::lock_guard<std::mutex> lk(treeMu);
         return (tree.count(pid) != 0) != exclude;
     }
@@ -577,7 +579,7 @@ struct Tracked {
     bool duckFailed = false;        // kısma yazılamadı: yeniden denenmez (koruma devreye girer)
     bool muted = false;             // kullanıcı karıştırıcıdan susturmuş
     bool active = false;            // oturumda akış çalışıyor
-    bool systemSounds = false;      // sistem sesleri oturumu (yalnız EXCLUDE kipinde izlenir)
+    bool systemSounds = false;      // sistem sesleri oturumu (EXCLUDE kipinde hep, pencere yayınında hedef ağacındaysa izlenir)
     float user = 1.f;               // kullanıcının düzeyi
     float set = kDuck;              // bizim uyguladığımız (user * kDuck)
     bool seen = false;
@@ -749,7 +751,7 @@ private:
         const bool exclude = sh_->exclude;
         // Shared::Captured ile aynı kural (ağaç burada kilitsiz, yerel kopyadan okunur).
         auto captured = [&](const SessionRef& s) {
-            return s.systemSounds ? exclude : (tree.count(s.pid) > 0) != exclude;
+            return (s.systemSounds && exclude) || (tree.count(s.pid) > 0) != exclude;
         };
         // Yakalanan küme dışında kısık görünen oturum (çöken önceki koşum, ağaçtan çıkan süreç)
         // kullanıcının uygulamasıdır: açılır.
@@ -1196,7 +1198,13 @@ void AppAudioTap::Loop() {
     pend.reserve(kMaxPend * 2 + 4096);
     // Sleep(2) varsayılan zamanlayıcı çözünürlüğüyle (~15,6 ms) gerçekte 15 ms'de bir uyanır:
     // 5 ms'lik paketler o zaman 3'lü demetler hâlinde yola çıkar ve alıcı onları "geç" sayar.
+    // Windows 11 timeBeginPeriod'u süreç penceresi görünmezken garanti etmiyor: tur bekleyişi
+    // yüksek çözünürlüklü zamanlayıcıyla yapılır, Sleep yalnız yedek.
     timeBeginPeriod(1);
+    const std::unique_ptr<void, decltype(&CloseHandle)> turnTimer(
+        CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                               TIMER_ALL_ACCESS),
+        &CloseHandle);
 
     const auto captureFailed = [&](HRESULT h) {
         ++errStreak;
@@ -1370,11 +1378,17 @@ void AppAudioTap::Loop() {
             }
         }
 
-        // 3) Her turda EN FAZLA bir 5 ms'lik blok gönderilir. Döngü "ne kadar veri birikmişse
-        // o kadar" gönderirse paketler demet hâlinde yola çıkar; alıcı geç kalan paketleri
-        // gizlemeye başlar ve ses boğuk/çatlak duyulur (ölçüldü: titreşim payı 60 ms tavan,
-        // gizlenen paket 113). Kuyruk taşıyarak yakalanan tur, birikmeyi sönümler.
-        if (pend.size() >= kBlock * kChannels && !stop_.load()) {
+        // 3) Her turda bir 5 ms'lik blok gönderilir. Döngü "ne kadar veri birikmişse o kadar"
+        // gönderirse paketler demet hâlinde yola çıkar; alıcı geç kalan paketleri gizlemeye
+        // başlar ve ses boğuk/çatlak duyulur (ölçüldü: titreşim payı 60 ms tavan, gizlenen
+        // paket 113). Tur uzarsa (zamanlayıcı adımı, gecikmiş uyanma) tek blok üretime
+        // yetişemez: kuyruk taşar, örnekler atılır, ses saati her taşmada yeniden çapalanır.
+        // Bu yüzden birikme kCatchUp'ı aşınca fazlası aynı turda gönderilir (ölçüldü
+        // 05.12.2026, turlar 15 ms'ye zorlanarak: tek blokla 63 blk/s ve 30 sn'de 626 yeniden
+        // çapalama, bu yolla 200 blk/s, atılan örnek 0).
+        for (int sent = 0; pend.size() >= kBlock * kChannels && !stop_.load() &&
+                           (sent == 0 || pend.size() > kCatchUp * kChannels);
+             ++sent) {
             int16_t block[kBlock * kChannels];
             double peak = 0.0;
             for (size_t i = 0; i < kBlock * kChannels; ++i) {
@@ -1392,7 +1406,12 @@ void AppAudioTap::Loop() {
             snap_.peak = peak;
             if (peak == 0.0) ++snap_.silentBlocks;
         }
-        Sleep(2);
+        LARGE_INTEGER due {};
+        due.QuadPart = -20000;   // 2 ms, göreli, 100 ns birim
+        if (turnTimer && SetWaitableTimer(turnTimer.get(), &due, 0, nullptr, nullptr, FALSE))
+            WaitForSingleObject(turnTimer.get(), INFINITE);
+        else
+            Sleep(2);
     }
 
     timeEndPeriod(1);
