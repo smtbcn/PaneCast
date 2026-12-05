@@ -870,7 +870,7 @@ void PaintTvList(const Layout& L, float dy, const UiState& snap) {
     }
 }
 
-void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
+void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool starting) {
     const float dy = -g_scroll + kHeaderH + 16.f;
     g_hits.reserve(64);
 
@@ -916,9 +916,11 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap) {
         const float x0 = L.inset + L.leftW + kGap;
         Button({x0, bandY, x0 + L.rightW, bandY + kBand1H}, TT(TextKey::uiBtnFindTv), H_FIND,
                P().cardAlt);
-        const std::wstring go = snap.casting ? TT(TextKey::uiBtnStop) : TT(TextKey::uiBtnStart);
+        // Kurulum sürerken düğme Durdur'dur: basış kurulumu iptal eder (ToggleCast).
+        const bool stopNext = snap.casting || starting;
+        const std::wstring go = stopNext ? TT(TextKey::uiBtnStop) : TT(TextKey::uiBtnStart);
         Button({L.inset, bandY + kBand1H + 8.f, L.inset + L.leftW, bandY + kBand1H + 8.f + kBand2H},
-               go, H_START, snap.casting ? P().bad : P().ok);
+               go, H_START, stopNext ? P().bad : P().ok);
         Button({x0, bandY + kBand1H + 8.f, x0 + L.rightW, bandY + kBand1H + 8.f + kBand2H},
                TT(TextKey::uiBtnForget), H_FORGET, P().cardAlt);
     }
@@ -1282,9 +1284,11 @@ void GrabShot(const wchar_t* path) {
 void Paint(float wd, float hd) {
     if (wd < 320 || hd < 260) return;
     UiState snap;
+    bool starting = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
         snap = g;
+        starting = g_starting;
     }
     g_themeEnCache = snap.en;
 
@@ -1295,7 +1299,7 @@ void Paint(float wd, float hd) {
     const Layout L = ComputeLayout(wd, hd);
     PaintHeader(wd, snap);
     if (snap.showEvents) PaintEvents(wd, hd, snap);
-    else PaintBody(L, wd, hd, snap);
+    else PaintBody(L, wd, hd, snap, starting);
     PaintPopup(snap, wd);
     PaintPinDialog(wd, hd);
     g_rt->EndDraw();
@@ -1557,7 +1561,7 @@ void WorkerBody() {
                         break;
                     }
                 if (g.selWin < 0) {
-                    if (!g.casting) {
+                    if (!g.casting && !g_starting) {
                         g.selWin = 0;
                         g.selHwnd = g.wins[0].hwnd;
                     } else if (!g.tvDisplayMode) {
@@ -2068,8 +2072,13 @@ void ReleaseForExit() {
     StopCast();                      // iptalden önce yayına geçmiş olan oturum
 }
 
-/// Başlat/Durdur düğmesi: kurulum sürerken basış da durdurma (iptal) sayılır.
+/// Başlat/Durdur düğmesi: kurulum sürerken basış da durdurma (iptal) sayılır. Çift tıkın
+/// ikinci basışı (ya da tuş tekrarı) az önce başlatılanı iptal etmesin diye yutulur.
 void ToggleCast() {
+    static ULONGLONG last = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now - last < GetDoubleClickTime()) return;
+    last = now;
     bool busy = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -2092,7 +2101,7 @@ void ForgetPairing() {
     bool wasCasting = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (g.casting && g.selTvHost == host) wasCasting = true;
+        if ((g.casting || g_starting) && g.selTvHost == host) wasCasting = true;
     }
     if (wasCasting) {
         StopCast();
@@ -2382,7 +2391,12 @@ void OnClick(LPARAM lp) {
     const float y = static_cast<float>(GET_Y_LPARAM(lp));
     const D2D1_POINT_2F p {x, y};
     bool casting = false;
-    { std::lock_guard<std::mutex> lk(g_mu); casting = g.casting; }
+    bool starting = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        casting = g.casting;
+        starting = g_starting;
+    }
     for (const Hit& h : g_hits) {
         if (p.x < h.r.left || p.x > h.r.right || p.y < h.r.top || p.y > h.r.bottom) continue;
         switch (h.kind) {
@@ -2410,6 +2424,9 @@ void OnClick(LPARAM lp) {
                 break;
             }
             case H_WINROW: {
+                // Kurulum yakalanan pencereyle sürüyor: seçim değişirse arayüz ve kayıp-pencere
+                // takibi yayınlanmayan pencereyi gösterir.
+                if (starting) break;
                 HWND prev = nullptr;
                 bool wasCasting = false;
                 {
@@ -2438,8 +2455,9 @@ void OnClick(LPARAM lp) {
                 g_lastTvIndex = h.index;
                 g_lastTvHost = h.key;
                 if (dbl) {
-                    if (casting)
-                        AddEvent(S(T(TextKey::evtPairRefusedOffline, g.en)) + " — yayın sürüyor", 1);
+                    if (casting || starting)
+                        AddEvent(S(T(TextKey::evtPairRefusedOffline, g.en)) +
+                                     (casting ? " — yayın sürüyor" : " — yayın kuruluyor"), 1);
                     else {
                         // Tanı: çift tık gerçekten eşleştirme denedi mi? Deneme ağda
                         // takılırsa arayüzde hiçbir iz kalmıyordu (ölçüldü).
