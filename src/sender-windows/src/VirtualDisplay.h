@@ -25,12 +25,22 @@ public:
     // Sürücünün aygıt arabirimi sistemde var mı (kurulu ve çalışıyor).
     static bool DriverPresent();
 
+    // Tek seferlik kurulum (YÖNETİCİ ister): Root\PaneCastDisplay kök aygıtını yoksa oluşturur
+    // ve INF'teki sürücüyü ona bağlar. Aygıt kalıcıdır; sonraki açılışlarda uygulama yalnız
+    // IOCTL ile monitörü açar/kapar (yönetici gerekmez). SwDeviceCreate kullanılmadı: belge
+    // ("The calling process must have Administrator access") her yayında yönetici isterdi.
+    // Dönüş: Win32 hata kodu (ERROR_SUCCESS = tamam).
+    static DWORD InstallDevice(const std::wstring& infPath, bool* rebootRequired);
+    // Kurulumun tersi (YÖNETİCİ ister): kök aygıtı kaldırır. Kaldırılan aygıt sayısını yazar.
+    static DWORD RemoveDevice(int* removed);
+
     // Monitörü açar ve masaüstüne katılmasını bekler. Başarıda Monitor() geçerlidir.
     bool TurnOn(DWORD timeoutMs = 5000);
     // Monitörü kapatır ve masaüstünden düşmesini bekler. Açık kalmış (çökmüş oturum)
     // monitörü de kapatır; uygulama açılışında bir kez çağrılabilir.
     bool TurnOff(DWORD timeoutMs = 3000);
 
+    bool On() const { return on_; }
     HMONITOR Monitor() const { return monitor_; }
     const std::wstring& GdiName() const { return gdiName_; }  // \\.\DISPLAYn
     // Monitör açık ama Windows onu yinelenmiş (klon) düzende tutuyor: ayrı ekran değil.

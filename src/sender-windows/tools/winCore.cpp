@@ -28,6 +28,7 @@
 #include "../src/Pairing.h"
 #include "../src/Presence.h"
 #include "../src/Text.h"
+#include "../src/VirtualDisplay.h"
 #include "../src/WindowList.h"
 
 #include <mmsystem.h>
@@ -416,12 +417,62 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);      // uzak kabukta satır beklemesin: kayıt anı görünsün
     if (argc < 2) {
         printf("usage: winCore <id|keys|presence|probe|modem|list-windows|reg|regtest|serve> [args]\n");
+        printf("       winCore display <status|on [seconds]|off> | install-display <inf> | uninstall-display\n");
         printf("       winCore serve [seconds] [--window hwnd] [--source window|synthetic] [--fps n] [--bitrate bps]\n");
         return 2;
     }
     const std::string cmd = argv[1];
 
     if (cmd == "regtest") return RegisterProbe("ATVM-" + HostName());
+    // TV ekranı sanal monitörü (src/sender-windows/driver). `display` yönetici istemez;
+    // install/uninstall kök aygıtı oluşturup kaldırdığı için yönetici PowerShell ister.
+    if (cmd == "display") {
+        const std::string sub = argc > 2 ? argv[2] : "status";
+        const bool present = VirtualDisplay::DriverPresent();
+        printf("SURUCU=%d\n", present ? 1 : 0);
+        if (sub == "status") return present ? 0 : 1;
+        VirtualDisplay vd;
+        if (sub == "off") {
+            const bool ok = vd.TurnOff();
+            printf("KAPALI=%d hata=%lu\n", ok ? 1 : 0, ok ? 0ul : vd.LastError());
+            return ok ? 0 : 1;
+        }
+        if (sub != "on") { printf("usage: winCore display <status|on [seconds]|off>\n"); return 2; }
+        const int hold = argc > 3 ? atoi(argv[3]) : 30;
+        const bool ok = vd.TurnOn();
+        MONITORINFO mi = {};
+        mi.cbSize = sizeof(mi);
+        if (vd.Monitor()) GetMonitorInfoW(vd.Monitor(), &mi);
+        printf("ACIK=%d ad=%ls klon=%d boyut=%ldx%ld konum=%ld,%ld hata=%lu\n", ok ? 1 : 0, vd.GdiName().c_str(),
+               vd.Cloned() ? 1 : 0, mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+               mi.rcMonitor.left, mi.rcMonitor.top, ok ? 0ul : vd.LastError());
+        if (!ok) {
+            vd.TurnOff();
+            return 1;
+        }
+        printf("BEKLE=%d sn (Ayarlar > Ekran'da gorunmeli)\n", hold);
+        Sleep(static_cast<DWORD>(hold) * 1000);
+        const bool off = vd.TurnOff();
+        printf("KAPALI=%d hata=%lu\n", off ? 1 : 0, off ? 0ul : vd.LastError());
+        return off ? 0 : 1;
+    }
+    if (cmd == "install-display") {
+        if (argc < 3) { printf("usage: winCore install-display <PaneCastDisplay.inf>\n"); return 2; }
+        wchar_t inf[MAX_PATH] = {};
+        MultiByteToWideChar(CP_ACP, 0, argv[2], -1, inf, MAX_PATH);
+        bool reboot = false;
+        const DWORD e = VirtualDisplay::InstallDevice(inf, &reboot);
+        printf("KURULUM=%s hata=%lu yeniden_baslat=%d\n", e == ERROR_SUCCESS ? "tamam" : "basarisiz", e,
+               reboot ? 1 : 0);
+        if (e == ERROR_ACCESS_DENIED) printf("Yonetici PowerShell'de calistirin.\n");
+        return e == ERROR_SUCCESS ? 0 : 1;
+    }
+    if (cmd == "uninstall-display") {
+        int n = 0;
+        const DWORD e = VirtualDisplay::RemoveDevice(&n);
+        printf("KALDIRILAN=%d hata=%lu\n", n, e);
+        return e == ERROR_SUCCESS ? 0 : 1;
+    }
     if (cmd == "list-windows") return ListWindows();
     if (cmd == "modem") return ModemProbe(argc > 2 ? atof(argv[2]) : 8.0);
     if (cmd == "audiosessions") {

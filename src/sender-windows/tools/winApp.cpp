@@ -21,6 +21,7 @@
 #include "../src/Presence.h"
 #include "../src/StringsGen.h"
 #include "../src/Text.h"
+#include "../src/VirtualDisplay.h"
 #include "../src/WindowList.h"
 #include "../res/appRes.h"          // IDI_PANECAST — res/winApp.rc ile aynı numara
 
@@ -298,6 +299,11 @@ std::atomic<bool> g_quit { false };
 std::thread g_worker;
 SenderServer* g_srv = nullptr;
 MirrorSession g_mirror;
+/// TV ekranı modu = kendi sanal monitörümüz (src/sender-windows/driver). Sürücü yoksa seçili monitör
+/// yedek olarak yayınlanır. Açma/kapama yayın kuran/bitiren iş parçacıklarından gelir: kilitli.
+VirtualDisplay g_vdisp;
+std::mutex g_vdispMu;
+bool g_vdispPresent = false;   // açılışta bir kez ölçülür
 ID3D11Device* g_dev = nullptr;
 /// PC → TV ileri yön kontrol kanalı (Başlat): `started` sonrası açık kalır, IDR ve
 /// durdurma oradan gelir.
@@ -939,7 +945,8 @@ void PaintTvScreenPanel(const Layout& L, float dy, const UiState& snap) {
     const bool showBody = (b.bottom - b.top) >= 190.f;
     if (showBody) {
         const D2D1_RECT_F bodyR {b.left + pad, y, b.right - pad, y + 44.f};
-        Line(TT(TextKey::tvPanelBody), bodyR, fSmall, P().dim);
+        if (g_vdispPresent) Line(TT(TextKey::tvPanelBody), bodyR, fSmall, P().dim);
+        else Line(TT(TextKey::tvScreenNoDriver), bodyR, fSmall, P().warn);
         y += 48.f;
     }
 
@@ -2133,6 +2140,29 @@ PinWait AwaitCastPin(const TvReply& tv, long long ttlMs, std::string& pinOut) {
 /// `started`. Anahtar boşsa ya da eskimişse TV PIN ister; eşleşme aynı bağlantıda yapılıp
 /// yayına geçilir (Mac run()). Medya, TV `started` diyene dek ağa çıkmaz; arada gelen
 /// idr_request vb. satırlar beklemeyi bozmaz.
+/// TV ekranı yayını (pencere yok, monitör var) sanal monitöre yönlendirilir: monitör açılır ve
+/// yakalama onun HMONITOR'una bağlanır. Boş dönüş = tamam ya da gerek yok.
+std::string AttachTvScreen(MirrorSettings& m) {
+    if (m.hwnd || !m.hmon || m.synthetic || !g_vdispPresent) return {};
+    std::lock_guard<std::mutex> lk(g_vdispMu);
+    if (!g_vdisp.TurnOn()) {
+        const unsigned long e = g_vdisp.LastError();
+        const bool cloned = g_vdisp.Cloned();
+        g_vdisp.TurnOff(0);
+        return cloned ? "sanal ekran yinelenmiş düzende kaldı (ayrı ekran olmadı)"
+                      : "sanal ekran açılamadı (hata " + std::to_string(e) + ")";
+    }
+    m.hmon = g_vdisp.Monitor();
+    return {};
+}
+
+/// Yakalama durduktan SONRA çağrılır. Monitörün masaüstünden düşmesi beklenmez (0 ms): arayüz
+/// ipliği WM_DISPLAYCHANGE yayını sürerken bekletilmesin.
+void ReleaseTvScreen() {
+    std::lock_guard<std::mutex> lk(g_vdispMu);
+    if (g_vdisp.On()) g_vdisp.TurnOff(0);
+}
+
 void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) {
     std::shared_ptr<ControlClient> cli;
     // Başarısız/iptal yolunda bırakma g_starting düşmeden yapılır: aksi hâlde arada başlayan
@@ -2171,6 +2201,7 @@ void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) 
             if (failure.empty() && cli) cli->sendLine("{\"t\":\"stop\"}");   // TV açmıştı: kapatsın
             if (cli) cli->close();
             g_mirror.Stop();
+            ReleaseTvScreen();
             lk.lock();
             g_starting = false;
             lk.unlock();
@@ -2268,7 +2299,11 @@ void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) 
         finish("iptal");
         return;
     }
-    std::string err;
+    std::string err = AttachTvScreen(m);
+    if (!err.empty()) {
+        finish(err, false, TextKey::statusCaptureProblem);
+        return;
+    }
     if (!g_mirror.Start(g_dev, m, &err)) {
         finish("yayın hattı açılamadı (" + winTitle + "): " + err, false, TextKey::statusCaptureProblem);
         return;
@@ -2440,6 +2475,7 @@ void StopCast() {
     if (g_fwdReader.joinable()) g_fwdReader.join();
     g_fwd.reset();
     g_mirror.Stop();
+    ReleaseTvScreen();
     if (tvSession) tvSession->NotifyStopped("sender_stop");
     // AddEvent kendi kilidini alır: kilit ALTINDA çağrılırsa std::system_error
     // "resource deadlock would occur" fırlayıp süreci düşürüyordu (ölçüldü 0.2.14 —
@@ -2514,8 +2550,14 @@ void OnTvResume(const std::shared_ptr<TvSession>& s) {
     if (tvMode) targetTitle = S(T(TextKey::uiModeTvScreen, en));
     m.mediaHost = s->mediaHost();
     m.mediaPort = s->mediaPort();
-    std::string err;
+    std::string err = AttachTvScreen(m);
+    if (!err.empty()) {
+        AddEvent(err, 2);
+        refuse("cap_error: " + err);
+        return;
+    }
     if (!g_mirror.Start(g_dev, m, &err)) {
+        ReleaseTvScreen();
         AddEvent("yayın hattı açılamadı: " + err, 2);
         refuse("cap_error: " + err);
         return;
@@ -2557,6 +2599,7 @@ void OnTvResume(const std::shared_ptr<TvSession>& s) {
     } else {
         lk.unlock();
         g_mirror.Stop();
+        ReleaseTvScreen();
         if (ok) s->NotifyStopped("sender_stop");
         lk.lock();
         g_starting = false;
@@ -3793,6 +3836,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
             AddEvent("ses: kısık oturum taraması yapılamadı: " + rerr, 1);
     }
 
+    // Çökmüş bir oturumdan açık kalmış sanal monitör varsa bir kez kapatılır.
+    g_vdispPresent = VirtualDisplay::DriverPresent();
+    if (g_vdispPresent) g_vdisp.TurnOff(0);
     ShowWindow(g_hwnd, SW_SHOWDEFAULT);
     UpdateWindow(g_hwnd);
     StartListener();                       // Mac açılışta kendini duyurur

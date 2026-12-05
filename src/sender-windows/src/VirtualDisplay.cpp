@@ -2,6 +2,8 @@
 #include "VirtualDisplay.h"
 
 #include <cfgmgr32.h>
+#include <newdev.h>
+#include <setupapi.h>
 #include <winioctl.h>
 
 #include <initguid.h>
@@ -11,6 +13,8 @@
 #include <vector>
 
 #pragma comment(lib, "cfgmgr32.lib")
+#pragma comment(lib, "newdev.lib")
+#pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "user32.lib")
 
 namespace atvm {
@@ -18,6 +22,39 @@ namespace atvm {
 namespace {
 
 constexpr DWORD kPollMs = 50;
+// INF'teki donanım kimliği; REG_MULTI_SZ olduğu için çift sonlandırıcı.
+constexpr wchar_t kHardwareId[] = L"Root\\PaneCastDisplay\0";
+
+// ROOT altındaki (var olan ya da hayalet) PaneCastDisplay aygıtları; `remove` ise kaldırır.
+int ForEachRootDevice(bool remove, DWORD* err)
+{
+    *err = ERROR_SUCCESS;
+    HDEVINFO set = SetupDiGetClassDevsW(nullptr, L"ROOT", nullptr, DIGCF_ALLCLASSES);
+    if (set == INVALID_HANDLE_VALUE) {
+        *err = GetLastError();
+        return 0;
+    }
+    int n = 0;
+    SP_DEVINFO_DATA d = {};
+    d.cbSize = sizeof(d);
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &d); ++i) {
+        wchar_t ids[512] = {};
+        if (!SetupDiGetDeviceRegistryPropertyW(set, &d, SPDRP_HARDWAREID, nullptr, reinterpret_cast<BYTE*>(ids),
+                                               sizeof(ids) - 2 * sizeof(wchar_t), nullptr))
+            continue;
+        bool match = false;
+        for (const wchar_t* id = ids; *id; id += wcslen(id) + 1)
+            if (_wcsicmp(id, kHardwareId) == 0) match = true;
+        if (!match) continue;
+        if (remove && !SetupDiCallClassInstaller(DIF_REMOVE, set, &d)) {
+            *err = GetLastError();
+            continue;
+        }
+        ++n;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return n;
+}
 
 std::wstring InterfacePath()
 {
@@ -108,6 +145,45 @@ bool VirtualDisplay::DriverPresent()
     return !InterfacePath().empty();
 }
 
+DWORD VirtualDisplay::InstallDevice(const std::wstring& infPath, bool* rebootRequired)
+{
+    if (rebootRequired) *rebootRequired = false;
+    wchar_t inf[MAX_PATH] = {};
+    if (!GetFullPathNameW(infPath.c_str(), MAX_PATH, inf, nullptr)) return GetLastError();
+    DWORD err = ERROR_SUCCESS;
+    // Aygıt zaten varsa ikinci kök aygıt (ikinci bağdaştırıcı) oluşturulmaz; yalnız sürücü bağlanır.
+    if (ForEachRootDevice(false, &err) == 0) {
+        if (err != ERROR_SUCCESS) return err;
+        GUID cls = {};
+        wchar_t clsName[MAX_CLASS_NAME_LEN] = {};
+        if (!SetupDiGetINFClassW(inf, &cls, clsName, MAX_CLASS_NAME_LEN, nullptr)) return GetLastError();
+        HDEVINFO set = SetupDiCreateDeviceInfoList(&cls, nullptr);
+        if (set == INVALID_HANDLE_VALUE) return GetLastError();
+        SP_DEVINFO_DATA d = {};
+        d.cbSize = sizeof(d);
+        if (!SetupDiCreateDeviceInfoW(set, clsName, &cls, nullptr, nullptr, DICD_GENERATE_ID, &d) ||
+            !SetupDiSetDeviceRegistryPropertyW(set, &d, SPDRP_HARDWAREID, reinterpret_cast<const BYTE*>(kHardwareId),
+                                               sizeof(kHardwareId)) ||
+            !SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &d))
+            err = GetLastError();
+        SetupDiDestroyDeviceInfoList(set);
+        if (err != ERROR_SUCCESS) return err;
+    }
+    BOOL reboot = FALSE;
+    if (!UpdateDriverForPlugAndPlayDevicesW(nullptr, kHardwareId, inf, INSTALLFLAG_FORCE, &reboot))
+        return GetLastError();
+    if (rebootRequired) *rebootRequired = reboot != FALSE;
+    return ERROR_SUCCESS;
+}
+
+DWORD VirtualDisplay::RemoveDevice(int* removed)
+{
+    DWORD err = ERROR_SUCCESS;
+    const int n = ForEachRootDevice(true, &err);
+    if (removed) *removed = n;
+    return err;
+}
+
 bool VirtualDisplay::Open()
 {
     if (dev_ != INVALID_HANDLE_VALUE) return true;
@@ -148,16 +224,24 @@ bool VirtualDisplay::TurnOn(DWORD timeoutMs)
     on_ = true;
 
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    bool extended = false;
     do {
         PaneCastDisplayStatus st = {};
         if (Send(IOCTL_PANECAST_STATUS, &st, sizeof(st)) && st.MonitorOn) {
             Target t = TargetSource(st.OsAdapterLuid, st.OsTargetId);
             if (!t.gdiName.empty()) {
                 cloned_ = t.cloned;
-                if (HMONITOR m = MonitorByName(t.gdiName)) {
+                if (cloned_) {
+                    // Kullanıcı kararı: TV ayrı ekran olmalı. Windows yeni monitörü yinelenmiş
+                    // düzende açtıysa düzen bir kez "genişlet"e alınır (yönetici gerekmez).
+                    if (!extended) {
+                        extended = true;
+                        SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+                    }
+                } else if (HMONITOR m = MonitorByName(t.gdiName)) {
                     gdiName_ = t.gdiName;
                     monitor_ = m;
-                    return !cloned_;
+                    return true;
                 }
             } else {
                 // Hedef eşleşmezse yedek: açılıştan sonra beliren tek yeni monitör.
@@ -173,7 +257,7 @@ bool VirtualDisplay::TurnOn(DWORD timeoutMs)
         }
         Sleep(kPollMs);
     } while (GetTickCount64() < deadline);
-    err_ = ERROR_TIMEOUT;
+    err_ = cloned_ ? ERROR_INVALID_STATE : ERROR_TIMEOUT;   // klon düzen genişletilemedi
     return false;
 }
 

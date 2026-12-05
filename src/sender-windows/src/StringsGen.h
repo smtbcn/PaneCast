@@ -186,6 +186,7 @@ enum class TextKey {
     evtPairRefusedStarting,
     statusSourceClosedHold,
     evtFindTvDone,
+    tvScreenNoDriver,
     kCount
 };
 
@@ -370,7 +371,8 @@ inline constexpr TextPair kText[] = {
     {"Eşleşme reddi: yayın sürüyor", "Pairing refused: a stream is running"},
     {"Eşleşme reddi: yayın kuruluyor", "Pairing refused: a stream is starting"},
     {"Kaynak pencere kapandı; son kare yayında", "The source window closed; the last frame stays on air"},
-    {"TV Bul: %1$@ TV bulundu", "Find TV: %1$@ found"}
+    {"TV Bul: %1$@ TV bulundu", "Find TV: %1$@ found"},
+    {"Sanal ekran sürücüsü kurulu değil; kurulum: README › TV ekranı sürücüsü. Şimdilik seçili monitör yayınlanır", "The virtual display driver isn't installed; setup: README › TV screen driver. The selected monitor is cast for now"}
 };
 
 /// `en=false` → Türkçe. Anahtarın ham değeri yalnız tanıda kullanılır (olay günlüğü).
@@ -556,7 +558,8 @@ inline const char* KeyName(TextKey k) {
         "evtPairRefusedCasting",
         "evtPairRefusedStarting",
         "statusSourceClosedHold",
-        "evtFindTvDone"
+        "evtFindTvDone",
+        "tvScreenNoDriver"
     };
     const size_t i = static_cast<size_t>(k);
     return i < std::size(names) ? names[i] : "?";

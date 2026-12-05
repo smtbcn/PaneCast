@@ -145,6 +145,9 @@ WIN_ONLY: dict[str, tuple[str, str]] = {
     "evtFindTvDone": (
         "TV Bul: %1$@ TV bulundu",
         "Find TV: %1$@ found"),
+    "tvScreenNoDriver": (
+        "Sanal ekran sürücüsü kurulu değil; kurulum: README › TV ekranı sürücüsü. Şimdilik seçili monitör yayınlanır",
+        "The virtual display driver isn't installed; setup: README › TV screen driver. The selected monitor is cast for now"),
 }
 
 
