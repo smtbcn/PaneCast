@@ -860,7 +860,7 @@ void PaintTvList(const Layout& L, float dy, const UiState& snap) {
         } else if (snap.tvs[i].paired && !KeyStore::IsPaired(snap.tvs[i].host)) {
             second = W(Fmt(TextKey::cellTvThinksPaired, g_themeEn(), {snap.tvs[i].host, std::to_string(snap.tvs[i].controlPort)}));
         } else {
-            std::string state = S(T(TextKey::cellOnlinePairHint, g_themeEn()));
+            std::string state = Fmt(TextKey::cellOnlinePairHint, g_themeEn(), {"yoklama"});
             second = W(Fmt(TextKey::cellUnpairedLine, g_themeEn(), {snap.tvs[i].host, std::to_string(snap.tvs[i].controlPort), state}));
         }
         (void)TT(TextKey::cellStaleAddress); (void)TT(TextKey::cellAppClosed); (void)TT(TextKey::cellOffline);
@@ -1434,8 +1434,10 @@ void WorkerBody() {
     const std::string host = HostName();
     const std::string id = KeyStore::DeviceId();
     auto last = std::chrono::steady_clock::now();
+    PresenceBook book;
     while (!g_quit.load()) {
-        std::vector<TvReply> tvs = QueryPresence(host, id, 1.0);
+        std::vector<TvReply> tvs = book.Update(QueryPresence(host, id, 1.0),
+                                               [](const std::string& n) { Log(n + "\n"); });
         std::vector<WinItem> wins = ShareableWindows();
         std::string hint;
         Telemetry t {};
@@ -1734,8 +1736,20 @@ void CastHandshake(MirrorSettings m, TvReply tv, Bytes key, std::string winTitle
     FlatJson reply;
     std::string e2;
     const auto greet = cli->hello(HostName(), KeyStore::DeviceId(), &reply, &e2);
+    if (greet == ControlClient::Greet::NeedPin) {
+        // Kayıtlı anahtar eskimiş: TV bu bilgisayarı tanımıyor. Mac gibi PIN sorulur.
+        finish(S(T(TextKey::dlgPinInfo, en)));
+        int idx = -1;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            for (size_t i = 0; i < g.tvs.size(); ++i)
+                if (g.tvs[i].host == tv.host) idx = static_cast<int>(i);
+        }
+        if (idx >= 0) PairStart(idx);
+        return;
+    }
     if (greet != ControlClient::Greet::Challenged) {
-        finish("selamlama kabul edilmedi: " + (e2.empty() ? std::string("PIN gerekiyor") : e2));
+        finish("selamlama kabul edilmedi: " + e2);
         return;
     }
     if (!cli->authenticate(key, reply, &e2)) {
@@ -1855,7 +1869,7 @@ void StartCast() {
     Bytes key;
     if (!KeyStore::KeyFor(tv.host, key)) {
         // Eşleşme yok: PIN diyaloğu açılır (TV `pair_required` derse); ağ işi arka planda.
-        Toast(S(T(TextKey::cellOnlinePairHint, en)));
+        Toast(Fmt(TextKey::cellOnlinePairHint, en, {"yoklama"}));
         PairStart(tvIdx);
         return;
     }
@@ -2107,16 +2121,45 @@ void ForgetPairing() {
         StopCast();
         AddEvent(Fmt(TextKey::evtForgetStoppedCast, g.en, {host}), 1);
     }
+    Bytes key;
+    const bool haveKey = KeyStore::KeyFor(host, key);
     KeyStore::Remove(host);
     KeyStore::DropName(host);
-    ControlClient cli;
-    if (cli.connect(host, 7601, 1000)) {
-        cli.sendLine("{\"t\":\"unpair\"}");
-        AddEvent(Fmt(TextKey::evtForgetBothEnds, g.en, {host}), 1);
-    } else {
-        AddEvent(Fmt(TextKey::evtForgetUnreachable, g.en, {host}), 1);
-        (void)Fmt(TextKey::evtForgetLocalOnly, g.en, {host});
-    }
+    // `unpair` yalnız doğrulanmış oturumda kabul edilir (§3.3): TV, kaydı hangi anahtarın
+    // kanıtladığına bakarak siler. Ağ işi arayüzü bekletmesin diye kendi iş parçacığında koşar.
+    std::thread([host, key = std::move(key), haveKey]() {
+        bool en = false;
+        { std::lock_guard<std::mutex> lk(g_mu); en = g.en; }
+        std::string err;
+        bool tvForgot = false;
+        ControlClient cli;
+        if (!cli.connect(host, 7601)) {
+            err = "bağlanılamadı";
+        } else {
+            FlatJson reply;
+            const auto greet = cli.hello(HostName(), KeyStore::DeviceId(), &reply, &err);
+            if (greet == ControlClient::Greet::NeedPin) {
+                tvForgot = true;               // TV bu bilgisayarı zaten tanımıyor
+            } else if (greet == ControlClient::Greet::Challenged) {
+                if (!haveKey) {
+                    err = "bu bilgisayarda anahtar yok";
+                } else if (cli.authenticate(key, reply, &err) && cli.sendLine("{\"t\":\"unpair\"}")) {
+                    const auto r = cli.readLine(5000);
+                    tvForgot = r && r->str("t") == "stopped";
+                    if (!tvForgot) err = "TV unpair'i onaylamadı";
+                }
+            }
+        }
+        cli.close();
+        if (!tvForgot && err.empty()) err = "unpair gönderilemedi";
+        if (tvForgot) {
+            AddEvent(Fmt(TextKey::evtForgetBothEnds, en, {host}), 1);
+        } else {
+            AddEvent(Fmt(TextKey::evtForgetUnreachable, en, {err}), 1);
+            AddEvent(Fmt(TextKey::evtForgetLocalOnly, en, {host}), 1);
+        }
+        if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
+    }).detach();
 }
 
 void AuditTextKeyCoverage() {
@@ -2590,14 +2633,21 @@ void OnChar(WPARAM wp) {
         return;
     }
     if (!g_focus) return;
+    if (wp == VK_RETURN) {
+        // AddManualDevice kendi kilidini alır: g_mu tutulurken çağrılırsa "resource deadlock
+        // would occur" ile süreç düşüyordu (ölçüldü).
+        bool add = false;
+        if (g_focus == H_IP) {
+            std::lock_guard<std::mutex> lk(g_mu);
+            add = !g.manualIp.empty();
+        }
+        if (add) AddManualDevice();   // Mac: Enter = Ekle
+        return;
+    }
     std::lock_guard<std::mutex> lk(g_mu);
     std::string* dst = g_focus == H_SEARCH ? &g.search : &g.manualIp;
     if (wp == VK_BACK) {
         if (!dst->empty()) dst->pop_back();
-        return;
-    }
-    if (wp == VK_RETURN) {
-        if (g_focus == H_IP && !g.manualIp.empty()) AddManualDevice();   // Mac: Enter = Ekle
         return;
     }
     if (wp >= 32 && wp < 127 && dst->size() < 64) dst->push_back(static_cast<char>(wp));

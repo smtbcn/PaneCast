@@ -160,4 +160,26 @@ std::vector<TvReply> QueryPresence(const std::string& name, const std::string& d
     return out;
 }
 
+std::vector<TvReply> PresenceBook::Update(const std::vector<TvReply>& fresh,
+                                          const std::function<void(const std::string&)>& note) {
+    for (auto& [host, s] : seen_) ++s.missed;
+    for (const TvReply& r : fresh) seen_[r.host] = Seen {r, 0};
+    std::vector<TvReply> out;
+    for (auto it = seen_.begin(); it != seen_.end();) {
+        if (it->second.missed > grace_) {
+            if (note) note("yoklama: TV listeden düştü: " + it->first);
+            it = seen_.erase(it);
+            continue;
+        }
+        if (it->second.missed > 0 && note)
+            note("yoklama yanıtı kaçtı (" + std::to_string(it->second.missed) + "/" +
+                 std::to_string(grace_) + "): " + it->first);
+        out.push_back(it->second.tv);
+        ++it;
+    }
+    std::sort(out.begin(), out.end(),
+              [](const TvReply& a, const TvReply& b) { return a.name < b.name; });
+    return out;
+}
+
 }  // namespace atvm

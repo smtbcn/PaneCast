@@ -5,6 +5,8 @@
 //   keys           DPAPI deposundaki eşleşmeleri listeler (adres + ad + parmak izi)
 //   presence [sn]  UDP 7611'e `find` YAYINLAR, alıcı yanıtlarını basar (paired/slot dahil)
 //   probe <ip> [sn] aynı gövdeyi tek adrese gönderir — yayın yolunu tek adres yolundan ayırır
+//   presence-grace <tur> <k>  her k. turda yoklamayı ulaşılamaz bir adrese yönlendirir (kaçan
+//                  yanıt benzetimi) ve PresenceBook'un TV'yi kaç tur taşıdığını basar
 //   list-windows   yayınlanabilir pencereler (hwnd, başlık, süreç adı) — kullanıcı seçimi
 //   reg [sn]       `_atvm-sender._tcp` kaydını yayımlar, süre boyunca elde tutar (TV listesi)
 //   regtest        örnek kurmanın varyantlarını dolaşır, her birinde GetLastError basar
@@ -569,6 +571,21 @@ int main(int argc, char** argv) {
             printf("TARGET=%s SRC=%s\n", target.c_str(), src.empty() ? "?" : src.c_str());
         }
         return PrintTvs(QueryPresence(HostName(), id, secs, target));
+    }
+
+    if (cmd == "presence-grace") {
+        const int rounds = argc > 2 ? atoi(argv[2]) : 20;
+        const int every = argc > 3 ? atoi(argv[3]) : 5;
+        const std::string id = KeyStore::DeviceId();
+        PresenceBook book;
+        for (int i = 1; i <= rounds; ++i) {
+            const bool miss = every > 0 && i % every == 0;
+            // 192.0.2.250 (RFC 5737) yanıt vermez: gerçek ağ yolundan "kaçan yanıt" üretir.
+            const auto fresh = QueryPresence(HostName(), id, 1.0, miss ? "192.0.2.250" : "");
+            const auto list = book.Update(fresh, [](const std::string& n) { printf("NOTE %s\n", n.c_str()); });
+            printf("ROUND=%d MISS=%d FRESH=%zu LIST=%zu\n", i, miss ? 1 : 0, fresh.size(), list.size());
+        }
+        return 0;
     }
 
     if (cmd == "reg") {
