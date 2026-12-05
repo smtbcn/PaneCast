@@ -154,6 +154,30 @@ WIN_ONLY: dict[str, tuple[str, str]] = {
     "tvVirtualRowOn": (
         "Sanal TV ekranı · %1$@ · %2$@x%3$@ (yayında)",
         "Virtual TV display · %1$@ · %2$@x%3$@ (streaming)"),
+    "tvMapPending": (
+        "TV ekranı %1$@x%2$@ (yayında belirir)",
+        "TV display %1$@x%2$@ (appears when streaming)"),
+    "tvMapList": (
+        "Ekranlar soldan sağa: %1$@",
+        "Displays left to right: %1$@"),
+    "tvMapOff": (
+        "TV ekranı şu an kapalı: Başlat'a bastığında bilgisayarda ayrı 1920x1080 bir ekran açılır, konumu buraya yazılır.",
+        "The TV display is off right now: pressing Start adds a separate 1920x1080 display to this computer and its position is shown here."),
+    "tvMapOnRight": (
+        "%1$@ açık: tüm ekranların sağında. Pencereyi o ekrana sürükle (tam ekran da olur).",
+        "%1$@ is on: to the right of all displays. Drag a window onto it (full screen works too)."),
+    "tvMapOnLeft": (
+        "%1$@ açık: tüm ekranların solunda. Pencereyi o ekrana sürükle (tam ekran da olur).",
+        "%1$@ is on: to the left of all displays. Drag a window onto it (full screen works too)."),
+    "tvMapOnTop": (
+        "%1$@ açık: tüm ekranların üstünde. Pencereyi o ekrana sürükle (tam ekran da olur).",
+        "%1$@ is on: above all displays. Drag a window onto it (full screen works too)."),
+    "tvMapOnBottom": (
+        "%1$@ açık: tüm ekranların altında. Pencereyi o ekrana sürükle (tam ekran da olur).",
+        "%1$@ is on: below all displays. Drag a window onto it (full screen works too)."),
+    "tvMapOnBetween": (
+        "%1$@ açık: ekranların arasında (x=%2$@, y=%3$@). Pencereyi o ekrana sürükle (tam ekran da olur).",
+        "%1$@ is on: between the displays (x=%2$@, y=%3$@). Drag a window onto it (full screen works too)."),
     "evtVdispOn": (
         "Sanal ekran açıldı: %1$@ %2$@x%3$@ @%4$@,%5$@",
         "Virtual display on: %1$@ %2$@x%3$@ @%4$@,%5$@"),

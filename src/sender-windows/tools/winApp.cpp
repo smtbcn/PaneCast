@@ -307,6 +307,12 @@ MirrorSession g_mirror;
 VirtualDisplay g_vdisp;
 std::mutex g_vdispMu;
 bool g_vdispPresent = false;   // açılışta bir kez ölçülür
+std::atomic<int> g_vdispReleasing {0};   // Durdur'un arka planda sürdürdüğü kapatmalar
+
+/// Yeni açılış ya da çıkış, yarım kalmış bir kapatmayı bekler (açıp hemen kapanmasın).
+void WaitTvScreenRelease() {
+    for (int i = 0; i < 300 && g_vdispReleasing.load() > 0; ++i) Sleep(20);
+}
 ID3D11Device* g_dev = nullptr;
 /// PC → TV ileri yön kontrol kanalı (Başlat): `started` sonrası açık kalır, IDR ve
 /// durdurma oradan gelir.
@@ -421,10 +427,10 @@ struct Hit {
     std::string key;
 };
 /// Çizim sırasında yeniden kurulan isabet listesi: fare olayı GÖNDERİLDİĞİ andaki değil,
-/// son çizimdeki listeye göre çözülmeli: onClick → AddEvent → kRefresh → yeniden çizim →
-/// g_hits.clear() zinciri tıklama işlenirken listeyi boşaltıyordu, ilk tık hep boşa
-/// gidiyordu. Tık, bir önceki çizimin listesinde değerlendirilir.
-std::vector<Hit> g_hitsPrev;
+/// son çizimdeki listeye göre çözülmeli. Çizim ve tık aynı iş parçacığında olduğu için `g_hits`
+/// her zaman son tamamlanmış çizimin listesidir; OnClick yerel kopya üstünde döner. (Eskiden tık
+/// bir ÖNCEKİ çizimin listesinde aranıyordu: Durdur'dan sonra kilitli moddan kalan liste mod
+/// düğmelerini içermediği için ilk tıklar boşa gidiyordu.)
 enum {
     H_NONE, H_MODE_WIN, H_MODE_TV, H_THEME, H_LANG, H_SEARCH, H_IP, H_REFRESH, H_ADD,
     H_WINROW, H_TVROW, H_PROFILE, H_START, H_FIND, H_FORGET, H_EVENTS, H_EBACK, H_ECLEAR,
@@ -935,56 +941,151 @@ void PaintHeader(float wd, const UiState& snap) {
     Button(lang, LangLabel() + L"  ▾", H_LANG, P().cardAlt);
 }
 
+/// `\\.\DISPLAYn` → "Ekran n" / "Display n": GDI adı kullanıcıya ham gösterilmez.
+std::wstring ScreenLabel(const std::wstring& gdi, bool en) {
+    const size_t p = gdi.rfind(L"DISPLAY");
+    if (p == std::wstring::npos) return gdi;
+    return std::wstring(en ? L"Display " : L"Ekran ") + gdi.substr(p + 7);
+}
+
+/// Sanal TV ekranı sürücüsünün bağdaştırıcı adı ("Pane Cast TV Display"): ekranı başka süreç
+/// (ya da önceki oturum) açtıysa da haritada TV ekranı olarak tanınır.
+bool IsPaneCastAdapter(const std::wstring& gdi) {
+    DISPLAY_DEVICEW dd {};
+    dd.cb = sizeof(dd);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i)
+        if (gdi == dd.DeviceName) return wcsstr(dd.DeviceString, L"Pane Cast") != nullptr;
+    return false;
+}
+
+struct MapScreen {
+    std::wstring label;
+    RECT r = {};
+    bool tv = false;        // sanal TV ekranı (ya da sürücüsüz kipte seçili monitör)
+    bool pending = false;   // yayın dışında "belirecek" yer tutucu
+    int monIndex = -1;      // tıklanabilir monitör sırası (yalnız sürücüsüz kip)
+};
+
+/// Mac ScreenLayout.describe eşdeğeri: soldan sağa liste + TV ekranının konumu.
+void DescribeScreens(const std::vector<MapScreen>& all, bool en, std::wstring& list,
+                     std::wstring& place) {
+    std::vector<const MapScreen*> real;
+    const MapScreen* tv = nullptr;
+    for (const auto& s : all) {
+        if (s.pending) continue;
+        real.push_back(&s);
+        if (s.tv) tv = &s;
+    }
+    std::sort(real.begin(), real.end(),
+              [](const MapScreen* a, const MapScreen* b) { return a->r.left < b->r.left; });
+    std::wstring items;
+    for (const MapScreen* s : real) {
+        if (!items.empty()) items += L" · ";
+        items += s->label + L" " + std::to_wstring(s->r.right - s->r.left) + L"x" +
+                 std::to_wstring(s->r.bottom - s->r.top) + L" @" + std::to_wstring(s->r.left) +
+                 L"," + std::to_wstring(s->r.top);
+        if (s->tv) items += L" · TV";
+    }
+    list = W(Fmt(TextKey::tvMapList, en, {S(items)}));
+    if (!tv) {
+        place = TT(TextKey::tvMapOff);
+        return;
+    }
+    LONG maxR = LONG_MIN, minL = LONG_MAX, maxB = LONG_MIN, minT = LONG_MAX;
+    for (const MapScreen* s : real) {
+        if (s == tv) continue;
+        maxR = std::max(maxR, s->r.right);
+        minL = std::min(minL, s->r.left);
+        maxB = std::max(maxB, s->r.bottom);
+        minT = std::min(minT, s->r.top);
+    }
+    const std::string nm = S(tv->label + TT(TextKey::tvPanelMapTvSuffix));
+    TextKey k = TextKey::tvMapOnBetween;
+    if (real.size() > 1) {
+        if (tv->r.left >= maxR - 1) k = TextKey::tvMapOnRight;
+        else if (tv->r.right <= minL + 1) k = TextKey::tvMapOnLeft;
+        else if (tv->r.bottom <= minT + 1) k = TextKey::tvMapOnTop;
+        else if (tv->r.top >= maxB - 1) k = TextKey::tvMapOnBottom;
+    }
+    place = W(k == TextKey::tvMapOnBetween
+                  ? Fmt(k, en, {nm, std::to_string(tv->r.left), std::to_string(tv->r.top)})
+                  : Fmt(k, en, {nm}));
+}
+
+ID2D1StrokeStyle* g_dashStyle = nullptr;
+
 void PaintTvScreenPanel(const Layout& L, float dy, const UiState& snap) {
     const D2D1_RECT_F box {L.inset, 0, L.inset + L.leftW, L.listH};
     D2D1_RECT_F b = Off(box, dy);
     Panel(b, true);
 
+    const bool en = g_themeEn();
     const float pad = 14.f;
+    const float h = b.bottom - b.top;
     const D2D1_RECT_F titleR {b.left + pad, b.top + pad, b.right - pad, b.top + pad + 18.f};
     Line(TT(TextKey::tvPanelTitle), titleR, fSb, P().text);
 
-    float y = titleR.bottom + 6.f;
-    if (g_vdispPresent) {
-        // Sürücü varken monitör seçilmez: yayın başlayınca ayrı bir sanal ekran açılır.
-        const D2D1_RECT_F bodyR {b.left + pad, y, b.right - pad, y + 82.f};
-        Line(TT(TextKey::tvPanelBody), bodyR, fWrap, P().dim);
-        y += 88.f;
-        const D2D1_RECT_F rowR {b.left + pad, y, b.right - pad, y + 40.f};
-        SetBrush(D2D1_COLOR_F{P().accent.r, P().accent.g, P().accent.b, 0.25f});
-        FillRR(rowR, 6.f);
-        SetBrush(P().accent);
-        StrokeRR(rowR, 6.f, 2.f);
-        std::string rowTxt;
-        if (snap.casting && !snap.vdispName.empty())
-            rowTxt = Fmt(TextKey::tvVirtualRowOn, g_themeEn(), {snap.vdispName, "1920", "1080"});
-        else
-            rowTxt = Fmt(TextKey::tvVirtualRow, g_themeEn(), {"1920", "1080"});
-        Line(W(rowTxt), {rowR.left + 12, rowR.top + 10, rowR.right - 12, rowR.bottom - 6}, fBody, P().accent);
-        return;
-    }
-    const bool showBody = (b.bottom - b.top) >= 190.f;
+    // Mac TVScreenPanel.layout: küçük panelde önce ekran dökümü, sonra açıklama gider; harita kalır.
+    float y = titleR.bottom + 8.f;
+    const bool showBody = h >= 230.f;
     if (showBody) {
-        const D2D1_RECT_F bodyR {b.left + pad, y, b.right - pad, y + 44.f};
-        Line(TT(TextKey::tvScreenNoDriver), bodyR, fWrap, P().warn);
-        y += 48.f;
+        const D2D1_RECT_F bodyR {b.left + pad, y, b.right - pad, y + 58.f};
+        if (g_vdispPresent) Line(TT(TextKey::tvPanelBody), bodyR, fWrap, P().dim);
+        else Line(TT(TextKey::tvScreenNoDriver), bodyR, fWrap, P().warn);
+        y += 62.f;
     }
+    const float descH = 66.f;
+    const bool showDesc = h - (y - b.top) - descH >= 90.f;
+    const D2D1_RECT_F mapR {b.left + pad, y, b.right - pad,
+                            showDesc ? b.bottom - pad - descH - 8.f : b.bottom - pad};
 
+    // ---- ekranlar: gerçek monitörler + (sürücü varken) sanal TV ekranı
     const auto monitors = EnumMonitors();
     const HMONITOR chosen = ResolveMonitor(snap.selMonitor, g_hwnd);
-    const D2D1_RECT_F mapR {b.left + pad, y, b.right - pad, b.bottom - 44.f};
+    const std::wstring vname = snap.vdispName.empty() ? std::wstring() : W(snap.vdispName);
+    std::vector<MapScreen> screens;
+    bool vFound = false;
+    for (size_t i = 0; i < monitors.size(); ++i) {
+        MapScreen s;
+        s.label = ScreenLabel(monitors[i].name, en);
+        s.r = monitors[i].r;
+        s.monIndex = static_cast<int>(i);
+        if (g_vdispPresent)
+            s.tv = (!vname.empty() && monitors[i].name == vname) || IsPaneCastAdapter(monitors[i].name);
+        else s.tv = monitors[i].hmon == chosen;
+        vFound = vFound || (g_vdispPresent && s.tv);
+        screens.push_back(std::move(s));
+    }
+    if (g_vdispPresent && !vFound) {
+        LONG minY = 0, maxX = 0;
+        if (!monitors.empty()) {
+            minY = monitors[0].r.top;
+            maxX = monitors[0].r.right;
+            for (const auto& m : monitors) {
+                minY = std::min(minY, m.r.top);
+                maxX = std::max(maxX, m.r.right);
+            }
+        }
+        MapScreen s;
+        s.label = W(Fmt(TextKey::tvMapPending, en, {"1920", "1080"}));
+        s.r = {maxX, minY, maxX + 1920, minY + 1080};
+        s.tv = true;
+        s.pending = true;
+        screens.push_back(std::move(s));
+    }
+
     if (mapR.bottom > mapR.top + 20.f) {
         SetBrush(P().light ? D2D1_COLOR_F{0, 0, 0, 0.04f} : D2D1_COLOR_F{0, 0, 0, 0.22f});
         FillRR(mapR, 6.f);
         SetBrush(P().stroke);
         StrokeRR(mapR, 6.f);
 
-        if (monitors.empty()) {
+        if (screens.empty()) {
             Line(TT(TextKey::tvPanelNoScreens), {mapR.left + 10, mapR.top + 10, mapR.right - 10, mapR.bottom - 10}, fSmall, P().faint);
         } else {
-            LONG minX = monitors[0].r.left, maxX = monitors[0].r.right;
-            LONG minY = monitors[0].r.top, maxY = monitors[0].r.bottom;
-            for (const auto& m : monitors) {
+            LONG minX = screens[0].r.left, maxX = screens[0].r.right;
+            LONG minY = screens[0].r.top, maxY = screens[0].r.bottom;
+            for (const auto& m : screens) {
                 minX = std::min(minX, m.r.left);
                 maxX = std::max(maxX, m.r.right);
                 minY = std::min(minY, m.r.top);
@@ -998,35 +1099,56 @@ void PaintTvScreenPanel(const Layout& L, float dy, const UiState& snap) {
             const float ox = mapR.left + 10.f + (mapW - spanW * scale) / 2.f;
             const float oy = mapR.top + 10.f + (mapH - spanH * scale) / 2.f;
 
-            for (size_t mi = 0; mi < monitors.size(); ++mi) {
-                const auto& m = monitors[mi];
-                const bool isSel = m.hmon == chosen;
+            if (!g_dashStyle && g_d2d)
+                g_d2d->CreateStrokeStyle(D2D1::StrokeStyleProperties(
+                                             D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
+                                             D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER, 10.f,
+                                             D2D1_DASH_STYLE_DASH, 0.f),
+                                         nullptr, 0, &g_dashStyle);
+            for (const auto& m : screens) {
                 const float mx = ox + (m.r.left - minX) * scale;
                 const float my = oy + (m.r.top - minY) * scale;
                 const float mw = std::max(20.f, (m.r.right - m.r.left) * scale);
                 const float mh = std::max(15.f, (m.r.bottom - m.r.top) * scale);
                 const D2D1_RECT_F mr {mx, my, mx + mw, my + mh};
-                SetBrush(isSel ? D2D1_COLOR_F{P().accent.r, P().accent.g, P().accent.b, 0.25f} : (P().light ? D2D1_COLOR_F{1, 1, 1, 0.7f} : D2D1_COLOR_F{1, 1, 1, 0.10f}));
+                const D2D1_COLOR_F acc = P().accent;
+                if (m.pending) {
+                    SetBrush(D2D1_COLOR_F{acc.r, acc.g, acc.b, 0.08f});
+                    FillRR(mr, 4.f);
+                    SetBrush(D2D1_COLOR_F{acc.r, acc.g, acc.b, 0.75f});
+                    const D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(mr, 4.f, 4.f);
+                    g_rt->DrawRoundedRectangle(&rr, g_brush, 1.5f, g_dashStyle);
+                    Line(m.label, {mr.left + 4, mr.top + (mr.bottom - mr.top) / 2 - 15, mr.right - 4, mr.bottom - 2},
+                         fWrap, acc, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    continue;
+                }
+                SetBrush(m.tv ? D2D1_COLOR_F{acc.r, acc.g, acc.b, 0.25f} : (P().light ? D2D1_COLOR_F{1, 1, 1, 0.7f} : D2D1_COLOR_F{1, 1, 1, 0.10f}));
                 FillRR(mr, 4.f);
-                SetBrush(isSel ? P().accent : P().stroke);
-                StrokeRR(mr, 4.f, isSel ? 2.f : 1.f);
-                if (!snap.casting) g_hits.push_back({mr, H_MONROW, static_cast<int>(mi)});
+                SetBrush(m.tv ? acc : P().stroke);
+                StrokeRR(mr, 4.f, m.tv ? 2.f : 1.f);
+                if (!g_vdispPresent && !snap.casting && m.monIndex >= 0)
+                    g_hits.push_back({mr, H_MONROW, m.monIndex});
 
                 const int wPix = m.r.right - m.r.left;
                 const int hPix = m.r.bottom - m.r.top;
-                std::wstring label = isSel ? W(Fmt(TextKey::tvPanelMapTvName, g_themeEn(), {S(m.name)})) : m.name;
-                label += L" " + std::to_wstring(wPix) + L"x" + std::to_wstring(hPix) + (isSel ? TT(TextKey::tvPanelMapTvSuffix) : L"");
-                Line(label, {mr.left + 2, mr.top + 2, mr.right - 2, mr.bottom - 2}, fTiny, isSel ? P().accent : P().text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                const std::wstring name = m.tv ? W(Fmt(TextKey::tvPanelMapTvName, en, {S(m.label)})) : m.label;
+                const std::wstring dim = std::to_wstring(wPix) + L"x" + std::to_wstring(hPix);
+                const float cy = (mr.top + mr.bottom) / 2.f;
+                const D2D1_COLOR_F tc = m.tv ? acc : P().text;
+                Line(name, {mr.left + 2, cy - 14.f, mr.right - 2, cy}, fTiny, tc, DWRITE_TEXT_ALIGNMENT_CENTER);
+                Line(dim, {mr.left + 2, cy + 1.f, mr.right - 2, cy + 15.f}, fSmall, P().dim, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
         }
     }
 
-    std::wstring desc = g_themeEn() ? L"Displays: " : L"Ekranlar: ";
-    for (size_t i = 0; i < monitors.size(); ++i) {
-        if (i > 0) desc += L" · ";
-        desc += monitors[i].name + L" " + std::to_wstring(monitors[i].r.right - monitors[i].r.left) + L"x" + std::to_wstring(monitors[i].r.bottom - monitors[i].r.top);
+    if (showDesc) {
+        std::wstring list, place;
+        DescribeScreens(screens, en, list, place);
+        const float dtop = b.bottom - pad - descH;
+        Line(list, {b.left + pad, dtop, b.right - pad, dtop + 30.f}, fWrap, P().dim);
+        if (g_vdispPresent)   // sürücüsüz kipte "TV ekranı konumu" anlamsız: seçili monitör var, ek ekran yok
+            Line(place, {b.left + pad, dtop + 32.f, b.right - pad, b.bottom - pad}, fWrap, P().text);
     }
-    Line(desc, {b.left + pad, b.bottom - 36.f, b.right - pad, b.bottom - 4.f}, fSmall, P().dim);
 }
 
 // Pencere ikonları (Mac'teki uygulama ikonu karşılığı): HICON → WIC → D2D bitmap, pencere
@@ -1633,7 +1755,6 @@ void Paint(float wd, float hd) {
 
     g_rt->BeginDraw();
     g_rt->Clear(P().page);
-    g_hitsPrev = std::move(g_hits);
     g_hits.clear();
     const Layout L = ComputeLayout(wd, hd);
     PaintHeader(wd, snap);
@@ -2183,6 +2304,7 @@ std::string AttachTvScreen(MirrorSettings& m) {
     const bool en = [] { std::lock_guard<std::mutex> lk(g_mu); return g.en; }();
     std::string failure;
     std::string onEvent, vname;
+    WaitTvScreenRelease();
     {
         std::lock_guard<std::mutex> lk(g_vdispMu);
         if (!g_vdisp.TurnOn()) {
@@ -2229,6 +2351,18 @@ void ReleaseTvScreen() {
         en = g.en;
     }
     AddEvent(S(T(TextKey::evtVdispOff, en)), 1);
+    if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
+}
+
+/// Durdur arayüz iş parçacığında çalışır: sürücü monitörü düşürürken Windows tüm üst
+/// pencerelere WM_DISPLAYCHANGE yollar ve bunu bekler; bırakma arayüz ipliğinde olursa
+/// iplik kendi mesajını bekleyip kilitlenir (Durdur'dan sonra tıklar işlenmiyordu).
+void ReleaseTvScreenAsync() {
+    g_vdispReleasing.fetch_add(1);
+    std::thread([] {
+        ReleaseTvScreen();
+        g_vdispReleasing.fetch_sub(1);
+    }).detach();
 }
 
 void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) {
@@ -2248,7 +2382,7 @@ void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) 
         if (ok) {
             g.casting = true;
             g.sourceClosed = false;
-            SetWindowDisplayAffinity(g_hwnd, g.tvDisplayMode ? kWdaExcludeFromCapture : WDA_NONE);
+            SetWindowDisplayAffinity(g_hwnd, (g.tvDisplayMode && !g_vdispPresent) ? kWdaExcludeFromCapture : WDA_NONE);
             g.castInfo = std::to_string(m.boxWidth) + "x" + std::to_string(m.boxHeight) + " · " +
                          std::to_string(m.fps) + " fps · " + g_mirror.codecName();
             g.codec = g_mirror.codecName();
@@ -2543,7 +2677,7 @@ void StopCast() {
     if (g_fwdReader.joinable()) g_fwdReader.join();
     g_fwd.reset();
     g_mirror.Stop();
-    ReleaseTvScreen();
+    ReleaseTvScreenAsync();
     if (tvSession) tvSession->NotifyStopped("sender_stop");
     // AddEvent kendi kilidini alır: kilit ALTINDA çağrılırsa std::system_error
     // "resource deadlock would occur" fırlayıp süreci düşürüyordu (ölçüldü 0.2.14 —
@@ -2652,7 +2786,7 @@ void OnTvResume(const std::shared_ptr<TvSession>& s) {
     if (ok && !aborted) {
         g.casting = true;
         g.sourceClosed = false;
-        SetWindowDisplayAffinity(g_hwnd, g.tvDisplayMode ? kWdaExcludeFromCapture : WDA_NONE);
+        SetWindowDisplayAffinity(g_hwnd, (g.tvDisplayMode && !g_vdispPresent) ? kWdaExcludeFromCapture : WDA_NONE);
         g.castInfo = std::to_string(si.width) + "x" + std::to_string(si.height) + " · " +
                      std::to_string(m.fps) + " fps · " + g_mirror.codecName();
         g.codec = g_mirror.codecName();
@@ -2757,6 +2891,7 @@ void ReleaseForExit() {
     StopNetJobs();
     StopListener();                  // TV'nin resume'u sürüyorsa o da burada biter
     StopCast();                      // iptalden önce yayına geçmiş olan oturum
+    WaitTvScreenRelease();
 }
 
 /// Başlat/Durdur düğmesi: kurulum sürerken basış da durdurma (iptal) sayılır. Çift tıkın
@@ -3134,13 +3269,15 @@ void OnClick(LPARAM lp) {
         starting = g_starting;
     }
     // Menü gövdeyi örter ama gövdenin isabetleri listede daha önce durur: menü satırı varsa o kazanır.
+    // Yerel kopya: eylem sırasında yeniden çizim g_hits'i yeniden kurabilir.
+    const std::vector<Hit> hits = g_hits;
     bool menuItemUnder = false;
     if (g_openPopup)
-        for (const Hit& h : g_hits)
+        for (const Hit& h : hits)
             if (h.kind == H_POPUP_ITEM && p.x >= h.r.left && p.x <= h.r.right && p.y >= h.r.top &&
                 p.y <= h.r.bottom)
                 menuItemUnder = true;
-    for (const Hit& h : g_hits) {
+    for (const Hit& h : hits) {
         if (p.x < h.r.left || p.x > h.r.right || p.y < h.r.top || p.y > h.r.bottom) continue;
         if (menuItemUnder && h.kind != H_POPUP_ITEM) continue;
         switch (h.kind) {
@@ -3509,7 +3646,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             // düğmeye basılmış olur.
             if (g_pinOpen) {
                 // Modal: dışarıdaki tıklamalar eylem üretmez (NSAlert'ın davranışı).
-                for (const Hit& h : g_hitsPrev) {
+                for (const Hit& h : g_hits) {
                     if (h.kind != H_PIN_FIELD && h.kind != H_PIN_OK && h.kind != H_PIN_CANCEL)
                         continue;
                     if (p.x < h.r.left || p.x > h.r.right || p.y < h.r.top || p.y > h.r.bottom)
@@ -3539,7 +3676,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             bool dismissed = false;
             if (g_openPopup) {
                 bool onMenu = false;
-                for (const Hit& hit : g_hitsPrev) {
+                for (const Hit& hit : g_hits) {
                     const bool opener = hit.kind == H_PROFILE || hit.kind == H_THEME || hit.kind == H_LANG;
                     if ((hit.kind == H_POPUP_ITEM || opener) && p.x >= hit.r.left && p.x <= hit.r.right &&
                         p.y >= hit.r.top && p.y <= hit.r.bottom)
@@ -3548,7 +3685,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 if (!onMenu) { g_openPopup = 0; dismissed = true; }
             }
             if (!dismissed) {
-                for (const Hit& hit : g_hitsPrev) {
+                for (const Hit& hit : g_hits) {
                     if (p.x < hit.r.left || p.x > hit.r.right || p.y < hit.r.top || p.y > hit.r.bottom)
                         continue;
                     OnClick(MAKELPARAM(static_cast<short>(x), static_cast<short>(y)));
@@ -3556,8 +3693,12 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             InvalidateRect(h, nullptr, FALSE);
+            UpdateWindow(h);   // arka arkaya tık, eylemin sonucunu (isabet listesi) görsün
             return 0;
         }
+        case WM_DISPLAYCHANGE:
+            InvalidateRect(h, nullptr, FALSE);   // ekran haritası: monitör eklendi/kalktı/taşındı
+            return 0;
         case WM_KEYDOWN:
             // PIN diyaloğu açıkken Esc'i WM_CHAR yolu (OnChar) iptal olarak işler.
             if (wp == VK_ESCAPE && !g_pinOpen) {
