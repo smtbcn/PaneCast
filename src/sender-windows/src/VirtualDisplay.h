@@ -11,7 +11,9 @@
 #endif
 #include <windows.h>
 
+#include <set>
 #include <string>
+#include <vector>
 
 namespace atvm {
 
@@ -37,7 +39,10 @@ public:
     // Monitörü açar ve masaüstüne katılmasını bekler. Başarıda Monitor() geçerlidir.
     bool TurnOn(DWORD timeoutMs = 5000);
     // Monitörü kapatır ve masaüstünden düşmesini bekler. Açık kalmış (çökmüş oturum)
-    // monitörü de kapatır; uygulama açılışında bir kez çağrılabilir.
+    // monitörü de kapatır; uygulama açılışında bir kez çağrılabilir. TurnOn() ekran düzenini
+    // "genişlet"e çevirdiyse, monitör düştükten sonra TurnOn öncesi kaydedilen düzen geri
+    // yüklenir (bu durumda zaman aşımı en az 3 sn'dir: düzeni geri yüklemek için monitörün
+    // düşmesi beklenir).
     bool TurnOff(DWORD timeoutMs = 3000);
 
     bool On() const { return on_; }
@@ -50,12 +55,18 @@ public:
 private:
     bool Open();
     bool Send(DWORD code, void* out, DWORD outSize);
+    void SaveTopology();
+    bool RestoreTopology();
 
     HANDLE dev_ = INVALID_HANDLE_VALUE;
     HMONITOR monitor_ = nullptr;
     std::wstring gdiName_;
     bool on_ = false;
     bool cloned_ = false;
+    bool topologyExtended_ = false;   // TurnOn düzeni "genişlet"e çevirdi: TurnOff geri yükler
+    std::set<std::wstring> before_;   // TurnOn öncesi monitör adları
+    std::vector<DISPLAYCONFIG_PATH_INFO> savedPaths_;
+    std::vector<DISPLAYCONFIG_MODE_INFO> savedModes_;
     DWORD err_ = 0;
 };
 

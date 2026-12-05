@@ -307,6 +307,7 @@ MirrorSession g_mirror;
 VirtualDisplay g_vdisp;
 std::mutex g_vdispMu;
 bool g_vdispPresent = false;   // açılışta bir kez ölçülür
+std::atomic<bool> g_vdispFallback { false };   // sürücü var ama sanal ekran açılamadı: seçili monitör yayınlanıyor
 std::atomic<int> g_vdispReleasing {0};   // Durdur'un arka planda sürdürdüğü kapatmalar
 
 /// Yeni açılış ya da çıkış, yarım kalmış bir kapatmayı bekler (açıp hemen kapanmasın).
@@ -2300,6 +2301,7 @@ void ShowTaskbarHintOnce(bool en) {
 /// TV ekranı yayını (pencere yok, monitör var) sanal monitöre yönlendirilir: monitör açılır ve
 /// yakalama onun HMONITOR'una bağlanır. Boş dönüş = tamam ya da gerek yok.
 std::string AttachTvScreen(MirrorSettings& m) {
+    g_vdispFallback = false;
     if (m.hwnd || !m.hmon || m.synthetic || !g_vdispPresent) return {};
     const bool en = [] { std::lock_guard<std::mutex> lk(g_mu); return g.en; }();
     std::string failure;
@@ -2311,8 +2313,11 @@ std::string AttachTvScreen(MirrorSettings& m) {
             const unsigned long e = g_vdisp.LastError();
             const bool cloned = g_vdisp.Cloned();
             g_vdisp.TurnOff(0);
+            // Sürücü kurulu ama sanal ekran masaüstüne katılamadı: yayın iptal edilmez, seçili
+            // gerçek monitör (m.hmon, CastSettings'te çözüldü) yayınlanır ve neden uyarı olarak yazılır.
             failure = cloned ? S(T(TextKey::evtVdispCloned, en))
                              : Fmt(TextKey::evtVdispFailed, en, {std::to_string(e)});
+            g_vdispFallback = true;
         } else {
             m.hmon = g_vdisp.Monitor();
             MONITORINFO mi {sizeof(mi)};
@@ -2325,8 +2330,9 @@ std::string AttachTvScreen(MirrorSettings& m) {
         }
     }
     if (!failure.empty()) {
-        AddEvent(failure, 2);
-        return failure;
+        AddEvent(failure, 1);
+        AddEvent(S(T(TextKey::evtVdispFallback, en)), 1);
+        return {};
     }
     { std::lock_guard<std::mutex> lk(g_mu); g.vdispName = vname; }
     AddEvent(onEvent, 1);
@@ -2382,7 +2388,7 @@ void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) 
         if (ok) {
             g.casting = true;
             g.sourceClosed = false;
-            SetWindowDisplayAffinity(g_hwnd, (g.tvDisplayMode && !g_vdispPresent) ? kWdaExcludeFromCapture : WDA_NONE);
+            SetWindowDisplayAffinity(g_hwnd, (g.tvDisplayMode && (!g_vdispPresent || g_vdispFallback.load())) ? kWdaExcludeFromCapture : WDA_NONE);
             g.castInfo = std::to_string(m.boxWidth) + "x" + std::to_string(m.boxHeight) + " · " +
                          std::to_string(m.fps) + " fps · " + g_mirror.codecName();
             g.codec = g_mirror.codecName();
@@ -2786,7 +2792,7 @@ void OnTvResume(const std::shared_ptr<TvSession>& s) {
     if (ok && !aborted) {
         g.casting = true;
         g.sourceClosed = false;
-        SetWindowDisplayAffinity(g_hwnd, (g.tvDisplayMode && !g_vdispPresent) ? kWdaExcludeFromCapture : WDA_NONE);
+        SetWindowDisplayAffinity(g_hwnd, (g.tvDisplayMode && (!g_vdispPresent || g_vdispFallback.load())) ? kWdaExcludeFromCapture : WDA_NONE);
         g.castInfo = std::to_string(si.width) + "x" + std::to_string(si.height) + " · " +
                      std::to_string(m.fps) + " fps · " + g_mirror.codecName();
         g.codec = g_mirror.codecName();

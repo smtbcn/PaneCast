@@ -18,7 +18,7 @@ Get the latest build from [GitHub Releases](../../releases):
 |---|---|
 | macOS (universal, Apple silicon + Intel) | `PaneCast-<version>-macOS.dmg` (or `.zip`) |
 | Android TV | `PaneCast-Receiver-<version>.apk` |
-| Windows 10 2004+ / 11 | `PaneCast-<version>-Windows.zip` (unsigned, from 0.2.15) |
+| Windows 10 2004+ / 11 | `PaneCast-<version>-Windows.zip` (unsigned, from 0.2.15); optional `PaneCast-<version>-Windows-VirtualDisplay-TestSigned.zip` (Windows 11 only, see below) |
 
 Check downloads against `SHA256SUMS.txt` from the same release.
 
@@ -34,7 +34,7 @@ Check downloads against `SHA256SUMS.txt` from the same release.
 
 1. Extract the `.zip` and run `PaneCast.exe`.
 2. The `.exe` is **not code-signed**. SmartScreen shows "Windows protected your PC" for an unrecognized app; choose More info → Run anyway. Antivirus may warn too. Check the download against `SHA256SUMS.txt` first.
-3. TV screen mode needs the virtual display driver, which is test-signed; see [Windows: virtual display driver](#windows-virtual-display-driver-experimental).
+3. TV screen mode works without any driver: you pick one of your real monitors and that monitor is cast. A separate virtual TV display is an optional, test-signed driver in its own download; see [Windows: virtual display driver](#windows-virtual-display-driver-experimental-optional) before installing it.
 4. Audio capture needs Windows 10 build 20348 or newer. On older builds the stream is silent.
 
 **Android TV**
@@ -77,37 +77,63 @@ Pick **TV display (separate screen)** in the app to cast a whole virtual display
 - System Settings → Desktop & Dock → "Displays have separate Spaces" must stay on (the default).
 - The mode relies on a private macOS API (CoreGraphics virtual displays). A future macOS update could break it; the app then disables the mode with a message instead of crashing.
 
-### Windows: virtual display driver (experimental)
+### Windows: virtual display driver (experimental, optional)
 
-The Windows sender's TV screen mode works like the Mac one: a separate 1920x1080 display is added
-while a stream runs, windows you move onto it show on the TV, and your main screen stays as it is.
-Windows has no built-in way to add a display, so PaneCast ships a small virtual display driver
-(IddCx, user-mode UMDF 2, no kernel code). The driver sits idle after installation; the app turns the
-display on when a stream starts and removes it when the stream ends. Windows 11 may draw its taskbar
-on the extra display, so the taskbar shows on the TV too (Settings → Personalization → Taskbar →
-"Show my taskbar on all displays" turns that off; PaneCast never changes it).
+Without any driver, the Windows sender's TV screen mode casts one of your real monitors, which you
+pick in the app. The Mac sender adds a separate display instead. For the same on Windows there is an
+optional virtual display driver (IddCx, user-mode UMDF 2, no kernel code) in its own download,
+`PaneCast-<version>-Windows-VirtualDisplay-TestSigned.zip`. It is not part of the main zip because
+installing it lowers Windows protections. With it installed, a separate 1920x1080 display is added
+while a cast runs, windows you move onto it show on the TV, and it is removed when the cast ends.
+If your displays were mirrored (Duplicate) when the cast started, PaneCast extends them for the cast
+and puts the earlier layout back when the cast ends. If the virtual display cannot be turned on,
+PaneCast casts the monitor you selected and shows a warning instead of stopping. Windows 11 may draw
+its taskbar on the extra display, so the taskbar shows on the TV too (Settings → Personalization →
+Taskbar → "Show my taskbar on all displays" turns that off; PaneCast never changes it).
 
-Without the driver the mode falls back to the monitor picker: you choose one of your real monitors
-and that monitor is cast.
+What you need first, and what it costs:
 
-Setup, once, as administrator:
+- **Windows 11, build 22000 or newer.** The driver uses UMDF 2.33, which ships with Windows 11. Windows 10
+  is not supported and `install-display.ps1` refuses to run there (not tried on Windows 10).
+- **Secure Boot off and test signing on.** The driver is signed with a self-made test certificate,
+  because there is no production driver signature. Windows loads such a driver only with test signing
+  on, which needs Secure Boot off in the firmware. In an administrator terminal run
+  `bcdedit /set testsigning on` and restart. A "Test Mode" watermark then shows on the desktop. Test
+  signing weakens the check that blocks unsigned drivers for the whole system, not only for this driver.
+- **A certificate that this PC then trusts.** Installing adds the self-signed certificate
+  "PaneCast Test Driver Signing" (Code Signing usage only) to the machine's **Trusted Root
+  Certification Authorities** and **Trusted Publishers** stores. This PC then trusts anything signed
+  with that certificate's private key. The private key is not in the download; it stays on the
+  developer's build PC. Whoever holds it could sign code this PC accepts, for as long as the
+  certificate stays installed. Uninstalling removes it.
 
-1. **Test signing.** This build's driver is signed with a self-made test certificate, because there is
-   no production driver signature yet. Windows loads such a driver only with test signing on, which
-   needs Secure Boot off in the firmware. In an administrator terminal run
-   `bcdedit /set testsigning on` and restart. A "Test Mode" watermark then shows on the desktop.
-   Test mode lowers a protection that blocks unsigned drivers; turn it back with
-   `bcdedit /set testsigning off` if you stop using the driver.
-2. **Install.** In an administrator PowerShell, from the extracted folder, run
-   `./install-display.ps1`. It trusts the bundled test certificate and runs
-   `winCore install-display driver/PaneCastDisplay.inf`.
+Install, once, in an administrator PowerShell in the extracted folder:
 
-Remove it with `./install-display.ps1 -Uninstall` (runs `winCore uninstall-display` and removes the
-test certificate again).
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-display.ps1
+```
 
-Honest limits: the driver and the Windows executables are unsigned for distribution, so SmartScreen
-and antivirus may warn about them. A production-signed driver is planned, not available. The Windows
-sender first ships in 0.2.15.
+The flag applies to this one call only. The zip comes from the internet, so you can instead run
+`Unblock-File .\*` in the folder first; `install-display.cmd` ("Run as administrator") makes the same
+call. The script stops without changing anything if the Windows build is older than 22000 or test
+signing is not active. Otherwise it adds the certificate to the two stores, creates the device
+`Root\PaneCastDisplay`, installs the driver into the driver store and creates `%ProgramData%\PaneCast`
+(driver log). If the install fails, the certificates it added are removed again.
+
+Uninstall, in an administrator PowerShell in the same folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-display.ps1 -Uninstall
+```
+
+This removes the device, the driver package from the driver store (`pnputil /delete-driver`), the
+certificate from both stores and `%ProgramData%\PaneCast`, then prints a reminder to run
+`bcdedit /set testsigning off` and restart (and to turn Secure Boot back on in the firmware if you
+turned it off). The script does not change test signing or Secure Boot itself.
+
+Honest limits: the driver is test-signed, not production-signed, and the Windows executables are
+unsigned, so SmartScreen and antivirus may warn about them. A production-signed driver is planned,
+not available. Tested on one Windows 11 PC. The Windows sender first ships in 0.2.15.
 
 ## Performance
 
@@ -159,7 +185,7 @@ local network that you pair with. It needs no internet connection to run.
 - Audio isolation is **per application, not per browser tab**: casting a browser window sends and mutes all audio of that browser app.
 - Minimized windows and some Spaces can stop capture.
 - One TV, one session at a time.
-- Windows sender: unsigned `.exe`, test-signed display driver, no audio on Windows builds older than 20348.
+- Windows sender: unsigned `.exe`, optional test-signed display driver (Windows 11 only), no audio on Windows builds older than 20348.
 - Unprotected media stream (see Security).
 
 ## Build from source

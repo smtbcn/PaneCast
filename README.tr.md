@@ -18,7 +18,7 @@ Son sürümü [GitHub Releases](../../releases) sayfasından alın:
 |---|---|
 | macOS (universal, Apple silicon + Intel) | `PaneCast-<sürüm>-macOS.dmg` (veya `.zip`) |
 | Android TV | `PaneCast-Receiver-<sürüm>.apk` |
-| Windows 10 2004+ / 11 | `PaneCast-<sürüm>-Windows.zip` (imzasız, 0.2.15'ten itibaren) |
+| Windows 10 2004+ / 11 | `PaneCast-<sürüm>-Windows.zip` (imzasız, 0.2.15'ten itibaren); isteğe bağlı `PaneCast-<sürüm>-Windows-VirtualDisplay-TestSigned.zip` (yalnız Windows 11, aşağıya bak) |
 
 İndirdiklerinizi aynı sürümdeki `SHA256SUMS.txt` ile doğrulayın.
 
@@ -34,7 +34,7 @@ Son sürümü [GitHub Releases](../../releases) sayfasından alın:
 
 1. `.zip` dosyasını açın ve `PaneCast.exe` çalıştırın.
 2. `.exe` **kod imzalı değildir**. SmartScreen tanınmayan uygulama için "Windows bilgisayarınızı korudu" uyarısı gösterir; Ek bilgi → Yine de çalıştır seçin. Antivirüs de uyarabilir. Önce indirdiğinizi `SHA256SUMS.txt` ile doğrulayın.
-3. TV ekranı modu sanal ekran sürücüsü ister; sürücü test imzalıdır, bkz. [Windows: sanal ekran sürücüsü](#windows-sanal-ekran-sürücüsü-deneysel).
+3. TV ekranı modu sürücüsüz de çalışır: gerçek monitörlerinden birini seçersin ve o monitör yayınlanır. Ayrı bir sanal TV ekranı, kendi indirmesinde duran isteğe bağlı ve test imzalı bir sürücüdür; kurmadan önce [Windows: sanal ekran sürücüsü](#windows-sanal-ekran-sürücüsü-deneysel-isteğe-bağlı) bölümünü oku.
 4. Ses yakalama için Windows 10 sürüm 20348 veya üstü gerekir. Daha eski sürümlerde yayın sessizdir.
 
 **Android TV**
@@ -76,35 +76,63 @@ Uygulamada **TV ekranı (ayrı ekran)** seçilirse tek pencere yerine sanal bir 
 - Sistem Ayarları → Masaüstü ve Dock → "Ekranların ayrı Space'leri var" açık kalmalı (varsayılan).
 - Mod, macOS'un özel (herkese açık olmayan) bir API'sine dayanır (CoreGraphics sanal ekranları). Gelecekteki bir macOS güncellemesi bunu bozabilir; bozulursa uygulama çökmez, modu bir iletiyle kapatır.
 
-### Windows: sanal ekran sürücüsü (deneysel)
+### Windows: sanal ekran sürücüsü (deneysel, isteğe bağlı)
 
-Windows yayıncısının TV ekranı modu Mac'tekiyle aynı çalışır: yayın sürerken ayrı bir 1920x1080 ekran
-eklenir, o ekrana taşıdığın pencereler TV'de görünür, ana ekranın olduğu gibi kalır. Windows'ta ekran
-eklemenin yerleşik bir yolu olmadığından PaneCast küçük bir sanal ekran sürücüsü taşır (IddCx,
-kullanıcı kipi UMDF 2, çekirdek kodu yok). Kurulumdan sonra sürücü boşta bekler; uygulama yayın
-başlarken ekranı açar, yayın bitince kaldırır. Windows 11 görev çubuğunu ek ekranda da çizebilir; bu
-yüzden görev çubuğu TV'de de görünür (Ayarlar → Kişiselleştirme → Görev çubuğu → "Görev çubuğunu tüm
-ekranlarda göster" bunu kapatır; PaneCast bu ayara dokunmaz).
+Sürücü olmadan Windows yayıncısının TV ekranı modu, uygulamada seçtiğin gerçek monitörlerden birini
+yayınlar. Mac yayıncısı bunun yerine ayrı bir ekran ekler. Windows'ta aynısı için kendi indirmesinde,
+isteğe bağlı bir sanal ekran sürücüsü var (IddCx, kullanıcı kipi UMDF 2, çekirdek kodu yok):
+`PaneCast-<sürüm>-Windows-VirtualDisplay-TestSigned.zip`. Kurulumu Windows korumalarını zayıflattığı
+için ana zip'te değildir. Kuruluyken yayın sürerken ayrı bir 1920x1080 ekran eklenir, o ekrana
+taşıdığın pencereler TV'de görünür, yayın bitince ekran kaldırılır. Yayın başlarken ekranların
+yinelenmiş (Duplicate) düzendeyse PaneCast yayın boyunca onları genişletir ve yayın bitince önceki
+düzeni geri yükler. Sanal ekran açılamazsa PaneCast durmaz; seçili monitörü yayınlar ve uyarı gösterir.
+Windows 11 görev çubuğunu ek ekranda da çizebilir; bu yüzden görev çubuğu TV'de de görünür (Ayarlar →
+Kişiselleştirme → Görev çubuğu → "Görev çubuğunu tüm ekranlarda göster" bunu kapatır; PaneCast bu ayara
+dokunmaz).
 
-Sürücü yoksa mod monitör seçiciye döner: gerçek monitörlerinden birini seçersin ve o monitör yayınlanır.
+Önce nelerin gerektiği ve bedeli:
 
-Kurulum, bir kez, yönetici olarak:
+- **Windows 11, derleme 22000 ya da yenisi.** Sürücü Windows 11 ile gelen UMDF 2.33'ü kullanır.
+  Windows 10 desteklenmez ve `install-display.ps1` orada çalışmayı reddeder (Windows 10'da denenmedi).
+- **Secure Boot kapalı, test imzalama açık.** Sürücü kendi ürettiğimiz bir test sertifikasıyla
+  imzalıdır, çünkü üretim sürücü imzası yok. Windows böyle bir sürücüyü yalnız test imzalama açıkken
+  yükler; bunun için bellenimde Secure Boot kapalı olmalı. Yönetici terminalinde
+  `bcdedit /set testsigning on` çalıştırıp yeniden başlat. Masaüstünde "Test Mode" filigranı görünür.
+  Test imzalama, imzasız sürücüleri engelleyen denetimi yalnız bu sürücü için değil, bütün sistem için
+  zayıflatır.
+- **Bu bilgisayarın güveneceği bir sertifika.** Kurulum, "PaneCast Test Driver Signing" kendinden imzalı
+  sertifikasını (yalnız Kod İmzalama kullanımı) makinenin **Güvenilen Kök Sertifika Yetkilileri** ve
+  **Güvenilen Yayımcılar** depolarına ekler. Bu bilgisayar o sertifikanın özel anahtarıyla imzalanan her
+  şeye güvenir. Özel anahtar indirmede yok; geliştiricinin derleme bilgisayarında kalır. Onu elinde
+  tutan, sertifika kurulu kaldığı sürece bu bilgisayarın kabul edeceği kod imzalayabilir. Kaldırma bunu siler.
 
-1. **Test imzalama.** Bu sürümün sürücüsü kendi ürettiğimiz bir test sertifikasıyla imzalıdır, çünkü
-   henüz üretim sürücü imzası yok. Windows böyle bir sürücüyü yalnız test imzalama açıkken yükler; bunun
-   için bellenimde Secure Boot kapalı olmalı. Yönetici terminalinde `bcdedit /set testsigning on`
-   çalıştırıp yeniden başlat. Masaüstünde "Sınama Modu" filigranı görünür. Test kipi, imzasız
-   sürücüleri engelleyen bir korumayı zayıflatır; sürücüyü kullanmayı bırakırsan
-   `bcdedit /set testsigning off` ile geri al.
-2. **Kurulum.** Yönetici PowerShell'de, açtığın klasörden `./install-display.ps1` çalıştır. Pakete
-   giren test sertifikasına güvenir ve `winCore install-display driver/PaneCastDisplay.inf` komutunu koşar.
+Kurulum, bir kez, açtığın klasörde yönetici PowerShell'de:
 
-Kaldırmak için `./install-display.ps1 -Uninstall` (`winCore uninstall-display` koşar, test sertifikasını
-da siler).
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-display.ps1
+```
 
-Dürüst sınırlar: sürücü ve Windows çalıştırılabilirleri dağıtım için imzasızdır; SmartScreen ve
-antivirüs uyarı verebilir. Üretim imzalı sürücü planlı, henüz yok. Windows yayıncısı ilk kez 0.2.15
-ile yayımlanıyor.
+Bayrak yalnız bu tek çağrı için geçerlidir. Zip internetten geldiği için bunun yerine klasörde önce
+`Unblock-File .\*` çalıştırabilirsin; `install-display.cmd` ("Yönetici olarak çalıştır") aynı çağrıyı
+yapar. Windows derlemesi 22000'den eskiyse ya da test imzalama etkin değilse betik hiçbir şeyi
+değiştirmeden durur. Aksi halde sertifikayı iki depoya ekler, `Root\PaneCastDisplay` aygıtını oluşturur,
+sürücüyü sürücü deposuna kurar ve `%ProgramData%\PaneCast` klasörünü (sürücü günlüğü) oluşturur. Kurulum
+başarısız olursa eklediği sertifikalar geri alınır.
+
+Kaldırma, aynı klasörde yönetici PowerShell'de:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-display.ps1 -Uninstall
+```
+
+Bu, aygıtı, sürücü deposundaki sürücü paketini (`pnputil /delete-driver`), sertifikayı iki depodan ve
+`%ProgramData%\PaneCast` klasörünü kaldırır; sonra `bcdedit /set testsigning off` çalıştırıp yeniden
+başlatmanı (Secure Boot'u kapattıysan bellenimde geri açmanı) hatırlatır. Betik test imzalamayı ya da
+Secure Boot'u kendisi değiştirmez.
+
+Dürüst sınırlar: sürücü test imzalıdır, üretim imzalı değil; Windows çalıştırılabilirleri imzasızdır,
+SmartScreen ve antivirüs uyarı verebilir. Üretim imzalı sürücü planlı, henüz yok. Tek bir Windows 11
+bilgisayarında denendi. Windows yayıncısı ilk kez 0.2.15 ile yayımlanıyor.
 
 ## Başarım
 
@@ -156,7 +184,7 @@ cihazlarla konuşur. Çalışmak için internet gerekmez.
 - Ses ayrımı **uygulama bazlıdır, tarayıcı sekmesi bazlı değil**: bir tarayıcı penceresini yayınlarsanız o tarayıcı uygulamasının tüm sesi gider ve Mac'te susturulur.
 - Küçültülmüş pencereler ve bazı Space durumlarında yakalama durabilir.
 - Aynı anda tek TV, tek oturum.
-- Windows yayıncısı: imzasız `.exe`, test imzalı ekran sürücüsü, 20348'den eski Windows'ta ses yok.
+- Windows yayıncısı: imzasız `.exe`, isteğe bağlı test imzalı ekran sürücüsü (yalnız Windows 11), 20348'den eski Windows'ta ses yok.
 - Medya akışı korumasızdır (bkz. Güvenlik).
 
 ## Kaynaktan derleme

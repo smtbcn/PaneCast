@@ -285,13 +285,51 @@ bool VirtualDisplay::Send(DWORD code, void* out, DWORD outSize)
     return true;
 }
 
+// Etkin ekran düzenini (yollar + kipler) monitör açılmadan önce saklar; "genişlet"e çevrilirse
+// TurnOff bunu geri yükler.
+void VirtualDisplay::SaveTopology()
+{
+    savedPaths_.clear();
+    savedModes_.clear();
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS) return;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) != ERROR_SUCCESS)
+        return;
+    paths.resize(np);
+    modes.resize(nm);
+    savedPaths_ = std::move(paths);
+    savedModes_ = std::move(modes);
+}
+
+bool VirtualDisplay::RestoreTopology()
+{
+    if (savedPaths_.empty()) return false;
+    // Monitör düşerken Windows düzeni yeniden kurabiliyor: kısa aralıkla bir kez daha denenir.
+    LONG rc = ERROR_GEN_FAILURE;
+    for (int i = 0; i < 3; ++i) {
+        rc = SetDisplayConfig(UINT32(savedPaths_.size()), savedPaths_.data(), UINT32(savedModes_.size()),
+                              savedModes_.empty() ? nullptr : savedModes_.data(),
+                              SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES |
+                                  SDC_SAVE_TO_DATABASE);
+        if (rc == ERROR_SUCCESS) break;
+        Sleep(300);
+    }
+    if (rc != ERROR_SUCCESS) err_ = DWORD(rc);
+    return rc == ERROR_SUCCESS;
+}
+
 bool VirtualDisplay::TurnOn(DWORD timeoutMs)
 {
     monitor_ = nullptr;
     gdiName_.clear();
     cloned_ = false;
-    std::set<std::wstring> before;
-    for (const auto& m : Monitors()) before.insert(m.second);
+    topologyExtended_ = false;
+    before_.clear();
+    for (const auto& m : Monitors()) before_.insert(m.second);
+    const std::set<std::wstring>& before = before_;
+    SaveTopology();
 
     if (!Send(IOCTL_PANECAST_MONITOR_ON, nullptr, 0)) return false;
     on_ = true;
@@ -313,7 +351,8 @@ bool VirtualDisplay::TurnOn(DWORD timeoutMs)
                     // düzende açtıysa düzen bir kez "genişlet"e alınır (yönetici gerekmez).
                     if (!extended) {
                         extended = true;
-                        SetDisplayConfig(0, nullptr, 0, nullptr, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+                        topologyExtended_ = SetDisplayConfig(0, nullptr, 0, nullptr,
+                                                             SDC_APPLY | SDC_TOPOLOGY_EXTEND) == ERROR_SUCCESS;
                     }
                 } else if (HMONITOR m = MonitorByName(t.gdiName)) {
                     gdiName_ = t.gdiName;
@@ -352,16 +391,28 @@ bool VirtualDisplay::TurnOff(DWORD timeoutMs)
     cloned_ = false;
     if (!Send(IOCTL_PANECAST_MONITOR_OFF, nullptr, 0)) return false;
     on_ = false;
-    if (name.empty()) return true;
-    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
-    while (MonitorByName(name)) {
+    // Düzen "genişlet"e çevrilmişse (yinelenmiş düzen ayrılmıştı) monitör düştükten sonra eski
+    // düzen geri yüklenir; bunun için düşmesi beklenir (adı bilinmese de: TurnOn öncesi
+    // olmayan monitör kalmayana dek).
+    const bool restore = topologyExtended_;
+    topologyExtended_ = false;
+    if (name.empty() && !restore) return true;
+    const ULONGLONG deadline = GetTickCount64() + (restore && timeoutMs < 3000 ? 3000 : timeoutMs);
+    auto stillThere = [&] {
+        if (!name.empty()) return MonitorByName(name) != nullptr;
+        for (const auto& m : Monitors())
+            if (!before_.count(m.second)) return true;
+        return false;
+    };
+    while (stillThere()) {
         if (GetTickCount64() >= deadline) {
             err_ = ERROR_TIMEOUT;
+            if (restore) RestoreTopology();
             return false;
         }
         Sleep(kPollMs);
     }
-    return true;
+    return restore ? RestoreTopology() : true;
 }
 
 }  // namespace atvm

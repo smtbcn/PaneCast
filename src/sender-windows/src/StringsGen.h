@@ -200,6 +200,7 @@ enum class TextKey {
     evtVdispOff,
     evtVdispFailed,
     evtVdispCloned,
+    evtVdispFallback,
     evtTaskbarHint,
     tvScreenNoDriver,
     kCount
@@ -401,6 +402,7 @@ inline constexpr TextPair kText[] = {
     {"Sanal ekran kapandı", "Virtual display off"},
     {"Sanal ekran açılamadı (hata %1$@)", "Couldn't turn the virtual display on (error %1$@)"},
     {"Sanal ekran yinelenmiş düzende kaldı (ayrı ekran olmadı)", "The virtual display stayed in a duplicate layout (no separate display)"},
+    {"Sanal ekran açılamadı; seçili monitör yayınlanıyor", "The virtual display couldn't be turned on; the selected monitor is cast instead"},
     {"Görev çubuğu TV ekranında da görünüyor; Ayarlar › Görev çubuğu bölümünde 'Görev çubuğunu tüm ekranlarda göster' kapatılabilir", "The taskbar also shows on the TV screen; you can turn off 'Show my taskbar on all displays' in Settings › Taskbar"},
     {"Sanal ekran sürücüsü kurulu değil; kurulum: README › TV ekranı sürücüsü. Şimdilik seçili monitör yayınlanır", "The virtual display driver isn't installed; setup: README › TV screen driver. The selected monitor is cast for now"}
 };
@@ -603,6 +605,7 @@ inline const char* KeyName(TextKey k) {
         "evtVdispOff",
         "evtVdispFailed",
         "evtVdispCloned",
+        "evtVdispFallback",
         "evtTaskbarHint",
         "tvScreenNoDriver"
     };

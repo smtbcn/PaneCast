@@ -190,6 +190,9 @@ WIN_ONLY: dict[str, tuple[str, str]] = {
     "evtVdispCloned": (
         "Sanal ekran yinelenmiş düzende kaldı (ayrı ekran olmadı)",
         "The virtual display stayed in a duplicate layout (no separate display)"),
+    "evtVdispFallback": (
+        "Sanal ekran açılamadı; seçili monitör yayınlanıyor",
+        "The virtual display couldn't be turned on; the selected monitor is cast instead"),
     "evtTaskbarHint": (
         "Görev çubuğu TV ekranında da görünüyor; Ayarlar › Görev çubuğu bölümünde "
         "'Görev çubuğunu tüm ekranlarda göster' kapatılabilir",

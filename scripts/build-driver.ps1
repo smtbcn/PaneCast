@@ -51,8 +51,10 @@ $defs = "/D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00 /DNTDDI_VERSION=0x0A000008 /DUNIC
 $dll = Join-Path $OutDir "PaneCastDisplay.dll"
 $cl = "cl /nologo /c /std:c++17 /O2 /MT /W4 /WX /wd4324 /EHsc /GS /guard:cf /Zi $defs " +
       "/Fo`"$ObjDir\\`" /Fd`"$ObjDir\vc.pdb`" `"$DrvSrc\PaneCastDisplay.cpp`""
+# /PDBALTPATH: the DLL's debug record keeps only the file name; without it the linker writes the
+# absolute PDB path (the builder's user folder) into a binary that gets published.
 $link = "link /nologo /DLL /SUBSYSTEM:WINDOWS /DEBUG /OPT:REF /OPT:ICF /guard:cf /NODEFAULTLIB:kernel32.lib " +
-        "/OUT:`"$dll`" /PDB:`"$OutDir\PaneCastDisplay.pdb`" `"$ObjDir\PaneCastDisplay.obj`" " +
+        "/OUT:`"$dll`" /PDB:`"$OutDir\PaneCastDisplay.pdb`" /PDBALTPATH:PaneCastDisplay.pdb `"$ObjDir\PaneCastDisplay.obj`" " +
         "WdfDriverStubUm.lib IddCxStub.lib OneCoreUAP.lib ntdll.lib"
 
 Write-Host "=== PaneCastDisplay surucu derlemesi ($Version, UMDF $Umdf, IddCx $IddCx) ===" -ForegroundColor Cyan

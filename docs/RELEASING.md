@@ -166,7 +166,8 @@ Console answer.
 
 ## Windows driver package
 
-The Windows zip carries the virtual display driver next to `PaneCast.exe`. The driver is built by
+The driver is NOT in the main Windows zip. It ships as a separate, clearly warned package,
+`dist/PaneCast-X.Y.Z-Windows-VirtualDisplay-TestSigned.zip`. The driver is built by
 `scripts/build-driver.ps1`; run it before `scripts/release-windows.ps1`.
 
 - **Inputs:** the MSVC Build Tools and the WDK and SDK NuGet packages
@@ -175,21 +176,36 @@ The Windows zip carries the virtual display driver next to `PaneCast.exe`. The d
   No installed WDK and no administrator rights are needed.
 - **Output:** `%USERPROFILE%\panecast-build\driver\package` with `PaneCastDisplay.dll`, `.inf`, `.cat`
   and `PaneCastTestSigning.cer`. The script stamps `VERSION` into the INF, signs the DLL and the
-  catalog with a self-made test certificate (current user's store) and runs `Inf2Cat`.
-- **Packaging:** `release-windows.ps1` copies that folder to `driver/` in the zip and adds
-  `winCore.exe` and `install-display.ps1`. If the driver package is missing it warns and ships the zip
-  without the driver (the app then uses the monitor picker).
-- **Signing status:** the test signature only loads with Windows test signing on
-  (`bcdedit /set testsigning on`, Secure Boot off). A production signature needs an EV certificate and
-  Microsoft attestation signing; until then say so in the release notes and do not call the install
-  clean.
+  catalog with a self-made test certificate (current user's store) and runs `Inf2Cat`. The DLL is
+  linked with `/PDBALTPATH:PaneCastDisplay.pdb`, so it carries no absolute path of the build PC.
+- **Package contents:** `driver/` (the four files above), `winCore.exe`, `install-display.ps1`,
+  `install-display.cmd` and `README.txt` (Turkish and English; says exactly what installing does).
+  The last two come from `scripts/windows-driver-package/`. If the driver output is missing,
+  `release-windows.ps1` warns and builds only the main zip.
+- **Release-time privacy scan:** after zipping, `release-windows.ps1` opens both zips and searches every
+  file and file name for the builder's `$env:USERNAME`, `$env:USERPROFILE` and `$env:COMPUTERNAME`
+  (ASCII, UTF-8, ANSI and UTF-16LE, case-insensitive). On a hit it prints file and kind (not the value),
+  deletes both zips and fails. It also warns about any other `X:\Users\<name>\` pattern; check those by hand.
+- **Signing status and what to tell users:** the test signature only loads with Windows test signing on
+  (`bcdedit /set testsigning on`, Secure Boot off), and the driver needs Windows 11 (UMDF 2.33;
+  `install-display.ps1` refuses older builds). Installing adds a self-signed certificate (Code Signing
+  usage only) to the machine's Trusted Root and Trusted Publishers stores. The release notes must say
+  all of that, give the exact command `powershell -ExecutionPolicy Bypass -File .\install-display.ps1`
+  (or `Unblock-File` first), and the uninstall steps: `... -Uninstall` (removes the device, the driver
+  package via `pnputil /delete-driver`, both certificates and `%ProgramData%\PaneCast`), then
+  `bcdedit /set testsigning off` and a restart. Do not call the install clean. A production signature
+  needs an EV certificate and Microsoft attestation signing.
 
 ## Windows artifact
 
-First shipped in 0.2.15. `scripts/release-windows.ps1` builds `dist/PaneCast-X.Y.Z-Windows.zip` with
-`PaneCast.exe`, `winCore.exe`, `driver/` and `install-display.ps1`. The `.exe` files are unsigned and the
-driver is test-signed, so say in the release notes that SmartScreen and antivirus may warn and that the
-display driver needs test signing; do not call the install clean. Add the zip to `dist/SHA256SUMS.txt`.
+First shipped in 0.2.15. `scripts/release-windows.ps1` builds two zips and adds both to
+`dist/SHA256SUMS.txt`:
+
+- `dist/PaneCast-X.Y.Z-Windows.zip`: `PaneCast.exe` only, no driver (TV screen mode uses the monitor picker).
+- `dist/PaneCast-X.Y.Z-Windows-VirtualDisplay-TestSigned.zip`: the optional driver package above.
+
+The `.exe` files are unsigned (SmartScreen and antivirus may warn); say so in the release notes. Both
+zips must pass the privacy scan above before anything is uploaded.
 
 ## Not covered
 

@@ -177,8 +177,9 @@ iletisi eksik olan Console yanıtını adıyla bildirir.
 
 ## Windows sürücü paketi
 
-Windows zip'i sanal ekran sürücüsünü `PaneCast.exe`'nin yanında taşır. Sürücü
-`scripts/build-driver.ps1` ile derlenir; `scripts/release-windows.ps1`'den önce koş.
+Sürücü ana Windows zip'inde DEĞİL. Ayrı ve açıkça uyarılı bir paket olarak çıkar:
+`dist/PaneCast-X.Y.Z-Windows-VirtualDisplay-TestSigned.zip`. Sürücü `scripts/build-driver.ps1` ile
+derlenir; `scripts/release-windows.ps1`'den önce koş.
 
 - **Girdiler:** MSVC Build Tools ile WDK ve SDK NuGet paketleri (`Microsoft.Windows.WDK.x64`,
   `Microsoft.Windows.SDK.CPP`, `Microsoft.Windows.SDK.CPP.x64`, sürüm 10.0.28000.x),
@@ -186,21 +187,37 @@ Windows zip'i sanal ekran sürücüsünü `PaneCast.exe`'nin yanında taşır. S
   yönetici hakkı gerekmez.
 - **Çıktı:** `%USERPROFILE%\panecast-build\driver\package` içinde `PaneCastDisplay.dll`, `.inf`, `.cat`
   ve `PaneCastTestSigning.cer`. Betik `VERSION`'ı INF'e işler, DLL'i ve kataloğu kendi ürettiği test
-  sertifikasıyla (geçerli kullanıcının deposunda) imzalar ve `Inf2Cat` koşar.
-- **Paketleme:** `release-windows.ps1` bu klasörü zip'te `driver/` altına koyar, `winCore.exe` ve
-  `install-display.ps1` ekler. Sürücü paketi yoksa uyarı verir ve zip'i sürücüsüz üretir (uygulama
-  o zaman monitör seçiciyi kullanır).
-- **İmza durumu:** test imzası yalnız Windows test imzalama açıkken (`bcdedit /set testsigning on`,
-  Secure Boot kapalı) yüklenir. Üretim imzası EV sertifikası ve Microsoft onaylı imzalama ister; o
-  zamana dek sürüm notunda bunu yaz, kurulumu temiz diye gösterme.
+  sertifikasıyla (geçerli kullanıcının deposunda) imzalar ve `Inf2Cat` koşar. DLL
+  `/PDBALTPATH:PaneCastDisplay.pdb` ile bağlanır; derleme bilgisayarının mutlak yolunu taşımaz.
+- **Paket içeriği:** `driver/` (yukarıdaki dört dosya), `winCore.exe`, `install-display.ps1`,
+  `install-display.cmd` ve `README.txt` (Türkçe ve İngilizce; kurulumun tam olarak ne yaptığını yazar).
+  Son ikisi `scripts/windows-driver-package/` içinden gelir. Sürücü çıktısı yoksa
+  `release-windows.ps1` uyarır ve yalnız ana zip'i üretir.
+- **Yayın anı gizlilik taraması:** `release-windows.ps1` zip'ledikten sonra iki zip'i açıp her dosyada ve
+  dosya adında derleyenin `$env:USERNAME`, `$env:USERPROFILE` ve `$env:COMPUTERNAME` değerlerini arar
+  (ASCII, UTF-8, ANSI ve UTF-16LE, büyük/küçük harf duyarsız). İz bulursa dosyayı ve türü yazar (değeri
+  değil), iki zip'i siler ve hata verir. Başka bir `X:\Users\<ad>\` kalıbı için de uyarır; onları elle bak.
+- **İmza durumu ve kullanıcıya söylenecekler:** test imzası yalnız Windows test imzalama açıkken
+  (`bcdedit /set testsigning on`, Secure Boot kapalı) yüklenir ve sürücü Windows 11 ister (UMDF 2.33;
+  `install-display.ps1` eski derlemelerde reddeder). Kurulum, makinenin Güvenilen Kök ve Güvenilen
+  Yayımcılar depolarına kendinden imzalı bir sertifika (yalnız Kod İmzalama kullanımı) ekler. Sürüm
+  notu bunların hepsini söylemeli, tam komutu vermeli
+  (`powershell -ExecutionPolicy Bypass -File .\install-display.ps1`, ya da önce `Unblock-File`) ve
+  kaldırma adımlarını yazmalı: `... -Uninstall` (aygıtı, `pnputil /delete-driver` ile sürücü paketini,
+  iki sertifikayı ve `%ProgramData%\PaneCast` klasörünü kaldırır), sonra `bcdedit /set testsigning off`
+  ve yeniden başlatma. Kurulumu temiz diye gösterme. Üretim imzası EV sertifikası ve Microsoft onaylı
+  imzalama ister.
 
 ## Windows artefaktı
 
-İlk kez 0.2.15 ile yayımlanıyor. `scripts/release-windows.ps1`, içinde `PaneCast.exe`, `winCore.exe`,
-`driver/` ve `install-display.ps1` bulunan `dist/PaneCast-X.Y.Z-Windows.zip` dosyasını üretir. `.exe`
-dosyaları imzasızdır, sürücü test imzalıdır; sürüm notunda SmartScreen ve antivirüsün uyarabileceğini ve
-ekran sürücüsünün test imzalama istediğini yaz, kurulumu temiz diye gösterme. Zip'i `dist/SHA256SUMS.txt`
-listesine ekle.
+İlk kez 0.2.15 ile yayımlanıyor. `scripts/release-windows.ps1` iki zip üretir ve ikisini de
+`dist/SHA256SUMS.txt` listesine ekler:
+
+- `dist/PaneCast-X.Y.Z-Windows.zip`: yalnız `PaneCast.exe`, sürücü yok (TV ekranı modu monitör seçiciyi kullanır).
+- `dist/PaneCast-X.Y.Z-Windows-VirtualDisplay-TestSigned.zip`: yukarıdaki isteğe bağlı sürücü paketi.
+
+`.exe` dosyaları imzasızdır (SmartScreen ve antivirüs uyarabilir); sürüm notunda bunu söyle. Bir şey
+yüklenmeden önce iki zip de yukarıdaki gizlilik taramasından geçmeli.
 
 ## Kapsanmayanlar
 
