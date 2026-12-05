@@ -1,16 +1,14 @@
 // PaneCast — Windows yayıncısı: YALNIZ yayındaki pencerenin sürecinin sesi.
 //
-// ADR-007: ses uygulama bazlıdır, sistem karışımı değildir. Windows'ta bunun resmî yolu,
-// hedef sürecin WASAPI oturum GUID'iyle açılan oturum-loopback'idir:
-// `IAudioClient::Initialize(SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, …, mixFormat, &oturum)`
-// (SDK 10.0.26100: bayrak um\AudioSessionTypes.h:133, oturum sayacı um\audiopolicy.h:1159).
-//
-// Pencere sahibi ile ses üreten süreç aynı olmayabilir (Chrome: pencere ana süreçte,
-// ses render sürecinde). Bu yüzden süreç AĞACI izlenir, bulunan her oturum ayrı yakalanır
-// ve karıştırılır — Mac tarafının "süreç kümesi" davranışının karşılığı.
+// ADR-007: ses uygulama bazlıdır, sistem karışımı değildir. Windows'ta bunun yolu process
+// loopback'tir (`ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK)`,
+// INCLUDE_TARGET_PROCESS_TREE): pencere sahibi ile ses üreten süreç aynı olmayabilir
+// (Chrome: pencere ana süreçte, ses render sürecinde), süreç ağacının tamamı yakalanır —
+// Mac tarafının "süreç kümesi" davranışının karşılığı. Oturum GUID'iyle açılan LOOPBACK
+// bunu yapmaz: uç noktanın bütün karışımını yakalar.
 //
 // Çıkış: 48 kHz / 2 kanal / 16-bit, interleaved, ağ sıralı değil (dönüşümü RtpAudioSender
-// yapar). Cihaz karışım formatı 48 kHz değilse doğrusal yeniden örnekleme uygulanır.
+// yapar). Motor yakalamayı doğrudan 48 kHz stereo float verir.
 #pragma once
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -49,24 +47,25 @@ public:
         DWORD pid = 0;
         bool systemSounds = false;
         bool muted = false;
+        float volume = 1.f;
     };
     static std::vector<SessionInfo> ProbeSessions(std::string* err);
 
-    /// rootPid ağacı için yakalamayı açar. Cihaz/oturum bulunamazsa false + neden.
-    /// `muteLocal`: yakalanan oturumları bu bilgisayarda susturur (Mac'in `muteLocally`
-    /// karşılığı). AÇIK geçilir: ölçülen sonuç susturmanın loopback verisini de kestiği
-    /// yöndeyse yayın yolu kapalı kalmak zorundadır (aşağıdaki RestoreMute'a bak).
+    /// rootPid ağacı için yakalamayı açar (iş parçacığında; hata `snapshot().lastError`).
+    /// `muteLocal`: ses yalnız TV'de (Mac'in `muteLocally` karşılığı). Windows oturumu
+    /// susturunca yakalama da susar; bu yüzden oturum düzeyi -100 dB'e kısılır ve yakalama
+    /// aynı oranda geri büyütülür (AppAudioTap.cpp kDuck). Yayın bitince düzey geri gelir.
     bool Start(DWORD rootPid, PcmFn onPcm, LogFn log, std::string* err, bool muteLocal);
 
-    /// Bir önceki koşumun bıraktığı susturmayı geri alır (kullanıcının kendi durumuna döner).
-    /// Yakalayan süreç çöker/kapatılırsa oturum susturulmuş kalır; bu onu temizler.
-    static int RestoreMute(DWORD rootPid, std::string* err);
+    /// Çöken/öldürülen bir koşumun kısık bıraktığı oturum düzeylerini geri kurar; eski
+    /// sürümlerin hedef ağaçta bıraktığı susturmayı da kaldırır. rootPid 0 → bütün oturumlar.
+    static int RestoreLocal(DWORD rootPid, std::string* err);
     void Stop();
 
     struct Snapshot {
         bool running = false;
         int sessions = 0;            // şu anda yakalanan oturum sayısı
-        int mutedSessions = 0;       // yayın sırasında bu bilgisayarda susturulan oturum
+        int mutedSessions = 0;       // yayın sırasında bu bilgisayarda kısılan oturum
         int treePids = 0;            // süreç ağacındaki pid sayısı
         long long blocks = 0;        // üretilen 240-örneklik blok sayısı
         long long silentBlocks = 0;  // oturum var ama ses yok (eşik tanısı)
@@ -75,6 +74,8 @@ public:
         long long discontinuities = 0;
         /// Kuyruk taşması yüzünden atılan çerçeve sayısı (aynı tık sınıfı).
         long long droppedFrames = 0;
+        /// Kısılmamış ses karıştığı için TV'ye sessiz gönderilen yakalama paketi sayısı.
+        long long guardDrops = 0;
         double peak = 0.0;           // son bloğun mutlak tepe değeri 0..1
         std::string lastError;
     };

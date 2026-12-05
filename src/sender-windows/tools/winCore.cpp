@@ -436,8 +436,8 @@ int main(int argc, char** argv) {
                 QueryFullProcessImageNameA(h, 0, name, &n);
                 CloseHandle(h);
             }
-            printf("OTURUM pid=%u sistem=%d susturuldu=%d ad=%s\n", p.pid,
-                   p.systemSounds ? 1 : 0, p.muted ? 1 : 0,
+            printf("OTURUM pid=%u sistem=%d susturuldu=%d duzey=%.6g ad=%s\n", p.pid,
+                   p.systemSounds ? 1 : 0, p.muted ? 1 : 0, p.volume,
                    strrchr(name, '\\') ? strrchr(name, '\\') + 1 : name);
         }
         return 0;
@@ -462,11 +462,11 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (cmd == "unmute") {
-        // Testte bırakılmış olabilecek susturmayı geri aç.
+        // Testte ya da çöken koşumda bırakılmış kısma/susturmayı geri aç.
         std::string e;
-        const int n = AppAudioTap::RestoreMute(argc > 2 ? static_cast<DWORD>(atol(argv[2])) : 0,
-                                               &e);
-        printf("SUSTURMA GERI ACILDI=%d%s\n", n, e.empty() ? "" : (" hata=" + e).c_str());
+        const int n = AppAudioTap::RestoreLocal(argc > 2 ? static_cast<DWORD>(atol(argv[2])) : 0,
+                                                &e);
+        printf("YEREL SES GERI ACILDI=%d%s\n", n, e.empty() ? "" : (" hata=" + e).c_str());
         return n < 0 ? 1 : 0;
     }
     if (cmd == "audiodump") {
