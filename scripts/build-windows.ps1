@@ -44,7 +44,8 @@ $Sources = @(
     "src\Pairing.cpp",
     "src\Presence.cpp",
     "src\Rtp.cpp",
-    "src\SenderServer.cpp"
+    "src\SenderServer.cpp",
+    "src\VirtualDisplay.cpp"
 )
 
 # RC derleme
@@ -67,7 +68,8 @@ $Libs = @(
     "d3d11.lib", "dxgi.lib", "mfplat.lib", "mf.lib", "mfuuid.lib", "mfreadwrite.lib",
     "ole32.lib", "oleaut32.lib", "user32.lib", "gdi32.lib", "windowscodecs.lib",
     "ksuser.lib", "dwmapi.lib", "windowsapp.lib", "runtimeobject.lib",
-    "dnsapi.lib", "mmdevapi.lib", "winmm.lib", "d2d1.lib", "dwrite.lib", "shell32.lib"
+    "dnsapi.lib", "mmdevapi.lib", "winmm.lib", "d2d1.lib", "dwrite.lib", "shell32.lib",
+    "setupapi.lib", "cfgmgr32.lib", "newdev.lib"
 )
 
 # CL Argumanlari
