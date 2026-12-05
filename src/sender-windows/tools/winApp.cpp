@@ -34,11 +34,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <future>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -190,6 +195,12 @@ struct Telemetry {
 
 struct UiState {
     std::vector<TvReply> tvs;
+    /// Bu turda yoklamaya yanıt veren adresler (Mac `DiscoveredTV.online`): elle eklenmiş ve
+    /// hiç yanıt vermemiş satır "açık" yazmasın.
+    std::set<std::string> onlineHosts;
+    /// Bu bilgisayarda anahtarı olan adresler (KeyStore'un kopyası): satır boyaması, keşif çipi ve
+    /// özet aynı kaynaktan okur (Mac `KeyStore.isPaired`).
+    std::set<std::string> pairedHosts;
     std::vector<WinItem> wins;
     std::vector<EventRow> events;
     std::string manualIp;
@@ -217,6 +228,9 @@ struct UiState {
     /// yok" — sebep olaylar sayfasındaydı, ana ekran suskun kalıyordu).
     std::string banner;
     unsigned long long bannerUntil = 0;
+    /// Başlat'ın son hatası (Mac fail(): başlık + ayrıntı): ipucu satırında ve özet kartında, bir
+    /// sonraki Başlat'a ya da yeni bir eşleşmeye dek kalır. Worker `hint`i her turda yazar, bu yazmaz.
+    std::string failTitle, failDetail;
     Telemetry tel;
 };
 
@@ -236,10 +250,23 @@ std::thread g_fwdReader;
 std::atomic<bool> g_fwdRun { false };
 /// Başlat'ın el sıkışması bu iş parçacığında koşar: arayüz TV'nin yanıtını beklerken donmasın.
 std::thread g_castThread;
+/// Ayrık ağ işleri (Unut'un TV tarafı silmesi, elle eklenen TV yoklaması): çıkış bunları keser ve
+/// bekler, böylece iş parçacığı kapanıştan sonra globallere dokunmaz.
+struct NetJob {
+    std::thread th;
+    std::shared_ptr<ControlClient> cli;
+    std::shared_ptr<std::atomic<bool>> done;
+};
+std::mutex g_netJobMu;
+std::vector<NetJob> g_netJobs;
 /// Yayın kurulurken (Başlat el sıkışması ya da TV'nin `resume`u) true; g_mu altında.
 /// İkinci bir başlatma bu sürede reddedilir, Durdur ise g_castAbort ile kurulumu iptal eder.
 bool g_starting = false;
 bool g_castAbort = false;
+/// Kurulmakta/sürmekte olan yayının TV adresi ve kurulum sayacı (g_mu altında): Unut hangi TV'nin
+/// kurulumunun bitmesini bekleyeceğini buradan bilir (seçili satır kurulum sürerken değişebilir).
+std::string g_castHost;
+unsigned g_startGen = 0;
 /// Kurulmakta olan ileri yön bağlantısı (g_mu altında): Durdur bekleyen okumayı uyandırır.
 std::shared_ptr<ControlClient> g_pendingCli;
 /// TV'nin başlattığı yayının oturumu (g_mu altında): Durdur `stopped`'ı buraya yazar.
@@ -292,9 +319,19 @@ int g_focus = 0;                  // 0 yok, 1 arama, 2 elle adres (H_* türü sa
 bool g_pinOpen = false;
 std::string g_pinText;
 std::mutex g_pairMu;
-std::unique_ptr<ControlClient> g_pairCli;
+std::shared_ptr<ControlClient> g_pairCli;
 std::string g_pairHost, g_pairName;
+/// Host başına "Unut" sayacı (g_pairMu altında): bir eşleşme işi başlarken sayacı okur, anahtarı
+/// yazdıktan sonra değişmişse Unut araya girmiştir (30 sn bekleme dolup "iki uçta silindi" denmiştir)
+/// ve eşleşme geri alınır. `g_pairGen`: PIN diyaloğu açıkken PairStart'ın okuduğu sayaç.
+std::map<std::string, unsigned> g_forgetGen;
+unsigned g_pairGen = 0;
 std::atomic<bool> g_pairBusy { false };
+/// Başlat'ın el sıkışması PIN beklerken diyalog cevabı kanala değil buraya düşer (Mac run():
+/// askPin → submitPin → beginStream). Boş cevap vazgeçmedir.
+bool g_castPinWait = false, g_castPinAnswered = false;
+std::optional<std::string> g_castPin;
+std::condition_variable g_castPinCv;
 /// Elle eklenen hedefler (Mac `addManualDevice`): yoklama listesi her turda yeniden
 /// kurulduğu için ayrı tutulur ve listeye birleştirilir.
 std::vector<TvReply> g_manual;
@@ -459,6 +496,118 @@ void Toast(const std::string& text) {
         g.bannerUntil = GetTickCount64() + 12000;
     }
     AddEvent(text, 2);
+}
+
+/// Başlat/Unut hatası (Mac fail()): ana ekranda görünür kalır ve olaylara düşer. g_mu TUTULURKEN
+/// çağrılmaz.
+void ShowFailure(const std::string& title, const std::string& detail) {
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g.failTitle = title;
+        g.failDetail = detail;
+    }
+    AddEvent(title + ": " + detail, 2);
+}
+
+void ClearFailure() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    g.failTitle.clear();
+    g.failDetail.clear();
+}
+
+unsigned ForgetGen(const std::string& host) {
+    std::lock_guard<std::mutex> lk(g_pairMu);
+    const auto it = g_forgetGen.find(host);
+    return it == g_forgetGen.end() ? 0 : it->second;
+}
+
+void BumpForgetGen(const std::string& host) {
+    std::lock_guard<std::mutex> lk(g_pairMu);
+    ++g_forgetGen[host];
+}
+
+/// Eşleşmiş adreslerin arayüz kopyası (`g.pairedHosts`): boyama dosya/DPAPI okumaz. İşçi her turda
+/// ve anahtarı değiştiren her yol sonrasında tazeler; iki tazeleme sıra karışmasın diye okuma ile
+/// atama birlikte bu kilitte yapılır. g_mu TUTULURKEN çağrılmaz.
+void RefreshPairedHosts() {
+    static std::mutex once;
+    std::lock_guard<std::mutex> lk(once);
+    const std::vector<std::string> hosts = KeyStore::PairedHosts();
+    std::lock_guard<std::mutex> lk2(g_mu);
+    g.pairedHosts = std::set<std::string>(hosts.begin(), hosts.end());
+}
+
+/// Yeni eşleşmenin anahtarını ve TV adını yazar; anahtar yazılamadıysa false.
+bool StoreKeyAndName(const std::string& host, const Bytes& key, const std::string& name) {
+    const bool ok = KeyStore::StoreKey(host, key);
+    if (ok) {
+        KeyStore::StoreName(name, host);
+        ClearFailure();   // bayat anahtar/PIN hatasının sebebi giderildi
+    }
+    RefreshPairedHosts();
+    return ok;
+}
+
+/// Yerel eşleşmeyi siler; silinen anahtarı `keyOut`a koyar (yoksa boş). Okuma ile silme KeyStore'un
+/// kilidi altında birlikte yapılır, dönen anahtar silinen son anahtardır. Silinemediyse hatayı
+/// gösterir ve false döner: çağıran TV'ye `unpair` göndermez ve "silindi" demez.
+bool TakeKeyAndForget(const std::string& host, Bytes& keyOut) {
+    const bool removed = KeyStore::Remove(host, &keyOut);
+    RefreshPairedHosts();
+    if (!removed) {
+        bool en = false;
+        { std::lock_guard<std::mutex> lk(g_mu); en = g.en; }
+        ShowFailure(S(T(TextKey::statusPairFailed, en)), "yerel eşleşme kaydı silinemedi: " + host);
+    }
+    return removed;
+}
+
+/// Eşleşme anahtarı bu bilgisayarda yok ama TV tanıyor: Mac `authenticate` hatası, PairStart ve
+/// Başlat aynı metni verir.
+const char* NoKeyReason() {
+    return "TV eşleşmiş ama bu bilgisayarda anahtarı yok — TV'de BACK ile eşleşmeyi silip yeniden "
+           "eşleştirin";
+}
+
+/// Yeni eşleşmenin anahtarı yazılamadı: TV tek taraflı eşleşmiş kalmasın diye aynı (doğrulanmış)
+/// kanaldan `unpair` gönderilir (Mac submitPin).
+/// TV'nin yanıtı alındıysa true.
+bool UndoPairingOnTv(ControlClient& cli) {
+    return cli.sendLine("{\"t\":\"unpair\"}") && cli.readLine(3000);
+}
+
+/// Doğrulanmış kanaldan gelen yeni anahtarı nesil kontrolü olmadan yazar; yazılamazsa eşleşmeyi TV'de
+/// geri alır ve `why`ye nedeni yazar. Başlat yolu bunu kullanır: Unut o yolda soketi keser ve
+/// anahtarı kendisi siler, kesik sokette `unpair` göndermek TV'de tek taraflı eşleşme bırakırdı.
+bool StoreKeyOrUndo(ControlClient& cli, const std::string& host, const Bytes& key,
+                    const std::string& name, std::string& why) {
+    if (StoreKeyAndName(host, key, name)) return true;
+    UndoPairingOnTv(cli);
+    why = "anahtar DPAPI deposuna yazılamadı; eşleşme geri alındı";
+    return false;
+}
+
+/// PairSubmit yolu: anahtarı yazar. İki durumda eşleşmeyi iki uçtan geri alır ve
+/// `why`ye nedeni yazar: anahtar yazılamadı, ya da Unut `gen`den sonra araya girdi (30 sn bekleme
+/// dolmuş, "iki uçta silindi" denmişti; anahtar şimdi geri gelmesin).
+bool StoreKeyUnlessForgotten(ControlClient& cli, const std::string& host, const Bytes& key,
+                             const std::string& name, unsigned gen, std::string& why) {
+    if (!StoreKeyOrUndo(cli, host, key, name, why)) return false;
+    if (ForgetGen(host) != gen) {
+        if (!UndoPairingOnTv(cli)) {
+            // TV geri almayı onaylamadı: yerel anahtarı silmek TV'yi tek taraflı eşleşmiş bırakırdı.
+            why = "Unut ile iptal edildi ama TV eşleşmeyi geri almadı; yerel anahtar korundu";
+            bool en = false;
+            { std::lock_guard<std::mutex> lk(g_mu); en = g.en; }
+            ShowFailure(S(T(TextKey::statusPairFailed, en)), why);
+            return false;
+        }
+        Bytes unused;
+        TakeKeyAndForget(host, unused);
+        why = "Unut ile iptal edildi; eşleşme geri alındı";
+        return false;
+    }
+    return true;
 }
 
 // ---------- çizim ----------
@@ -846,7 +995,17 @@ void PaintTvList(const Layout& L, float dy, const UiState& snap) {
             SetBrush(P().sel);
             FillRR(row, 6.f);
         }
-        const bool paired = snap.tvs[i].paired || KeyStore::IsPaired(snap.tvs[i].host);
+        // ✓ yalnız bu bilgisayardaki anahtara bakar (Mac DeviceCell.fill); TV'nin "eşleşmiş"
+        // demesi ayrı bir durumdur (cellTvThinksPaired) ve anahtar yoksa turuncu çizilir.
+        const bool paired = snap.pairedHosts.count(snap.tvs[i].host) != 0;
+        const bool tvThinksPaired = !paired && snap.tvs[i].paired;
+        const bool online = snap.onlineHosts.count(snap.tvs[i].host) != 0;
+        // Aynı adlı başka bir adres canlıysa bu satır eski adrestir (Mac liveTwin).
+        bool liveTwin = false;
+        for (const TvReply& o : snap.tvs)
+            if (o.host != snap.tvs[i].host && o.name == snap.tvs[i].name &&
+                snap.onlineHosts.count(o.host) != 0)
+                liveTwin = true;
         std::wstring primary = (paired ? L"✓ " : L"○ ") + W(snap.tvs[i].name);
         Line(primary, {row.left + 10, row.top + 4, row.right - 8, row.top + 21}, fMed, P().text);
         std::wstring second;
@@ -855,17 +1014,23 @@ void PaintTvList(const Layout& L, float dy, const UiState& snap) {
         } else if (snap.tvs[i].host.empty()) {
             second = TT(TextKey::cellAddressUnresolved);
         } else if (paired) {
-            std::string state = Fmt(TextKey::cellOnline, g_themeEn(), {snap.tvs[i].host});
+            // Kaynak etiketi Mac'te tv.source.label; Windows'ta TV'ler hep UDP yoklamasından gelir.
+            const std::string state = online ? Fmt(TextKey::cellOnline, g_themeEn(), {"yoklama"})
+                                      : liveTwin ? S(T(TextKey::cellStaleAddress, g_themeEn()))
+                                                 : S(T(TextKey::cellAppClosed, g_themeEn()));
             second = W(Fmt(TextKey::cellPairedLine, g_themeEn(), {snap.tvs[i].host, std::to_string(snap.tvs[i].controlPort), state}));
-        } else if (snap.tvs[i].paired && !KeyStore::IsPaired(snap.tvs[i].host)) {
+        } else if (tvThinksPaired) {
             second = W(Fmt(TextKey::cellTvThinksPaired, g_themeEn(), {snap.tvs[i].host, std::to_string(snap.tvs[i].controlPort)}));
         } else {
-            std::string state = Fmt(TextKey::cellOnlinePairHint, g_themeEn(), {"yoklama"});
+            // Kaynak etiketi yalnız TV yoklamaya yanıt verirken yazılır (Mac DeviceCell.fill).
+            std::string state = online ? Fmt(TextKey::cellOnlinePairHint, g_themeEn(), {"yoklama"})
+                                       : S(T(TextKey::cellOffline, g_themeEn()));
             second = W(Fmt(TextKey::cellUnpairedLine, g_themeEn(), {snap.tvs[i].host, std::to_string(snap.tvs[i].controlPort), state}));
         }
-        (void)TT(TextKey::cellStaleAddress); (void)TT(TextKey::cellAppClosed); (void)TT(TextKey::cellOffline);
-        Line(second, {row.left + 10, row.top + 22, row.right - 8, row.bottom}, fSmall,
-             paired ? P().ok : P().bad);
+        const D2D1_COLOR_F tone = paired ? (online ? P().ok : liveTwin ? P().warn : P().dim)
+                                  : tvThinksPaired ? P().warn
+                                  : online ? P().bad : P().dim;
+        Line(second, {row.left + 10, row.top + 22, row.right - 8, row.bottom}, fSmall, tone);
         g_hits.push_back({row, H_TVROW, static_cast<int>(i), nullptr, snap.tvs[i].host});
     }
 }
@@ -928,11 +1093,13 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool st
     {
         const float hy = bandY + kBand1H + 8.f + kBand2H + 12.f;
         std::wstring hintShown;
-        if (!snap.hint.empty()) hintShown = W(snap.hint);
+        const bool failed = !snap.failTitle.empty() && !snap.casting;
+        if (failed) hintShown = W(snap.failDetail);
+        else if (!snap.hint.empty()) hintShown = W(snap.hint);
         else if (snap.tvs.empty()) hintShown = TT(TextKey::hintNoTv);
         else if (snap.selWin < 0 && !snap.tvDisplayMode) hintShown = TT(TextKey::hintPickWindow);
         else hintShown = TT(TextKey::uiStatusReady);
-        Line(hintShown, {L.inset, hy, wd - kPad, hy + kHintH}, fBody, P().dim);
+        Line(hintShown, {L.inset, hy, wd - kPad, hy + kHintH}, fBody, failed ? P().bad : P().dim);
         (void)TT(TextKey::hintTvNoAddress); (void)TT(TextKey::hintTvLooksOff); (void)TT(TextKey::hintTvOpenApp);
         (void)TT(TextKey::hintTvWantsWindow); (void)TT(TextKey::hintForgetNoTarget); (void)TT(TextKey::hintPermissionNeeded);
 
@@ -949,8 +1116,10 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool st
         std::wstring v3 = W(Fmt(TextKey::chipChannelLine, g_themeEn(),
                                 {kProfileNames[snap.profile],
                                  S(T(snap.casting ? TextKey::chipChannelOnAir : TextKey::chipChannelIdle, snap.en))}));
+        // Eşleşmiş sayısı satırdaki ✓ ile aynı kaynaktan (Mac `found.filter { isPaired }`): TV'nin
+        // "eşleşmiş" demesi ayrı bir durumdur ve sayıya girmez.
         int pairedCount = 0;
-        for (const auto& tv : snap.tvs) { if (tv.paired) ++pairedCount; }
+        for (const auto& tv : snap.tvs) { if (snap.pairedHosts.count(tv.host) != 0) ++pairedCount; }
         std::wstring v4 = W(Fmt(TextKey::chipDiscoveryCount, g_themeEn(),
                                 {std::to_string(snap.tvs.size()), std::to_string(pairedCount)}));
 
@@ -962,8 +1131,11 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool st
         Chip({cx, cy, cx + std::min(420.f, std::max(90.f, cw[0])), cy + kChipH}, k1, v1,
              (snap.selWin >= 0 || snap.tvDisplayMode) ? P().ok : P().warn);
         cx += cw[0] + 8;
+        // Hedef noktası satırla aynı çevrimiçi kaynağa bağlı (onlineHosts): kapalı TV yeşil kalmaz.
+        const bool targetUp = snap.selTv >= 0 && snap.selTv < static_cast<int>(snap.tvs.size()) &&
+                              (snap.casting || snap.onlineHosts.count(snap.tvs[snap.selTv].host) != 0);
         Chip({cx, cy, cx + std::min(420.f, std::max(90.f, cw[1])), cy + kChipH}, k2, v2,
-             snap.selTv >= 0 ? P().ok : P().warn);
+             targetUp ? P().ok : P().warn);
         cx += cw[1] + 8;
         Chip({cx, cy, cx + std::min(420.f, std::max(90.f, cw[2])), cy + kChipH}, k3, v3,
              snap.casting ? P().ok : P().led);
@@ -1087,17 +1259,20 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool st
         const float sy2 = ny + 74.f + 12.f;
         const D2D1_RECT_F sum {L.inset, sy2, wd - kPad - 232, sy2 + 40.f};
         Panel(sum, true);
+        const bool sumFailed = !snap.failTitle.empty() && !live;
         Led({sum.left + 10, sum.top + 14, sum.left + 26, sum.bottom - 14},
-            live ? P().ok : P().led);
+            live ? P().ok : sumFailed ? P().bad : P().led);
         std::wstring summary;
-        if (live) {
+        if (sumFailed) {
+            summary = W(snap.failTitle + ": " + snap.failDetail);
+        } else if (live) {
             char sFps[32], sBps[32]; snprintf(sFps, sizeof(sFps), "%.0f", t.fps); snprintf(sBps, sizeof(sBps), "%.1f", t.mbps);
             summary = W(Fmt(TextKey::sumStreamRunning, g_themeEn(), {snap.selTvHost, sFps, sBps}));
         } else if (snap.tvs.empty()) {
             summary = TT(TextKey::sumStartNoTv);
         } else if (snap.selWin < 0 && !snap.tvDisplayMode) {
             summary = TT(TextKey::sumStartNoWindow);
-        } else if (snap.selTv >= 0 && !KeyStore::IsPaired(snap.selTvHost)) {
+        } else if (snap.selTv >= 0 && snap.pairedHosts.count(snap.selTvHost) == 0) {
             summary = TT(TextKey::sumPermissionWaiting);
         } else {
             summary = TT(TextKey::summaryReady);
@@ -1435,9 +1610,30 @@ void WorkerBody() {
     const std::string id = KeyStore::DeviceId();
     auto last = std::chrono::steady_clock::now();
     PresenceBook book;
+    // Elle eklenenlerin doğrudan yoklaması da yayın yoklaması gibi 3 tur tolerans alır: tek kaçan
+    // UDP yanıtı satırı "kapalı"ya çevirip titretmesin.
+    PresenceBook manualBook;
     while (!g_quit.load()) {
+        // Elle eklenen adresler yayın yoklamasıyla AYNI anda sorulur: tur süresi eklenen TV sayısıyla
+        // uzamaz (art arda sorulurken her biri 0,4 sn ekliyordu).
+        std::vector<std::string> manualHosts;
+        { std::lock_guard<std::mutex> lk(g_mu); for (const TvReply& m : g_manual) manualHosts.push_back(m.host); }
+        std::vector<std::future<std::vector<TvReply>>> manualProbes;
+        for (const std::string& mh : manualHosts)
+            manualProbes.push_back(std::async(std::launch::async, [host, id, mh]() {
+                return QueryPresence(host, id, 0.4, mh);
+            }));
         std::vector<TvReply> tvs = book.Update(QueryPresence(host, id, 1.0),
                                                [](const std::string& n) { Log(n + "\n"); });
+        std::vector<TvReply> directReplies;
+        for (size_t i = 0; i < manualProbes.size(); ++i) {
+            auto r = manualProbes[i].get();
+            if (r.empty()) continue;
+            r[0].host = manualHosts[i];
+            directReplies.push_back(std::move(r[0]));
+        }
+        const std::vector<TvReply> manualSeen =
+            manualBook.Update(directReplies, [](const std::string& n) { Log(n + "\n"); });
         std::vector<WinItem> wins = ShareableWindows();
         std::string hint;
         Telemetry t {};
@@ -1517,13 +1713,41 @@ void WorkerBody() {
         }
         // Elle eklenen hedefler yoklama listesine birleştirilir: aksi hâlde bir sonraki
         // turda (1 sn) uçuyorlardı (ölçüldü: "Ekle" sonrası satır kayboluyordu).
+        std::set<std::string> online;
+        for (const TvReply& r : tvs) online.insert(r.host);
         std::vector<TvReply> manual;
         { std::lock_guard<std::mutex> lk(g_mu); manual = g_manual; }
-        for (const TvReply& m : manual) {
+        for (TvReply& m : manual) {
             bool dup = false;
-            for (const TvReply& t : tvs)
-                if (t.host == m.host) dup = true;
-            if (!dup) tvs.push_back(m);
+            for (const TvReply& r : tvs)
+                if (r.host == m.host) dup = true;
+            if (dup) continue;
+            // Yayın yolu elle eklenen adrese ulaşmayabilir: tek adrese yoklama yanıt verirse açık.
+            if (g_quit.load()) break;
+            const TvReply* direct = nullptr;
+            for (const TvReply& r : manualSeen)
+                if (r.host == m.host) direct = &r;
+            TvReply fresh;
+            if (!direct && std::find(manualHosts.begin(), manualHosts.end(), m.host) ==
+                               manualHosts.end()) {
+                // Bu turun başında listede yoktu (yoklama sürerken eklendi): ilk yoklamasını şimdi yap.
+                auto r = QueryPresence(host, id, 0.4, m.host);
+                if (!r.empty()) {
+                    fresh = r[0];
+                    fresh.host = m.host;
+                    direct = &fresh;
+                }
+            }
+            if (direct) {
+                if (!direct->name.empty()) m.name = direct->name;
+                m.controlPort = direct->controlPort;
+                m.mediaPort = direct->mediaPort;
+                m.paired = direct->paired;
+                online.insert(m.host);
+            } else {
+                m.paired = false;   // TV yanıt vermiyor: eski "eşleşmiş" bilgisi bayat kalmasın
+            }
+            tvs.push_back(m);
         }
         if (g_autoStopSecs > 0 && g_mirror.running()) {
             static auto castStart = std::chrono::steady_clock::now();
@@ -1542,6 +1766,7 @@ void WorkerBody() {
         // Kaynak penceresi kaybolunca yapılacak işler kilit DIŞINDA koşar: AddEvent ve StopCast
         // kendi içinde g_mu alır, kilit altında çağrılırsa "resource deadlock would occur" ile
         // süreç düşer (StopCast'teki ölçülmüş not).
+        RefreshPairedHosts();
         HWND twinSwitch = nullptr;
         std::string lostEvent;
         int lostLevel = 0;
@@ -1549,6 +1774,7 @@ void WorkerBody() {
         {
             std::lock_guard<std::mutex> lk(g_mu);
             g.tvs = std::move(tvs);
+            g.onlineHosts = std::move(online);
             g.wins = std::move(wins);
             // Satır seçimi liste SIRASINA bağlıysa, listeye yeni bir pencere girip sıra
             // kayınca kullanıcı Chrome'a tıklayıp başka bir uygulamayı yayınlar (ölçüldü).
@@ -1671,16 +1897,71 @@ MirrorSettings CastSettings(bool tvMode, HWND target, HMONITOR monitor, int prof
 
 void ForwardReader();
 
-/// Başlat'ın ağ tarafı (arka plan): hat → hello → kanıt → `start` → `started`. Medya,
-/// TV `started` diyene dek ağa çıkmaz; arada gelen idr_request vb. satırlar beklemeyi bozmaz.
-void CastHandshake(MirrorSettings m, TvReply tv, Bytes key, std::string winTitle, bool en) {
+bool CastAborted() {
+    if (g_quit.load()) return true;
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_castAbort;
+}
+
+/// Başlat'ın PIN beklemesinin sonucu: cevap geldi, kullanıcı Vazgeç dedi, Durdur/Unut/kapanış
+/// kurulumu iptal etti ya da TV'nin PIN süresi (`pin_ttl_ms`) doldu.
+enum class PinWait { Answered, Cancelled, Aborted, Expired };
+
+/// Başlat'ın el sıkışması TV PIN isteyince diyaloğu açar ve cevabı bekler. İptal edilmişse diyalog
+/// hiç açılmaz. TV, `pair_required`dan `ttlMs` sonra bağlantıyı kapatır: bekleme de o zaman biter,
+/// yoksa kapalı soketle diyalog ve `g_starting` sonsuza dek açık kalırdı.
+PinWait AwaitCastPin(const TvReply& tv, long long ttlMs, std::string& pinOut) {
+    if (CastAborted()) return PinWait::Aborted;
+    {
+        std::lock_guard<std::mutex> lk(g_pairMu);
+        g_pairHost = tv.host;
+        g_pairName = tv.name;
+        g_castPin.reset();
+        g_castPinAnswered = false;
+        g_castPinWait = true;
+    }
+    if (g_hwnd) PostMessageW(g_hwnd, kPairAskPin, 0, 0);
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(ttlMs);
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(g_pairMu);
+            if (g_castPinCv.wait_for(lk, std::chrono::milliseconds(200),
+                                     [] { return g_castPinAnswered; })) {
+                g_castPinWait = false;
+                if (!g_castPin) return PinWait::Cancelled;
+                pinOut = *g_castPin;
+                return PinWait::Answered;
+            }
+        }
+        const bool aborted = CastAborted();
+        if (aborted || GetTickCount64() >= deadline) {
+            {
+                std::lock_guard<std::mutex> lk(g_pairMu);
+                g_castPinWait = false;
+            }
+            if (g_hwnd) PostMessageW(g_hwnd, kPairDone, 0, 0);
+            return aborted ? PinWait::Aborted : PinWait::Expired;
+        }
+    }
+}
+
+/// Başlat'ın ağ tarafı (arka plan): hat → hello → kanıt (ya da PIN ile eşleşme) → `start` →
+/// `started`. Anahtar boşsa ya da eskimişse TV PIN ister; eşleşme aynı bağlantıda yapılıp
+/// yayına geçilir (Mac run()). Medya, TV `started` diyene dek ağa çıkmaz; arada gelen
+/// idr_request vb. satırlar beklemeyi bozmaz.
+void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) {
     std::shared_ptr<ControlClient> cli;
     // Başarısız/iptal yolunda bırakma g_starting düşmeden yapılır: aksi hâlde arada başlayan
     // yeni bir yayını (ör. TV'nin resume'u) bu iş parçacığının g_mirror.Stop'u keserdi.
-    auto finish = [&](const std::string& failure) {
+    // `quiet`: kullanıcı PIN diyaloğunda Vazgeç dedi; yayın hiç açılmadı, olay/bildirim yazılmaz
+    // (Mac run(): askPin nil → yalnız engine.stop + düğme tazeleme). Hata Mac fail() gibi ana ekranda
+    // görünür kalır: başlık `title` (Mac: ControlError → statusStartFailed, CaptureError →
+    // statusCaptureProblem), ayrıntı `failure`.
+    auto finish = [&](const std::string& failure, bool quiet = false,
+                      TextKey title = TextKey::statusStartFailed) {
         std::unique_lock<std::mutex> lk(g_mu);
         g_pendingCli.reset();
-        const bool aborted = g_castAbort;
+        const bool aborted = g_castAbort || g_quit.load();
         const bool ok = failure.empty() && !aborted;
         if (ok) {
             g.casting = true;
@@ -1691,6 +1972,8 @@ void CastHandshake(MirrorSettings m, TvReply tv, Bytes key, std::string winTitle
             g_fwdRun.store(true);
             g_fwdReader = std::thread(ForwardReader);
             g_starting = false;
+            g.failTitle.clear();
+            g.failDetail.clear();
             lk.unlock();
             Toast(Fmt(TextKey::evtStarted, en, {winTitle, tv.host,
                                                 std::to_string(g_mirror.profile().width),
@@ -1706,15 +1989,10 @@ void CastHandshake(MirrorSettings m, TvReply tv, Bytes key, std::string winTitle
             g_starting = false;
             lk.unlock();
             if (aborted) AddEvent(S(T(TextKey::evtStopped, en)), 1);
-            else Toast(failure);
+            else if (!quiet) ShowFailure(S(T(title, en)), failure);
         }
         if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
     };
-    std::string err;
-    if (!g_mirror.Start(g_dev, m, &err)) {
-        finish("yayın hattı açılamadı (" + winTitle + "): " + err);
-        return;
-    }
     cli = std::make_shared<ControlClient>();
     {
         std::lock_guard<std::mutex> lk(g_mu);
@@ -1737,23 +2015,79 @@ void CastHandshake(MirrorSettings m, TvReply tv, Bytes key, std::string winTitle
     std::string e2;
     const auto greet = cli->hello(HostName(), KeyStore::DeviceId(), &reply, &e2);
     if (greet == ControlClient::Greet::NeedPin) {
-        // Kayıtlı anahtar eskimiş: TV bu bilgisayarı tanımıyor. Mac gibi PIN sorulur.
-        finish(S(T(TextKey::dlgPinInfo, en)));
-        int idx = -1;
-        {
-            std::lock_guard<std::mutex> lk(g_mu);
-            for (size_t i = 0; i < g.tvs.size(); ++i)
-                if (g.tvs[i].host == tv.host) idx = static_cast<int>(i);
+        if (g_pairBusy.exchange(true)) {
+            finish(S(T(TextKey::statusPairFailed, en)));
+            return;
         }
-        if (idx >= 0) PairStart(idx);
-        return;
-    }
-    if (greet != ControlClient::Greet::Challenged) {
+        // TV `pair_required` ile birlikte süreyi bildirir (docs/protocol.md §3); yoksa 180 sn.
+        const long long ttlMs = std::max(5000LL, std::min(600000LL, reply.num("pin_ttl_ms", 180000)));
+        std::string pin;
+        const PinWait waited = AwaitCastPin(tv, ttlMs, pin);
+        std::optional<Bytes> fresh;
+        if (waited == PinWait::Answered) fresh = cli->pairWithPin(pin, &e2);
+        g_pairBusy.store(false);
+        if (waited == PinWait::Cancelled) {
+            finish("iptal", true);   // Vazgeç: yayın hiç açılmadı, olay yazılmaz
+            return;
+        }
+        if (waited == PinWait::Aborted) {
+            finish("iptal");
+            return;
+        }
+        if (waited == PinWait::Expired) {
+            finish(S(T(TextKey::statusPairFailed, en)) + " — PIN süresi doldu, TV bağlantıyı kapattı");
+            return;
+        }
+        if (!fresh) {
+            if (CastAborted()) {   // Durdur/Unut/kapanış soketi kesti: eşleşme hatası değil
+                finish("iptal");
+                return;
+            }
+            finish(S(T(TextKey::statusPairFailed, en)) + " — " + e2);
+            return;
+        }
+        // TV kaydı `pair_confirm`de yazdı: Durdur ile iptal edilmiş olsa da anahtar saklanır. Unut bu
+        // yolda soketi keser ve anahtarı kendisi siler, bu yüzden nesil kontrolü yok.
+        std::string why;
+        if (!StoreKeyOrUndo(*cli, tv.host, *fresh, tv.name, why)) {
+            const std::string msg = S(T(TextKey::statusPairFailed, en)) + " — " + why;
+            if (CastAborted()) AddEvent(msg, 1);   // finish iptalde yalnız "durduruldu" yazar
+            finish(msg);
+            return;
+        }
+        AddEvent(Fmt(TextKey::evtPairDone, en, {tv.name, tv.host}));
+        if (g_hwnd) PostMessageW(g_hwnd, kPairDone, 0, 0);
+    } else if (greet != ControlClient::Greet::Challenged) {
         finish("selamlama kabul edilmedi: " + e2);
         return;
+    } else {
+        // Anahtar el sıkışmanın bu noktasında okunur (Mac: kimlik doğrulama anında): hemen önce biten
+        // bir eşleşme yeni anahtarı yazmış olabilir.
+        Bytes key;
+        if (!KeyStore::KeyFor(tv.host, key)) {
+            // Mac authenticate ile aynı sebep (PairStart da bunu söyler).
+            finish(S(T(TextKey::statusPairFailed, en)) + " — " + NoKeyReason());
+            return;
+        }
+        if (!cli->authenticate(key, reply, &e2)) {
+            finish("kanıt doğrulanamadı: " + e2);
+            return;
+        }
     }
-    if (!cli->authenticate(key, reply, &e2)) {
-        finish("kanıt doğrulanamadı: " + e2);
+    // Yakalama, yerel ses susturma ve kodlayıcı kimlik doğrulama/PIN eşleşmesi BİTTİKTEN sonra
+    // açılır (Mac run(): connectAndHello → askPin → submitPin → beginStream); PIN beklerken
+    // ekran yakalanmaz, yerel ses kısılmaz.
+    if (CastAborted()) {   // Start() yakalamayı ve kodlayıcıyı açar: iptalde hiç başlatılmaz
+        finish("iptal");
+        return;
+    }
+    std::string err;
+    if (!g_mirror.Start(g_dev, m, &err)) {
+        finish("yayın hattı açılamadı (" + winTitle + "): " + err, false, TextKey::statusCaptureProblem);
+        return;
+    }
+    if (CastAborted()) {
+        finish("iptal");
         return;
     }
     JsonObject o;
@@ -1827,7 +2161,6 @@ void StartCast() {
     int profile = 0;
     TvReply tv {};
     bool haveTv = false;
-    int tvIdx = -1;
     bool tvMode = false;
     HMONITOR monitor = nullptr;
     bool en = false;
@@ -1849,7 +2182,6 @@ void StartCast() {
         }
         if (g.selTv >= 0 && g.selTv < static_cast<int>(g.tvs.size())) {
             tv = g.tvs[g.selTv];
-            tvIdx = g.selTv;
             haveTv = true;
         }
         tvMode = g.tvDisplayMode;
@@ -1866,18 +2198,15 @@ void StartCast() {
         Toast(S(T(TextKey::evtStartRefusedNoTv, en)));
         return;
     }
-    Bytes key;
-    if (!KeyStore::KeyFor(tv.host, key)) {
-        // Eşleşme yok: PIN diyaloğu açılır (TV `pair_required` derse); ağ işi arka planda.
-        Toast(Fmt(TextKey::cellOnlinePairHint, en, {"yoklama"}));
-        PairStart(tvIdx);
-        return;
-    }
     {
         std::lock_guard<std::mutex> lk(g_mu);
         if (g_starting || g.casting) return;
         g_starting = true;
         g_castAbort = false;
+        g_castHost = tv.host;
+        ++g_startGen;
+        g.failTitle.clear();
+        g.failDetail.clear();
     }
     if (!g_dev) g_dev = OpenVideoDevice([](const std::string& m) { AddEvent(m, 1); });
     if (!g_dev) {
@@ -1893,7 +2222,7 @@ void StartCast() {
     m.mediaHost = tv.host;
     m.mediaPort = static_cast<uint16_t>(tv.mediaPort);
     if (g_castThread.joinable()) g_castThread.join();   // önceki el sıkışma çoktan bitti
-    g_castThread = std::thread(CastHandshake, std::move(m), tv, std::move(key), winTitle, en);
+    g_castThread = std::thread(CastHandshake, std::move(m), tv, winTitle, en);
 }
 
 /// Yayını bitirir ve TV'ye bildirir: ileri yönde `stop`, TV başlattıysa onun bağlantısından
@@ -1963,7 +2292,11 @@ void OnTvResume(const std::shared_ptr<TvSession>& s) {
             }
             profile = g.profile;
             g_starting = true;
+            g.failTitle.clear();
+            g.failDetail.clear();
             g_castAbort = false;
+            g_castHost = s->host();
+            ++g_startGen;
         }
     }
     if (busy) {
@@ -2075,6 +2408,43 @@ void StopListener() {
     g.advertised = false;
 }
 
+/// Ağ işini izlenen iş parçacığında koşturur; biten işler bir sonraki çağrıda toplanır.
+/// `cli` verilirse çıkışta kesilebilir (bekleyen okuma uyanır). Çıkış başladıysa iş açılmaz.
+template <class F>
+void StartNetJob(std::shared_ptr<ControlClient> cli, F fn) {
+    std::lock_guard<std::mutex> lk(g_netJobMu);
+    if (g_quit.load()) return;
+    for (size_t i = 0; i < g_netJobs.size();) {
+        if (g_netJobs[i].done->load()) {
+            g_netJobs[i].th.join();
+            g_netJobs.erase(g_netJobs.begin() + static_cast<std::ptrdiff_t>(i));
+        } else {
+            ++i;
+        }
+    }
+    NetJob job;
+    job.cli = std::move(cli);
+    job.done = std::make_shared<std::atomic<bool>>(false);
+    job.th = std::thread([fn = std::move(fn), done = job.done]() mutable {
+        fn();
+        done->store(true);
+    });
+    g_netJobs.push_back(std::move(job));
+}
+
+/// Çıkışta ağ işlerini keser ve bekler (g_quit önceden kurulmuştur).
+void StopNetJobs() {
+    std::vector<NetJob> jobs;
+    {
+        std::lock_guard<std::mutex> lk(g_netJobMu);
+        jobs = std::move(g_netJobs);
+        g_netJobs.clear();
+    }
+    for (NetJob& j : jobs)
+        if (j.cli) j.cli->interrupt();
+    for (NetJob& j : jobs) j.th.join();
+}
+
 /// Kapanışın bırakma işi (kapanış iş parçacığında, ya da pencere başka yoldan yok edildiyse
 /// mesaj döngüsünden sonra): işçi durur, kurulum iptal edilir, yayın TV'ye bildirilerek biter.
 void ReleaseForExit() {
@@ -2082,6 +2452,7 @@ void ReleaseForExit() {
     if (g_worker.joinable()) g_worker.join();
     StopCast();                      // kurulum sürüyorsa iptal eder
     if (g_castThread.joinable()) g_castThread.join();
+    StopNetJobs();
     StopListener();                  // TV'nin resume'u sürüyorsa o da burada biter
     StopCast();                      // iptalden önce yayına geçmiş olan oturum
 }
@@ -2112,45 +2483,89 @@ void ForgetPairing() {
         (void)TT(TextKey::evtForgetNoTarget);
         return;
     }
-    bool wasCasting = false;
+    BumpForgetGen(host);   // sürmekte olan eşleşmeler anahtarı yazarken bunu görür ve geri alır
+    // Kurulum ya da PIN eşleşmesi sürüyorsa anahtar şimdi okunmaz: bu işler biterken yeni anahtarı
+    // yazar. Ağ işi onların bitmesini bekler, anahtarı ondan sonra alır; böylece okunan ve silinen,
+    // yazılan son anahtardır ve Unut'tan sonra biten bir eşleşme anahtarı geri getirmez.
+    bool wasCasting = false, waitStart = false, waitPair = false;
+    unsigned startGen = 0;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if ((g.casting || g_starting) && g.selTvHost == host) wasCasting = true;
+        if ((g.casting || g_starting) && g_castHost == host) {
+            wasCasting = true;
+            waitStart = g_starting;
+            startGen = g_startGen;
+        }
+        // Elle eklenen satırın "eşleşmiş" bilgisi TV'den gelmişti; unutulduktan sonra bayat kalmasın.
+        for (TvReply& m : g_manual)
+            if (m.host == host) m.paired = false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_pairMu);
+        waitPair = g_pairBusy.load() && g_pairHost == host;
     }
     if (wasCasting) {
         StopCast();
         AddEvent(Fmt(TextKey::evtForgetStoppedCast, g.en, {host}), 1);
     }
     Bytes key;
-    const bool haveKey = KeyStore::KeyFor(host, key);
-    KeyStore::Remove(host);
-    KeyStore::DropName(host);
+    bool haveKey = false;
+    if (!waitStart && !waitPair) {
+        if (!TakeKeyAndForget(host, key)) return;   // hata gösterildi; TV'ye unpair gitmez
+        haveKey = !key.empty();
+    }
     // `unpair` yalnız doğrulanmış oturumda kabul edilir (§3.3): TV, kaydı hangi anahtarın
-    // kanıtladığına bakarak siler. Ağ işi arayüzü bekletmesin diye kendi iş parçacığında koşar.
-    std::thread([host, key = std::move(key), haveKey]() {
-        bool en = false;
-        { std::lock_guard<std::mutex> lk(g_mu); en = g.en; }
+    // kanıtladığına bakarak siler. Ağ işi arayüzü bekletmesin diye kendi iş parçacığında koşar;
+    // çıkış işi keser ve bekler (StopNetJobs).
+    bool en = false;
+    { std::lock_guard<std::mutex> lk(g_mu); en = g.en; }
+    auto cli = std::make_shared<ControlClient>();
+    StartNetJob(cli, [host, key = std::move(key), haveKey, waitStart, waitPair, startGen, en, cli]() mutable {
+        if (waitStart || waitPair) {
+            // Çıkışta hiçbiri beklenmez: castThread kapanışta zaten join edilmiştir, TV'nin resume
+            // kurulumu (8 sn AnnounceStart) ve kesilen PIN eşleşmesi (`g_pairBusy` bırakılmaz)
+            // çıkışı tutmasın.
+            auto pending = [&] {
+                if (waitStart && !g_quit.load()) {
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    if (g_starting && g_startGen == startGen) return true;
+                }
+                if (waitPair && !g_quit.load()) {
+                    std::lock_guard<std::mutex> lk(g_pairMu);
+                    if (g_pairBusy.load() && g_pairHost == host) return true;
+                }
+                return false;
+            };
+            const ULONGLONG until = GetTickCount64() + 30000;
+            while (pending() && GetTickCount64() < until) Sleep(50);
+            const bool removed = TakeKeyAndForget(host, key);
+            haveKey = !key.empty();
+            if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
+            if (!removed) return;   // hata gösterildi; TV'ye unpair gitmez, "silindi" denmez
+        }
+        if (g_quit.load()) return;   // yerel kayıt silindi; TV tarafı için çıkışta ağa dokunulmaz
         std::string err;
         bool tvForgot = false;
-        ControlClient cli;
-        if (!cli.connect(host, 7601)) {
+        if (!cli->connect(host, 7601)) {
             err = "bağlanılamadı";
-        } else {
+        } else if (!g_quit.load()) {
             FlatJson reply;
-            const auto greet = cli.hello(HostName(), KeyStore::DeviceId(), &reply, &err);
+            const auto greet = cli->hello(HostName(), KeyStore::DeviceId(), &reply, &err);
             if (greet == ControlClient::Greet::NeedPin) {
                 tvForgot = true;               // TV bu bilgisayarı zaten tanımıyor
             } else if (greet == ControlClient::Greet::Challenged) {
                 if (!haveKey) {
                     err = "bu bilgisayarda anahtar yok";
-                } else if (cli.authenticate(key, reply, &err) && cli.sendLine("{\"t\":\"unpair\"}")) {
-                    const auto r = cli.readLine(5000);
+                } else if (!g_quit.load() && cli->authenticate(key, reply, &err) &&
+                           cli->sendLine("{\"t\":\"unpair\"}")) {
+                    const auto r = cli->readLine(5000);
                     tvForgot = r && r->str("t") == "stopped";
                     if (!tvForgot) err = "TV unpair'i onaylamadı";
                 }
             }
         }
-        cli.close();
+        cli->close();
+        if (g_quit.load()) return;
         if (!tvForgot && err.empty()) err = "unpair gönderilemedi";
         if (tvForgot) {
             AddEvent(Fmt(TextKey::evtForgetBothEnds, en, {host}), 1);
@@ -2159,7 +2574,7 @@ void ForgetPairing() {
             AddEvent(Fmt(TextKey::evtForgetLocalOnly, en, {host}), 1);
         }
         if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
-    }).detach();
+    });
 }
 
 void AuditTextKeyCoverage() {
@@ -2261,14 +2676,22 @@ void AuditTextKeyCoverage() {
 /// Aşama 2: kullanıcının yazdığı PIN ile pair_init → 20 tur → pair_confirm.
 /// Ağ işi arayüz iş parçacığını kilitlemesin diye kendi iş parçacığında koşar.
 void PairSubmit(std::string pin) {
-    std::unique_ptr<ControlClient> cli;
+    std::shared_ptr<ControlClient> cli;
     std::string host, name;
+    unsigned gen = 0;
     bool en = false;
     {
         std::lock_guard<std::mutex> lk(g_pairMu);
+        if (g_castPinWait) {
+            g_castPin = pin;
+            g_castPinAnswered = true;
+            g_castPinCv.notify_all();
+            return;
+        }
         cli = std::move(g_pairCli);
         host = g_pairHost;
         name = g_pairName;
+        gen = g_pairGen;
     }
     { std::lock_guard<std::mutex> lk(g_mu); en = g.en; }
     if (!cli) {
@@ -2276,14 +2699,19 @@ void PairSubmit(std::string pin) {
         Toast(S(T(TextKey::statusPairFailed, en)));
         return;
     }
-    std::thread([cli = std::move(cli), host, name, pin, en]() mutable {
+    // İzlenen ağ işi: çıkış soketi keser ve bekler, iş parçacığı kapanıştan sonra globallere dokunmaz.
+    StartNetJob(cli, [cli, host, name, pin, en, gen]() {
         std::string err;
         const auto key = cli->pairWithPin(pin, &err);
+        // TV kaydı pair_confirm'de yazıldı: çıkış sırasında bile anahtar saklanır (yalnız arayüze
+        // dokunulmaz). Kanal kapanmadan yazılır: TV kanalı kapanınca yeni bağlantıya (Başlat) hemen
+        // `challenge` döner; anahtar o anda depoda olmalı. Yazılamazsa ya da Unut araya girdiyse
+        // TV'ye `unpair` gider.
+        const bool stored = key && StoreKeyUnlessForgotten(*cli, host, *key, name, gen, err);
         cli->close();
+        if (g_quit.load()) return;
         g_pairBusy.store(false);
-        if (key) {
-            KeyStore::StoreKey(host, *key);
-            KeyStore::StoreName(name, host);
+        if (stored) {
             AddEvent(Fmt(TextKey::evtPairDone, en, {name, host}));
             Toast(S(T(TextKey::statusPaired, en)));
         } else {
@@ -2291,7 +2719,7 @@ void PairSubmit(std::string pin) {
             Toast(S(T(TextKey::statusPairFailed, en)) + " — " + err);
         }
         if (g_hwnd) PostMessageW(g_hwnd, kPairDone, 0, 0);
-    }).detach();
+    });
 }
 
 /// Aşama 1: kontrol kanalını aç ve selamla. Zaten eşleşmişse PIN sorulmaz;
@@ -2320,31 +2748,49 @@ void PairStart(int tvIndex) {
     }
     const std::string host = tv.host, name = tv.name;
     const uint16_t port = static_cast<uint16_t>(tv.controlPort);
-    std::thread([host, name, port, en]() {
-        auto cli = std::make_unique<ControlClient>();
+    const unsigned gen = ForgetGen(host);
+    {   // Unut bu eşleşmeyi daha PIN diyaloğu açılmadan da tanısın (g_pairBusy + g_pairHost)
+        std::lock_guard<std::mutex> lk(g_pairMu);
+        g_pairHost = host;
+        g_pairName = name;
+        g_pairGen = gen;
+    }
+    auto cli = std::make_shared<ControlClient>();
+    StartNetJob(cli, [cli, host, name, port, en]() {
         std::string err;
         if (!cli->connect(host, port)) {
+            if (g_quit.load()) return;
             g_pairBusy.store(false);
             Toast(S(T(TextKey::statusPairFailed, en)) + " — " + host);
             if (g_hwnd) PostMessageW(g_hwnd, kPairDone, 0, 0);
             return;
         }
+        if (g_quit.load()) { cli->close(); return; }
         FlatJson reply;
         const auto greet = cli->hello(HostName(), KeyStore::DeviceId(), &reply, &err);
+        if (g_quit.load()) { cli->close(); return; }
         if (greet == ControlClient::Greet::Challenged) {
-            // Anahtar zaten geçerli: TV yeniden PIN istemedi.
+            // TV bu bilgisayarı tanıyor: yerel anahtar da varsa zaten eşleşmiştir. Anahtar yoksa
+            // PIN sorulamaz (TV PIN istemiyor); Mac gibi TV tarafındaki kaydın silinmesi söylenir.
             cli->close();
             g_pairBusy.store(false);
-            KeyStore::StoreName(name, host);
-            AddEvent(Fmt(TextKey::evtPairedAlready, en, {name}));
-            Toast(S(T(TextKey::statusAlreadyPaired, en)));
+            Bytes key;
+            if (KeyStore::KeyFor(host, key)) {
+                KeyStore::StoreName(name, host);
+                AddEvent(Fmt(TextKey::evtPairedAlready, en, {name}));
+                Toast(S(T(TextKey::statusAlreadyPaired, en)));
+            } else {
+                const std::string why = NoKeyReason();
+                AddEvent(S(T(TextKey::statusPairFailed, en)) + ": " + why, 2);
+                Toast(S(T(TextKey::statusPairFailed, en)) + " — " + why);
+            }
             if (g_hwnd) PostMessageW(g_hwnd, kPairDone, 0, 0);
             return;
         }
         if (greet == ControlClient::Greet::NeedPin) {
             {
                 std::lock_guard<std::mutex> lk(g_pairMu);
-                g_pairCli = std::move(cli);
+                g_pairCli = cli;
                 g_pairHost = host;
                 g_pairName = name;
             }
@@ -2355,11 +2801,16 @@ void PairStart(int tvIndex) {
         g_pairBusy.store(false);
         Toast(S(T(TextKey::statusPairFailed, en)) + (err.empty() ? std::string() : (" — " + err)));
         if (g_hwnd) PostMessageW(g_hwnd, kPairDone, 0, 0);
-    }).detach();
+    });
 }
 
 void PairCancel() {
     std::lock_guard<std::mutex> lk(g_pairMu);
+    if (g_castPinWait) {
+        g_castPinAnswered = true;
+        g_castPinCv.notify_all();
+        return;
+    }
     if (g_pairCli) {
         g_pairCli->close();
         g_pairCli.reset();
@@ -2406,26 +2857,28 @@ void AddManualDevice() {
     }
     AddEvent("elle TV eklendi: " + host);
     // Gerçekten yanıt veriyor mu: arayüzü kilitlememek için arka planda sorulur. Yanıt varsa
-    // satır gerçek ad/portlarla güncellenir; yoksa satır kalır (eşleştirme yine denenebilir)
-    // ama kullanıcıya TV'nin yanıt vermediği söylenir.
-    std::thread([host]() {
+    // satır gerçek ad/portlarla güncellenir; yoksa satır "kapalı" kalır (eşleştirme yine
+    // denenebilir) ve kullanıcıya TV'nin yanıt vermediği söylenir.
+    StartNetJob(nullptr, [host]() {
         bool en = false;
         { std::lock_guard<std::mutex> lk(g_mu); en = g.en; }
-        const auto replies = QueryPresence(HostName(), KeyStore::DeviceId(), 2.0, host);
+        // 2 sn tek çağrı çıkışı bekletiyordu: 0,4 sn'lik turlarla sorulur, her turdan sonra çıkışa bakılır.
+        const std::string self = HostName(), id = KeyStore::DeviceId();
+        std::vector<TvReply> replies;
+        for (int round = 0; round < 5 && replies.empty() && !g_quit.load(); ++round)
+            replies = QueryPresence(self, id, 0.4, host);
+        if (g_quit.load()) return;
         if (!replies.empty()) {
             TvReply r = replies[0];
             r.host = host;
-            {
-                std::lock_guard<std::mutex> lk(g_mu);
-                for (TvReply& m : g_manual)
-                    if (m.host == host) m = r;
-            }
-            AddEvent(Fmt(TextKey::evtProbeOn, en, {host}), 3);
+            std::lock_guard<std::mutex> lk(g_mu);
+            for (TvReply& m : g_manual)
+                if (m.host == host) m = r;
         } else {
-            AddEvent(Fmt(TextKey::evtProbeOff, en, {host}), 1);
+            AddEvent(S(T(TextKey::hintTvLooksOff, en)), 1);
             Toast(S(T(TextKey::statusTvOffline, en)));
         }
-    }).detach();
+    });
     if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
 }
 
@@ -2759,10 +3212,18 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
-        case kPairDone:
+        case kPairDone: {
+            // Bekleyen el sıkışma kalmadıysa (ör. Başlat PIN beklerken iptal edildi) diyalog kapanır.
+            std::lock_guard<std::mutex> lk(g_pairMu);
+            if (g_pinOpen && !g_pairCli && !g_castPinWait) {
+                g_pinOpen = false;
+                g_pinText.clear();
+                if (g_focus == H_PIN_FIELD) g_focus = 0;
+            }
             InvalidateRect(h, nullptr, FALSE);
             PostMessageW(h, kRefresh, 0, 0);
             return 0;
+        }
         case kRefresh:
             InvalidateRect(h, nullptr, FALSE);
             return 0;
@@ -3053,6 +3514,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
 
     const std::string note = KeyStore::Prepare();
     const std::string id = KeyStore::DeviceId();
+    RefreshPairedHosts();
     WORD lang = PRIMARYLANGID(GetUserDefaultUILanguage());
     (void)lang;
 

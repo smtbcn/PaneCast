@@ -5,12 +5,16 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #pragma comment(lib, "ws2_32.lib")
 
 namespace atvm {
 namespace {
+
+constexpr long long kConnectSliceMs = 50;
 
 std::string lastError(const char* what) {
     char buf[64];
@@ -45,11 +49,13 @@ void ControlClient::close() {
 }
 
 void ControlClient::interrupt() {
+    cancelled_.store(true);
     const long long s = sock_.load();
     if (s != -1) shutdown(static_cast<SOCKET>(s), SD_BOTH);
 }
 
 bool ControlClient::connect(const std::string& ipv4, uint16_t port, int timeoutMs) {
+    if (cancelled_.load()) return false;
     EnsureWinsock();
     sockaddr_in target = {};
     target.sin_family = AF_INET;                       // TV yalnız IPv4 dinliyor (§1 notu)
@@ -61,30 +67,47 @@ bool ControlClient::connect(const std::string& ipv4, uint16_t port, int timeoutM
     int nodelay = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 
-    // Zaman aşımlı connect: soketi geçici olarak non-blocking yap, seç, geri al.
+    // Zaman aşımlı connect: soketi geçici olarak non-blocking yap, 50 ms dilimlerle seç (her
+    // dilimde interrupt() bakılır), geri al. Winsock bağlanamayan soketi yazılabilir değil,
+    // istisna kümesinde bildirir: ona da bakılır, yoksa reddedilen bağlantı tüm süreyi bekletirdi.
     u_long one = 1;
     ioctlsocket(s, FIONBIO, &one);
     // Üye connect(), Winsock global işlevini gölgeliyor: ::connect şart.
     ::connect(s, reinterpret_cast<sockaddr*>(&target), sizeof(target));
-    fd_set wfds;
-    FD_ZERO(&wfds);
-    FD_SET(s, &wfds);
-    timeval tv{timeoutMs / 1000, (timeoutMs % 1000) * 1000};
-    const int sel = select(0, nullptr, &wfds, nullptr, &tv);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    bool writable = false;
+    while (!cancelled_.load()) {
+        const auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                deadline - std::chrono::steady_clock::now()).count();
+        if (remain <= 0) break;
+        fd_set wfds, efds;
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+        FD_SET(s, &wfds);
+        FD_SET(s, &efds);
+        timeval tv{0, static_cast<long>(std::min<long long>(remain, kConnectSliceMs) * 1000)};
+        const int sel = select(0, nullptr, &wfds, &efds, &tv);
+        if (sel < 0) break;
+        if (FD_ISSET(s, &efds)) break;
+        if (FD_ISSET(s, &wfds)) {
+            writable = true;
+            break;
+        }
+    }
     one = 0;
     ioctlsocket(s, FIONBIO, &one);
-    if (sel <= 0) {
-        closesocket(s);
-        return false;
-    }
     int err = 0;
     int len = sizeof(err);
-    getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len);
-    if (err != 0) {
+    if (writable) getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len);
+    if (!writable || err != 0) {
         closesocket(s);
         return false;
     }
     sock_ = static_cast<long long>(s);
+    if (cancelled_.load()) {   // interrupt(), soket yayımlanmadan hemen önce geldiyse
+        close();
+        return false;
+    }
     return true;
 }
 

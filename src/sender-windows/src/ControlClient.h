@@ -24,9 +24,11 @@ public:
     ControlClient& operator=(const ControlClient&) = delete;
 
     bool connected() const { return sock_ != -1; }
+    /// Zaman aşımlı, kesilebilir bağlantı: bekleme 50 ms dilimlerle yapılır ve `interrupt()` her
+    /// dilimde görülür (çıkışta gizli süreç 4 sn tek örnek kilidini tutmasın).
     bool connect(const std::string& ipv4, uint16_t port, int timeoutMs = 4000);
     void close();
-    /// Başka iş parçacığından çağrılır: bekleyen readLine'ı hemen döndürür. Soketi
+    /// Başka iş parçacığından çağrılır: bekleyen connect/readLine'ı hemen döndürür. Soketi
     /// kapatmaz; kapatma okuyan iş parçacığında kalır.
     void interrupt();
 
@@ -53,6 +55,8 @@ public:
 
 private:
     std::atomic<long long> sock_ { -1 };
+    /// interrupt() çağrıldı: sonraki ve süren connect() başarısız döner (kalıcı; istemci tek kullanımlık).
+    std::atomic<bool> cancelled_ { false };
     std::string recv_;
     std::string session_;
 };

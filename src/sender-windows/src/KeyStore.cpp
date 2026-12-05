@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <vector>
 
@@ -22,6 +23,14 @@ std::string Dir() {
     p += L"\\PaneCast";
     CreateDirectoryW(p.c_str(), nullptr);
     return Narrow(p);
+}
+
+/// Süreç çapı kilit: oku-değiştir-yaz yapan her işlev (cast iş parçacığı, eşleştirme işleri, Unut,
+/// TV sunucusunun ad kaydı) ve okurlar aynı dosyayı bu kilitle görür. Genel işlevler kilidi tek
+/// kez alır; bu dosyadaki iç yardımcılar kilitlemez.
+std::mutex& Mu() {
+    static std::mutex m;
+    return m;
 }
 
 std::string StorePath() { return Dir() + "\\store.bin"; }
@@ -73,7 +82,14 @@ bool WriteAtomic(const std::string& path, const Bytes& data) {
         f.flush();
         if (!f) return false;
     }
-    return MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    // Hedefi o an tutan bir tarayıcı/dizinleyici paylaşım ihlali verebilir: kısa aralıkla birkaç
+    // kez denenir, olmazsa başarısızlık döner ve çağıran eşleşmeyi geri alır.
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+        Sleep(30);
+    }
+    DeleteFileA(tmp.c_str());
+    return false;
 }
 
 Store LoadStore() {
@@ -112,6 +128,15 @@ void WriteNames(const std::map<std::string, std::string>& names) {
     for (const auto& kv : names) o.set(kv.first, kv.second);
     const std::string text = o.dump();
     WriteAtomic(NamesPath(), Bytes(text.begin(), text.end()));
+}
+
+std::map<std::string, std::string> ReadNames() {
+    std::ifstream f(NamesPath(), std::ios::binary);
+    if (!f) return {};
+    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const auto parsed = ParseFlatJson(text);
+    if (!parsed) return {};
+    return parsed->strings;
 }
 
 std::string LegacyIdPath() { return Dir() + "\\device_id.txt"; }
@@ -167,15 +192,21 @@ std::string MigrateLegacyFiles() {
     return note;
 }
 
-}  // namespace
-
-std::string KeyStore::Prepare() {
+const std::string& PrepareLocked() {
     static const std::string note = MigrateLegacyFiles();
     return note;
 }
 
+}  // namespace
+
+std::string KeyStore::Prepare() {
+    std::lock_guard<std::mutex> lk(Mu());
+    return PrepareLocked();
+}
+
 std::string KeyStore::DeviceId() {
-    (void)Prepare();
+    std::lock_guard<std::mutex> lk(Mu());
+    PrepareLocked();
     Store st = LoadStore();
     if (st.deviceId.size() == 16) return st.deviceId;
     const std::string id = B64Url(RandomBytes(12));
@@ -186,7 +217,8 @@ std::string KeyStore::DeviceId() {
 }
 
 bool KeyStore::KeyFor(const std::string& host, Bytes& out32) {
-    (void)Prepare();
+    std::lock_guard<std::mutex> lk(Mu());
+    PrepareLocked();
     const Store st = LoadStore();
     auto it = st.keys.find(host);
     if (it == st.keys.end()) return false;
@@ -197,13 +229,15 @@ bool KeyStore::KeyFor(const std::string& host, Bytes& out32) {
 }
 
 bool KeyStore::IsPaired(const std::string& host) {
-    (void)Prepare();
+    std::lock_guard<std::mutex> lk(Mu());
+    PrepareLocked();
     const Store st = LoadStore();
     return st.keys.count(host) != 0;
 }
 
 std::vector<std::string> KeyStore::PairedHosts() {
-    (void)Prepare();
+    std::lock_guard<std::mutex> lk(Mu());
+    PrepareLocked();
     const Store st = LoadStore();
     std::vector<std::string> out;
     for (const auto& kv : st.keys)
@@ -211,43 +245,52 @@ std::vector<std::string> KeyStore::PairedHosts() {
     return out;
 }
 
-void KeyStore::StoreKey(const std::string& host, const Bytes& key32) {
-    if (key32.size() != 32) return;
-    (void)Prepare();
+bool KeyStore::StoreKey(const std::string& host, const Bytes& key32) {
+    if (key32.size() != 32) return false;
+    std::lock_guard<std::mutex> lk(Mu());
+    PrepareLocked();
     Store st = LoadStore();
     st.keys[host] = B64Encode(key32);
-    SaveStore(st);
+    return SaveStore(st);
 }
 
-void KeyStore::Remove(const std::string& host) {
-    (void)Prepare();
+bool KeyStore::Remove(const std::string& host, Bytes* removedKey) {
+    std::lock_guard<std::mutex> lk(Mu());
+    PrepareLocked();
     Store st = LoadStore();
-    st.keys.erase(host);
-    SaveStore(st);
-    DropName(host);
+    if (removedKey) {
+        removedKey->clear();
+        const auto it = st.keys.find(host);
+        if (it != st.keys.end()) {
+            const Bytes key = B64Decode(it->second);
+            if (key.size() == 32) *removedKey = key;
+        }
+    }
+    if (st.keys.erase(host) != 0 && !SaveStore(st)) return false;   // ad kaydı anahtardan önce düşmez
+    auto names = ReadNames();
+    if (names.erase(host) != 0) WriteNames(names);
+    return true;
 }
 
 void KeyStore::StoreName(const std::string& name, const std::string& host) {
     if (host.rfind("127.", 0) == 0) return;   // döngü içi test kaydı listeyi kirletmesin
-    (void)Prepare();
-    auto names = Names();
+    std::lock_guard<std::mutex> lk(Mu());
+    PrepareLocked();
+    auto names = ReadNames();
     if (names[host] == name) return;
     names[host] = name;
     WriteNames(names);
 }
 
 std::map<std::string, std::string> KeyStore::Names() {
-    std::ifstream f(NamesPath(), std::ios::binary);
-    if (!f) return {};
-    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    const auto parsed = ParseFlatJson(text);
-    if (!parsed) return {};
-    return parsed->strings;
+    std::lock_guard<std::mutex> lk(Mu());
+    return ReadNames();
 }
 
 void KeyStore::DropName(const std::string& host) {
-    (void)Prepare();
-    auto names = Names();
+    std::lock_guard<std::mutex> lk(Mu());
+    PrepareLocked();
+    auto names = ReadNames();
     if (names.erase(host) == 0) return;
     WriteNames(names);
 }
