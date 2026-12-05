@@ -6,7 +6,7 @@ Pick a window on your Mac and it appears full-screen on your Android TV, togethe
 that app's audio. The app is muted on the Mac while every other app keeps playing there.
 Everything stays on your local network: no account, no cloud, no telemetry.
 
-- Mac → Android TV today. A Windows sender is planned, not available.
+- Mac or Windows → Android TV. The Windows sender is new in 0.2.15 and unsigned (see Windows below).
 - Window-only capture: the rest of your desktop is never sent.
 - Open source, MIT.
 
@@ -18,7 +18,7 @@ Get the latest build from [GitHub Releases](../../releases):
 |---|---|
 | macOS (universal, Apple silicon + Intel) | `PaneCast-<version>-macOS.dmg` (or `.zip`) |
 | Android TV | `PaneCast-Receiver-<version>.apk` |
-| Windows | Planned, not available |
+| Windows 10 2004+ / 11 | `PaneCast-<version>-Windows.zip` (unsigned, from 0.2.15) |
 
 Check downloads against `SHA256SUMS.txt` from the same release.
 
@@ -29,6 +29,13 @@ Check downloads against `SHA256SUMS.txt` from the same release.
 1. Open the `.dmg` and drag PaneCast to Applications.
 2. Start PaneCast. macOS asks for **Screen Recording** and **System Audio Recording**;
    allow both (System Settings → Privacy & Security). Restart the app if macOS asks you to.
+
+**Windows** (from 0.2.15)
+
+1. Extract the `.zip` and run `PaneCast.exe`.
+2. The `.exe` is **not code-signed**. SmartScreen shows "Windows protected your PC" for an unrecognized app; choose More info → Run anyway. Antivirus may warn too. Check the download against `SHA256SUMS.txt` first.
+3. TV screen mode needs the virtual display driver, which is test-signed; see [Windows: virtual display driver](#windows-virtual-display-driver-experimental).
+4. Audio capture needs Windows 10 build 20348 or newer. On older builds the stream is silent.
 
 **Android TV**
 
@@ -100,7 +107,7 @@ test certificate again).
 
 Honest limits: the driver and the Windows executables are unsigned for distribution, so SmartScreen
 and antivirus may warn about them. A production-signed driver is planned, not available. The Windows
-sender itself is still pre-release.
+sender first ships in 0.2.15.
 
 ## Performance
 
@@ -114,6 +121,8 @@ networks and devices will differ.
 | Decode-to-render latency | p50 ≈ 9 ms | Measured (TV-side) |
 | Audio/video sync error | p95 ≈ 5–8 ms | Measured (software timestamps) |
 | Loss recovery | 0 unrecovered packets at 1% and 3% injected loss | Measured |
+
+Windows sender, window cast at 1080p60: ~58-60 fps rendered on the TV and encode p50 ≈ 8 ms (Measured). It uses the Microsoft DX12 encoder; the NVIDIA and Intel encoders are not used in this version.
 
 These are software timestamps. They do **not** prove glass-to-glass latency; that was not measured.
 
@@ -150,7 +159,7 @@ local network that you pair with. It needs no internet connection to run.
 - Audio isolation is **per application, not per browser tab**: casting a browser window sends and mutes all audio of that browser app.
 - Minimized windows and some Spaces can stop capture.
 - One TV, one session at a time.
-- No Windows sender yet.
+- Windows sender: unsigned `.exe`, test-signed display driver, no audio on Windows builds older than 20348.
 - Unprotected media stream (see Security).
 
 ## Build from source

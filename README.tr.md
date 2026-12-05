@@ -6,7 +6,7 @@ Mac'inizde bir pencere seçin; Android TV'nizde tam ekran, o uygulamanın sesiyl
 görünsün. Uygulama Mac'te susturulur, diğer tüm uygulamalar orada çalmaya devam eder.
 Her şey yerel ağınızda kalır: hesap, bulut ve telemetri yok.
 
-- Bugün Mac → Android TV. Windows yayıncısı planlı, henüz yok.
+- Mac veya Windows → Android TV. Windows yayıncısı 0.2.15 ile ilk kez geliyor ve imzasız (aşağıda Windows'a bak).
 - Yalnızca seçilen pencere yakalanır; masaüstünün geri kalanı gönderilmez.
 - Açık kaynak, MIT.
 
@@ -18,7 +18,7 @@ Son sürümü [GitHub Releases](../../releases) sayfasından alın:
 |---|---|
 | macOS (universal, Apple silicon + Intel) | `PaneCast-<sürüm>-macOS.dmg` (veya `.zip`) |
 | Android TV | `PaneCast-Receiver-<sürüm>.apk` |
-| Windows | Planlı, henüz yok |
+| Windows 10 2004+ / 11 | `PaneCast-<sürüm>-Windows.zip` (imzasız, 0.2.15'ten itibaren) |
 
 İndirdiklerinizi aynı sürümdeki `SHA256SUMS.txt` ile doğrulayın.
 
@@ -29,6 +29,13 @@ Son sürümü [GitHub Releases](../../releases) sayfasından alın:
 1. `.dmg` dosyasını açın ve PaneCast'i Uygulamalar'a sürükleyin.
 2. PaneCast'i başlatın. macOS **Ekran Kaydı** ve **Sistem Ses Kaydı** izni ister;
    ikisine de izin verin (Sistem Ayarları → Gizlilik ve Güvenlik). macOS isterse uygulamayı yeniden başlatın.
+
+**Windows** (0.2.15'ten itibaren)
+
+1. `.zip` dosyasını açın ve `PaneCast.exe` çalıştırın.
+2. `.exe` **kod imzalı değildir**. SmartScreen tanınmayan uygulama için "Windows bilgisayarınızı korudu" uyarısı gösterir; Ek bilgi → Yine de çalıştır seçin. Antivirüs de uyarabilir. Önce indirdiğinizi `SHA256SUMS.txt` ile doğrulayın.
+3. TV ekranı modu sanal ekran sürücüsü ister; sürücü test imzalıdır, bkz. [Windows: sanal ekran sürücüsü](#windows-sanal-ekran-sürücüsü-deneysel).
+4. Ses yakalama için Windows 10 sürüm 20348 veya üstü gerekir. Daha eski sürümlerde yayın sessizdir.
 
 **Android TV**
 
@@ -96,8 +103,8 @@ Kaldırmak için `./install-display.ps1 -Uninstall` (`winCore uninstall-display`
 da siler).
 
 Dürüst sınırlar: sürücü ve Windows çalıştırılabilirleri dağıtım için imzasızdır; SmartScreen ve
-antivirüs uyarı verebilir. Üretim imzalı sürücü planlı, henüz yok. Windows yayıncısı hâlâ sürüm
-öncesi aşamasındadır.
+antivirüs uyarı verebilir. Üretim imzalı sürücü planlı, henüz yok. Windows yayıncısı ilk kez 0.2.15
+ile yayımlanıyor.
 
 ## Başarım
 
@@ -111,6 +118,8 @@ Başka ağ ve cihazlarda sonuçlar farklı olur.
 | Çözme-gösterim gecikmesi | p50 ≈ 9 ms | Ölçüldü (TV tarafı) |
 | Ses/görüntü senkron hatası | p95 ≈ 5–8 ms | Ölçüldü (yazılım zaman damgası) |
 | Kayıp kurtarma | %1 ve %3 enjekte kayıpta 0 kurtarılamayan paket | Ölçüldü |
+
+Windows yayıncısı, pencere yayını 1080p60: TV'de ~58-60 fps, kodlama p50 ≈ 8 ms (Ölçüldü). Microsoft DX12 kodlayıcısı kullanılıyor; NVIDIA ve Intel kodlayıcıları bu sürümde kullanılmıyor.
 
 Bunlar yazılım zaman damgalarıdır; camdan cama gecikmeyi **kanıtlamaz**, o ölçülmedi.
 
@@ -147,7 +156,7 @@ cihazlarla konuşur. Çalışmak için internet gerekmez.
 - Ses ayrımı **uygulama bazlıdır, tarayıcı sekmesi bazlı değil**: bir tarayıcı penceresini yayınlarsanız o tarayıcı uygulamasının tüm sesi gider ve Mac'te susturulur.
 - Küçültülmüş pencereler ve bazı Space durumlarında yakalama durabilir.
 - Aynı anda tek TV, tek oturum.
-- Windows yayıncısı henüz yok.
+- Windows yayıncısı: imzasız `.exe`, test imzalı ekran sürücüsü, 20348'den eski Windows'ta ses yok.
 - Medya akışı korumasızdır (bkz. Güvenlik).
 
 ## Kaynaktan derleme

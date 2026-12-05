@@ -184,7 +184,13 @@ The Windows zip carries the virtual display driver next to `PaneCast.exe`. The d
   Microsoft attestation signing; until then say so in the release notes and do not call the install
   clean.
 
+## Windows artifact
+
+First shipped in 0.2.15. `scripts/release-windows.ps1` builds `dist/PaneCast-X.Y.Z-Windows.zip` with
+`PaneCast.exe`, `winCore.exe`, `driver/` and `install-display.ps1`. The `.exe` files are unsigned and the
+driver is test-signed, so say in the release notes that SmartScreen and antivirus may warn and that the
+display driver needs test signing; do not call the install clean. Add the zip to `dist/SHA256SUMS.txt`.
+
 ## Not covered
 
-- Windows sender: not available yet.
 - Automatic updates: none (no update framework, no telemetry).

@@ -194,7 +194,14 @@ Windows zip'i sanal ekran sürücüsünü `PaneCast.exe`'nin yanında taşır. S
   Secure Boot kapalı) yüklenir. Üretim imzası EV sertifikası ve Microsoft onaylı imzalama ister; o
   zamana dek sürüm notunda bunu yaz, kurulumu temiz diye gösterme.
 
+## Windows artefaktı
+
+İlk kez 0.2.15 ile yayımlanıyor. `scripts/release-windows.ps1`, içinde `PaneCast.exe`, `winCore.exe`,
+`driver/` ve `install-display.ps1` bulunan `dist/PaneCast-X.Y.Z-Windows.zip` dosyasını üretir. `.exe`
+dosyaları imzasızdır, sürücü test imzalıdır; sürüm notunda SmartScreen ve antivirüsün uyarabileceğini ve
+ekran sürücüsünün test imzalama istediğini yaz, kurulumu temiz diye gösterme. Zip'i `dist/SHA256SUMS.txt`
+listesine ekle.
+
 ## Kapsanmayanlar
 
-- Windows yayıncısı: henüz yok.
 - Otomatik güncellemeler: yok (güncelleme çatısı yok, telemetri yok).
