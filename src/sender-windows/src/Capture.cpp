@@ -25,6 +25,7 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <mutex>
 #include <vector>
@@ -183,16 +184,33 @@ struct ScreenCapture::Impl {
             if (tex) {
                 D3D11_TEXTURE2D_DESC td;
                 tex->GetDesc(&td);
+                // Havuz dokusu kurulduğu boyutta kalır; pencere büyüyünce içerik kırpılır,
+                // küçülünce sol üstte durur (ölçüldü: 832x656 → 1888x1040 büyütmede kare
+                // 832x656 kaldı, yayın boyutu hiç değişmedi). Kopya içerik kadar alınır,
+                // havuz yeni boyutla yeniden kurulur; sonraki kareler tam boyutta gelir.
+                const wg::SizeInt32 cs = frame.ContentSize();
+                const int cw = std::max(1, std::min(cs.Width, static_cast<int>(td.Width)));
+                const int ch = std::max(1, std::min(cs.Height, static_cast<int>(td.Height)));
+                if (cs.Width > 0 && cs.Height > 0 &&
+                    (cs.Width != static_cast<int>(td.Width) ||
+                     cs.Height != static_cast<int>(td.Height)))
+                    pool.Recreate(dxDev, wgdx::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, cs);
                 ID3D11Texture2D* dst = nullptr;
                 int slot = -1;
                 {   // slot seçimi + kurma: indeksler iki iş parçacığınca döndürülüyor
                     std::lock_guard<std::mutex> lk(mu);
                     slot = iWrite;
-                    EnsureSlot(slot, static_cast<int>(td.Width), static_cast<int>(td.Height));
+                    EnsureSlot(slot, cw, ch);
                     dst = slots[slot];
                 }
                 if (dst) {
-                    ctx->CopyResource(dst, tex);   // GPU kopyası mu kilidi DIŞINDA
+                    // GPU kopyası mu kilidi DIŞINDA
+                    if (cw == static_cast<int>(td.Width) && ch == static_cast<int>(td.Height)) {
+                        ctx->CopyResource(dst, tex);
+                    } else {
+                        const D3D11_BOX box { 0, 0, 0, static_cast<UINT>(cw), static_cast<UINT>(ch), 1 };
+                        ctx->CopySubresourceRegion(dst, 0, 0, 0, 0, tex, 0, &box);
+                    }
                     std::lock_guard<std::mutex> lk(mu);
                     const int next = iReady;
                     iReady = slot;

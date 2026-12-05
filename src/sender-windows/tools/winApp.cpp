@@ -27,6 +27,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <wincodec.h>
 #include <iphlpapi.h>
 #include <d2d1.h>
 #include <dwrite.h>
@@ -52,6 +53,8 @@
 #pragma comment(lib, "dwrite.lib")
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "ole32.lib")
 
 #ifndef PANCAST_VERSION
 #define PANCAST_VERSION 0.0.0-dev
@@ -999,6 +1002,59 @@ void PaintTvScreenPanel(const Layout& L, float dy, const UiState& snap) {
     Line(desc, {b.left + pad, b.bottom - 36.f, b.right - pad, b.bottom - 4.f}, fSmall, P().dim);
 }
 
+// Pencere ikonları (Mac'teki uygulama ikonu karşılığı): HICON → WIC → D2D bitmap, pencere
+// kimliğine göre önbellekte. nullptr değeri "ikon bulunamadı" demektir, tekrar sorulmaz.
+std::map<HWND, ID2D1Bitmap*> g_iconCache;
+IWICImagingFactory* g_wic = nullptr;
+
+HICON FindWindowIcon(HWND h, const std::string& exe, bool& owned) {
+    owned = false;
+    for (const WPARAM kind : {ICON_BIG, ICON_SMALL2, ICON_SMALL}) {
+        DWORD_PTR r = 0;
+        if (SendMessageTimeoutW(h, WM_GETICON, kind, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 30, &r) && r)
+            return reinterpret_cast<HICON>(r);
+    }
+    if (const HICON c = reinterpret_cast<HICON>(GetClassLongPtrW(h, GCLP_HICON))) return c;
+    if (const HICON c = reinterpret_cast<HICON>(GetClassLongPtrW(h, GCLP_HICONSM))) return c;
+    if (exe.empty()) return nullptr;
+    SHFILEINFOW fi = {};
+    if (!SHGetFileInfoW(W(exe).c_str(), 0, &fi, sizeof(fi), SHGFI_ICON | SHGFI_LARGEICON) ||
+        !fi.hIcon)
+        return nullptr;
+    owned = true;
+    return fi.hIcon;
+}
+
+ID2D1Bitmap* WindowIconBitmap(HWND h, const std::string& exe) {
+    const auto it = g_iconCache.find(h);
+    if (it != g_iconCache.end()) return it->second;
+    ID2D1Bitmap* out = nullptr;
+    if (!g_wic)
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(&g_wic));
+    bool owned = false;
+    const HICON ico = g_wic ? FindWindowIcon(h, exe, owned) : nullptr;
+    if (ico) {
+        IWICBitmap* wb = nullptr;
+        if (SUCCEEDED(g_wic->CreateBitmapFromHICON(ico, &wb)) && wb) {
+            // D2D, HICON'un 32bppBGRA biçimini kabul etmiyor (0x88982F80): önceden çarpılmış
+            // alfaya çevrilir.
+            IWICFormatConverter* conv = nullptr;
+            if (SUCCEEDED(g_wic->CreateFormatConverter(&conv)) && conv) {
+                if (SUCCEEDED(conv->Initialize(wb, GUID_WICPixelFormat32bppPBGRA,
+                                               WICBitmapDitherTypeNone, nullptr, 0.0,
+                                               WICBitmapPaletteTypeCustom)))
+                    g_rt->CreateBitmapFromWicBitmap(conv, &out);
+                conv->Release();
+            }
+            wb->Release();
+        }
+        if (owned) DestroyIcon(ico);
+    }
+    g_iconCache[h] = out;
+    return out;
+}
+
 void PaintWindowList(const Layout& L, float dy, const UiState& snap) {
     const D2D1_RECT_F box {L.inset, 0, L.inset + L.leftW, L.listH};
     D2D1_RECT_F b = Off(box, dy);
@@ -1007,6 +1063,13 @@ void PaintWindowList(const Layout& L, float dy, const UiState& snap) {
     std::string filt = snap.search;
     for (char& c : filt) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     int shown = 0;
+    for (auto it = g_iconCache.begin(); it != g_iconCache.end();) {
+        const bool alive = std::any_of(snap.wins.begin(), snap.wins.end(),
+                                       [&](const WinItem& w) { return w.hwnd == it->first; });
+        if (alive) { ++it; continue; }
+        if (it->second) it->second->Release();
+        it = g_iconCache.erase(it);
+    }
     for (size_t i = 0; i < snap.wins.size(); ++i) {
         std::wstring title = W(snap.wins[i].title);
         std::string lt = S(title);
@@ -1018,8 +1081,13 @@ void PaintWindowList(const Layout& L, float dy, const UiState& snap) {
             SetBrush(P().sel);
             FillRR(row, 6.f);
         }
-        SetBrush(P().light ? D2D1_COLOR_F {0, 0, 0, 0.08f} : D2D1_COLOR_F {1, 1, 1, 0.08f});
-        FillRR({row.left + 6, row.top + 8, row.left + 30, row.top + 32}, 5.f);
+        const D2D1_RECT_F iconBox {row.left + 6, row.top + 8, row.left + 30, row.top + 32};
+        if (ID2D1Bitmap* icon = WindowIconBitmap(snap.wins[i].hwnd, snap.wins[i].process)) {
+            g_rt->DrawBitmap(icon, iconBox, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        } else {
+            SetBrush(P().light ? D2D1_COLOR_F {0, 0, 0, 0.08f} : D2D1_COLOR_F {1, 1, 1, 0.08f});
+            FillRR(iconBox, 5.f);
+        }
         Line(title, {row.left + 38, row.top + 4, row.right - 8, row.top + 21}, fMed, P().text);
         RECT wr {};
         if (GetWindowRect(snap.wins[i].hwnd, &wr)) {
@@ -1469,13 +1537,15 @@ void PaintPinDialog(float wd, float hd) {
     const D2D1_RECT_F no {box.right - 98, box.bottom - 40, box.right - 16, box.bottom - 14};
     SetBrush(P().accent);
     FillRR(ok, 6.f);
-    Line(TT(TextKey::dlgPair), {ok.left + 8, ok.top + 8, ok.right - 8, ok.bottom}, fBody,
-         P().light ? D2D1_COLOR_F {0.f, 0.f, 0.f, 1.f} : D2D1_COLOR_F {1.f, 1.f, 1.f, 1.f});
+    const float tyOk = ok.top + (ok.bottom - ok.top - 18.f) / 2.f;
+    Line(TT(TextKey::dlgPair), {ok.left + 8, tyOk, ok.right - 8, ok.bottom}, fBody,
+         P().light ? D2D1_COLOR_F {0.f, 0.f, 0.f, 1.f} : D2D1_COLOR_F {1.f, 1.f, 1.f, 1.f},
+         DWRITE_TEXT_ALIGNMENT_CENTER);
     g_hits.push_back({ok, H_PIN_OK, 0});
     SetBrush(P().stroke);
     StrokeRR(no, 6.f);
-    Line(TT(TextKey::dlgCancel), {no.left + 8, no.top + 8, no.right - 8, no.bottom}, fBody,
-         P().text);
+    Line(TT(TextKey::dlgCancel), {no.left + 8, tyOk, no.right - 8, no.bottom}, fBody,
+         P().text, DWRITE_TEXT_ALIGNMENT_CENTER);
     g_hits.push_back({no, H_PIN_CANCEL, 0});
 }
 
@@ -3742,6 +3812,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
     g_srv = nullptr;
     if (g_dev) { g_dev->Release(); g_dev = nullptr; }
     if (g_brush) g_brush->Release();
+    for (auto& e : g_iconCache)
+        if (e.second) e.second->Release();
+    if (g_wic) g_wic->Release();
     if (g_rt) g_rt->Release();
     if (g_d2d) g_d2d->Release();
     if (g_dw) g_dw->Release();
