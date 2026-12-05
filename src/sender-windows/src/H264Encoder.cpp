@@ -1254,6 +1254,15 @@ void H264Encoder::Stop() {
     impl_->Stop();      // tek bırakma yolu: kredi bekleyen Encode'u uyandırır, flush eder
 }
 
+double H264Encoder::encodeMaxMs(size_t n) const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lk(impl_->latMu);
+    const auto& v = impl_->latMs;
+    double m = 0;
+    for (size_t i = v.size() > n ? v.size() - n : 0; i < v.size(); ++i) m = std::max(m, v[i]);
+    return m;
+}
+
 double H264Encoder::encodeP50Ms() const {
     if (!impl_ || impl_->latMs.empty()) return 0;
     std::vector<double> v = impl_->latMs;

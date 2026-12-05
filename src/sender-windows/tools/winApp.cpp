@@ -3901,6 +3901,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int) {
                 g_shotNowMs = static_cast<UINT>(_wtoi(av[++i]));
             }
             if (_wcsicmp(av[i], L"--shotlive") == 0) g_shotLive = true;
+            if (i + 1 < argc && _wcsicmp(av[i], L"--profile") == 0) {
+                // Mac `--profile` karşılığı: 0 1080p60, 1 1080p30, 2 720p60 (ölçüm koşuları için).
+                const int pr = _wtoi(av[++i]);
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (pr >= 0 && pr <= 2) g.profile = pr;
+            }
             if (_wcsicmp(av[i], L"--tvscreen") == 0) {
                 std::lock_guard<std::mutex> lk(g_mu);
                 g.tvDisplayMode = true;

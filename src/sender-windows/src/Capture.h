@@ -90,6 +90,10 @@ public:
     std::string lastError() const;
     /// item/rect/iconic/cloaked özeti — "kare yok"un sebebini ayırmak için.
     std::string diagnostics() const;
+    /// Yeni kare geldikçe işaretlenen otomatik sıfırlanan olay (sentetik kaynakta nullptr).
+    HANDLE frameEvent() const;
+    /// WGC asgari kare aralığının varsayılanı ve kurulan değeri (günlük için).
+    std::string cadenceNote() const;
 
 private:
     bool StartItem(HWND hwnd, HMONITOR hmon, ID3D11Device* dev, std::string* err);

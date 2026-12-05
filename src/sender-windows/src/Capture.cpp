@@ -2,8 +2,8 @@
 //
 // Akış: CreateDirect3D11DeviceFromDXGIDevice ile IDirect3DDevice (kodlayıcıyla aynı
 // D3D11 aygıt) → IGraphicsCaptureItemInterop::CreateForWindow → Direct3D11CaptureFramePool
-// (BGRA, 2 tampon). FrameArrived en son kareyi üçlü halkaya kopyalar; MirrorSession 60 Hz
-// döngüde Latest() ile boş "yaz/sun/kodla" rolü döndürür: kodlama sırasında WGC tampona
+// (BGRA, 2 tampon). FrameArrived en son kareyi üçlü halkaya kopyalar ve kare olayını kurar;
+// MirrorSession uyanıp Latest() ile boş "yaz/sun/kodla" rolü döndürür: kodlama sırasında WGC tampona
 // yazamaz (kopyalar ayırılmış slotlara gider, CopyResource ~0.1 ms).
 // Pencere boyutu değişirse slot o ölçüde yeniden yaratılır (ayrıntı: EnsureSlot).
 #include "Capture.h"
@@ -145,6 +145,18 @@ struct ScreenCapture::Impl {
     bool stopReq = false;
     std::string firstErr;  // FrameArrived'daki ilk istisna: "kare gelmiyor" sessiz kalmasın
     std::string diag;      // item/rect/iconic/cloaked — kare gelmeme sebeplerini ayırır
+    // Yeni kare olayı (otomatik sıfırlanır): MirrorSession kareyi tik beklemeden, geldiği an kodlar.
+    HANDLE frameEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    // WGC asgari kare aralığı: açılıştaki varsayılan ve kurulan değer (100 ns; -1 = API yok).
+    long long minUpdDefault = -1;
+    long long minUpdSet = -1;
+
+    Impl() = default;
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+    ~Impl() {
+        if (frameEvt) CloseHandle(frameEvt);
+    }
 
     ID3D11Texture2D* CreateSlot(int w, int h) {
         D3D11_TEXTURE2D_DESC td = {};
@@ -229,8 +241,11 @@ struct ScreenCapture::Impl {
             std::lock_guard<std::mutex> lk(mu);
             if (firstErr.empty()) firstErr = "kare havuzu: bilinmeyen istisna";
         }
-        std::lock_guard<std::mutex> lk(mu);
-        ++seq;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            ++seq;
+        }
+        if (frameEvt) SetEvent(frameEvt);
     }
 
     /// Öğe için havuz + oturum kurar, olaylara abone olur ve yakalamayı başlatır. Hata
@@ -251,6 +266,20 @@ struct ScreenCapture::Impl {
                 item.Size());
             *step = "oturum";
             s.session = s.pool.CreateCaptureSession(item);
+            // WGC varsayılanı en sık 16 ms'de bir kare veriyor ve bu süre ekranın tazeleme
+            // adımına yukarı yuvarlanıyor: 144 Hz panelde her 3. tazeleme = 48 kare/sn; sanal
+            // TV ekranında da 48 (ölçüldü, 60 ve 144 kare/sn kaynakla). Alt sınır 1 ms'ye
+            // indirilir; kare hızını MirrorSession'ın kare bütçesi belirler. API Windows 11
+            // 24H2'den önce yok: istisna yutulur, varsayılan davranış sürer.
+            try {
+                const long long before = s.session.MinUpdateInterval().count();
+                s.session.MinUpdateInterval(wf::TimeSpan { 10000 });
+                const long long after = s.session.MinUpdateInterval().count();
+                std::lock_guard<std::mutex> lk(impl->mu);
+                impl->minUpdDefault = before;
+                impl->minUpdSet = after;
+            } catch (...) {
+            }
             // Geri çağrılar zayıf tutar: yayın kapandıktan sonra gelen olay bırakılmış Impl'e
             // yazmasın (ölçülen çökme 0xc0000409).
             std::weak_ptr<Impl> weak = impl;
@@ -488,6 +517,21 @@ std::string ScreenCapture::lastError() const {
     if (!impl_) return {};
     std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->firstErr;
+}
+
+HANDLE ScreenCapture::frameEvent() const {
+    return impl_ && !impl_->synthetic ? impl_->frameEvt : nullptr;
+}
+
+std::string ScreenCapture::cadenceNote() const {
+    if (!impl_ || impl_->synthetic) return {};
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (impl_->minUpdSet < 0) return "WGC asgari kare aralığı ayarlanamadı (API yok), varsayılan sürüyor";
+    char b[96];
+    snprintf(b, sizeof(b), "WGC asgari kare aralığı %.1f ms → %.1f ms",
+             static_cast<double>(impl_->minUpdDefault) / 10000.0,
+             static_cast<double>(impl_->minUpdSet) / 10000.0);
+    return b;
 }
 
 std::string ScreenCapture::diagnostics() const {

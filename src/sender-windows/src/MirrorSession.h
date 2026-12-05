@@ -165,6 +165,10 @@ private:
     std::atomic<uint32_t> audioPackets_ { 0 };
     std::atomic<int> rtpPackets_{0};
     std::atomic<size_t> rtpBytes_{0};
+    // Kare no → RTP damgasının anı (HostSeconds; 0 = yazılmadı). Pace döngüsü kodlamadan önce
+    // yazar, kodlayıcı çıkış iş parçacığı okur.
+    static constexpr int kFrameRing = 256;
+    std::atomic<double> frameStamp_[kFrameRing] = {};
     void NoteCaptureLatency(int64_t frameTime100ns);
     double CapturePercentile(int pct) const;
     static constexpr int kCapLatWindow = 600;

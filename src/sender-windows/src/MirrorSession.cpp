@@ -4,6 +4,7 @@
 #include <d3d11.h>
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <memory>
@@ -110,10 +111,12 @@ void MirrorSession::CloseSocket() {
 }
 
 void MirrorSession::OnEncodedAccessUnit(const uint8_t* au, size_t len, int frameIndex, bool key) {
-    (void)frameIndex;
     (void)key;
     if (!mediaOpen_.load() || !sender_) return;
-    const size_t sent = sender_->SendAnnexB(au, len, HostSeconds());
+    // Damga pace döngüsünde kodlamadan önce yazıldı (yakalama anı, ızgaraya oturtulmuş).
+    const double stamp =
+        frameStamp_[static_cast<unsigned>(frameIndex) % kFrameRing].load(std::memory_order_relaxed);
+    const size_t sent = sender_->SendAnnexB(au, len, stamp > 0 ? stamp : HostSeconds());
     if (sent > 0) {
         rtpPackets_ = sender_->packetsSent();
         rtpBytes_ = sender_->bytesSent();
@@ -184,6 +187,8 @@ bool MirrorSession::Start(ID3D11Device* dev, const MirrorSettings& settings, std
                  : (settings_.hwnd != nullptr ? capture_.Start(settings_.hwnd, dev, &stepErr)
                                               : capture_.StartMonitor(settings_.hmon, dev, &stepErr));
         if (!ok) stepErr = "yakalama açılmadı: " + stepErr;
+        else if (settings_.onLog && !capture_.cadenceNote().empty())
+            settings_.onLog(capture_.cadenceNote());
     }
     if (!ok) {
         error_ = stepErr;
@@ -269,20 +274,30 @@ void MirrorSession::PaceLoop() {
 }
 
 void MirrorSession::PaceBody() {
-    // 60 Hz döngü: yakalamadan en son kareyi çek, kodla, RTP yollar.
-    // frameIndex monotordin PTS iskeleti (90 kHz damgası RtpVideoSender bunu türetir).
-    const auto tick = std::chrono::microseconds(1000000 / (settings_.fps > 0 ? settings_.fps : 60));
+    // Kare GELDİĞİ AN kodlanır. Eskiden 60 Hz tik en son kareyi çekiyordu: kaynak da 60 Hz
+    // olunca iki saat birbirine kayıyor, aynı kare iki tik üst üste alınıp sonraki hiç
+    // alınmıyordu (ölçüldü, 60 kare/sn GDI kaynağı: WGC 60 verirken 52 yeni + 6 tekrar/sn).
+    // Kare bütçesi GCRA ile fps'e sınırlanır: 144 Hz kaynak saniyede 60 kareye seyreltilir,
+    // ≤fps kaynak bire bir geçer. İçerik durgunsa son kare yinelenir (TV ve IDR isteği için).
+    // RTP damgası çıkış anı değil, yakalama anının 1/fps ızgarasına oturtulmuş hâlidir: TV
+    // görüntüyü damgaya göre beklettiği için (AvClock) kodlayıcı gecikmesinin 8–17 ms oynaması
+    // ekrana titreme olarak yansıyordu; 144 Hz panelin 6,9 ms'lik nicemlemesi de ızgarada
+    // emilir. Mac'te damga SCK karesinin PTS'idir (Transport.swift).
+    const int fps = settings_.fps > 0 ? settings_.fps : 60;
+    const double period = 1.0 / fps;
+    const double tau = period / 4;          // bütçe toleransı: kaynak titreşimi bu kadar erken gelebilir
     int frameIndex = 0;
     uint64_t lastSeq = 0;
-    int64_t freshTime = 0;   // henüz kodlayıcıya verilmemiş yeni karenin WGC zamanı
+    int64_t freshTime = 0;   // henüz kodlayıcıya verilmemiş yeni karenin WGC zamanı (100 ns)
     {
         std::lock_guard<std::mutex> lk(capLatMu_);
         capLatCount_ = capLatHead_ = 0;
     }
-    int idleTicks = 0;
+    for (auto& f : frameStamp_) f.store(0.0, std::memory_order_relaxed);
     int errStreak = 0;
-    int capMiss = 0;       // art arda kare alınamayan tik sayısı (log seyreltme için)
+    int capMiss = 0;       // art arda kare alınamayan tur sayısı (log seyreltme için)
     bool closedLogged = false;
+    bool idleLogged = false;
     // Kaynak boyutu: ilk karede taban alınır; değişip ~250 ms oturunca kodlayıcı yeni boyutla açılır.
     int srcW = 0, srcH = 0, pendW = 0, pendH = 0;
     std::chrono::steady_clock::time_point pendSince;
@@ -290,46 +305,68 @@ void MirrorSession::PaceBody() {
                              // sabit pencerede kare gelmez → kodlayıcıya eski kareyi
                              // tekrar beslemek zorunlu (ölçüldü: sabit cmd penceresinde
                              // arrived=1, sonra hiç; TV anahtar kare alamıyordu).
+    bool pendingFresh = false;   // `last` henüz kodlanmadı
+    double tat = 0;              // GCRA teorik varış anı (HostSeconds)
+    double lastEncAt = 0;        // son kodlama anı
+    bool lastWasRepeat = false;
+    bool havePhase = false;
+    double phase = 0;            // damga ızgarasının evresi (yakalama anlarına yavaşça kilitlenir)
+    double lastStamp = 0;
     std::string loopErr;
-    // Tik beklemesi yüksek çözünürlüklü zamanlayıcıyla: sleep_until Sleep'e iner ve süreç
+    const HANDLE frameEvt = capture_.frameEvent();   // sentetik kaynakta yok: yalnız zamanlayıcı
+    // Bekleme yüksek çözünürlüklü zamanlayıcıyla: sleep_until Sleep'e iner ve süreç
     // penceresi örtülüyken Windows 11 timeBeginPeriod isteğini uygulamaz (~15,6 ms adım).
-    const std::unique_ptr<void, decltype(&CloseHandle)> tickTimer(
+    const std::unique_ptr<void, decltype(&CloseHandle)> waitTimer(
         CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                TIMER_ALL_ACCESS),
         &CloseHandle);
-    auto nextTick = std::chrono::steady_clock::now();
-    // Teşhis (PANECAST_PACE_DIAG=1): saniyelik tik/yakalama/kodlama sayaçları; ürün yolunda kapalı.
+    const double startedAt = HostSeconds();
+    // Teşhis (PANECAST_PACE_DIAG=1): saniyelik yakalama/kodlama/damga sayaçları; ürün yolunda kapalı.
     char diagEnv[4] = {};
     const bool diag = GetEnvironmentVariableA("PANECAST_PACE_DIAG", diagEnv, sizeof(diagEnv)) > 0;
     struct {
-        int ticks = 0, fresh = 0, ok = 0, fail = 0, resets = 0;
-        double lostMs = 0, encMaxMs = 0, gapMaxMs = 0;
+        int wakes = 0, fresh = 0, repeats = 0, fail = 0;
+        int cadShort = 0, cadOk = 0, cadLong = 0;   // kodlanan yeni karelerin yakalama aralığı <12 / 12-22 / >22 ms
+        int step1 = 0, stepMore = 0;                // ardışık yeni karelerde damga adımı 1 ızgara / daha fazla
+        int errN = 0;
+        double errSumMs = 0, errMaxMs = 0;          // |damga − yakalama anı|
+        double encMaxMs = 0;
     } d;
+    int64_t prevFreshTime = 0;
+    double prevFreshStamp = 0;
+    uint64_t diagWire = 0;
     uint64_t diagArrived = capture_.framesArrived();
     int diagProduced = encoder_.produced();
-    auto diagAt = nextTick;
-    auto prevIter = nextTick;
+    auto diagAt = std::chrono::steady_clock::now();
     const auto ms = [](std::chrono::steady_clock::duration x) {
         return std::chrono::duration<double, std::milli>(x).count();
     };
     while (running_.load()) {
         if (diag) {
+            ++d.wakes;
             const auto it = std::chrono::steady_clock::now();
-            d.gapMaxMs = std::max(d.gapMaxMs, ms(it - prevIter));
-            prevIter = it;
-            ++d.ticks;
             if (it - diagAt >= std::chrono::seconds(1) && settings_.onLog) {
                 const uint64_t arrived = capture_.framesArrived();
                 const int produced = encoder_.produced();
-                char b[320];
+                const MediaUdpSender::Counters tc = transportCounters();
+                const double mbps = static_cast<double>(tc.wireBytes - diagWire) * 8.0 / 1e6 /
+                                    std::max(0.001, std::chrono::duration<double>(it - diagAt).count());
+                diagWire = tc.wireBytes;
+                char b[640];
                 snprintf(b, sizeof(b),
-                         "TEŞHİS-HAT tik=%d wgc=%llu yeni=%d kod=%d red=%d üretim=%d sıfırla=%d "
-                         "kayıp=%.1fms encMax=%.1fms tikMax=%.1fms kodP50=%.2f kodP95=%.2f "
-                         "yakP50=%.2f yakP95=%.2f",
-                         d.ticks, static_cast<unsigned long long>(arrived - diagArrived), d.fresh,
-                         d.ok, d.fail, produced - diagProduced, d.resets, d.lostMs, d.encMaxMs,
-                         d.gapMaxMs, encoder_.encodeP50Ms(), encoder_.encodeP95Ms(),
-                         CapturePercentile(50), CapturePercentile(95));
+                         "TEŞHİS-HAT uyanma=%d wgc=%llu yeni=%d tekrar=%d red=%d üretim=%d "
+                         "encMax=%.1fms kodP50=%.2f kodP95=%.2f kodMaks=%.1f yakP50=%.2f yakP95=%.2f "
+                         "aralık<12=%d 12-22=%d >22=%d damgaAdım 1=%d 2+=%d "
+                         "damgaSapma ort=%.2f maks=%.2f Mbps=%.2f paceDrop=%u nackRx=%u rtxTx=%u "
+                         "paceBekle p50=%.2f p95=%.2f",
+                         d.wakes, static_cast<unsigned long long>(arrived - diagArrived), d.fresh,
+                         d.repeats, d.fail, produced - diagProduced, d.encMaxMs,
+                         encoder_.encodeP50Ms(), encoder_.encodeP95Ms(),
+                         encoder_.encodeMaxMs(static_cast<size_t>(std::max(1, produced - diagProduced))),
+                         CapturePercentile(50),
+                         CapturePercentile(95), d.cadShort, d.cadOk, d.cadLong, d.step1,
+                         d.stepMore, d.errN ? d.errSumMs / d.errN : 0.0, d.errMaxMs, mbps,
+                         tc.paceDrop, tc.nackRx, tc.rtxTx, tc.paceWaitP50Ms, tc.paceWaitP95Ms);
                 settings_.onLog(b);
                 d = {};
                 diagArrived = arrived;
@@ -350,7 +387,7 @@ void MirrorSession::PaceBody() {
                 lastSeq = cf.seq;
                 last = std::move(cf);
                 freshTime = last.time100ns;
-                ++d.fresh;
+                pendingFresh = true;
             }
         } else if (!closed && !loopErr.empty() && running_.load() && settings_.onLog &&
                    ++capMiss % 60 == 1) {
@@ -411,17 +448,36 @@ void MirrorSession::PaceBody() {
             }
         }
         if (keyframeWanted_.exchange(false)) encoder_.ForceKeyframe();
-        if (last.bgra) {
-            if (freshTime != 0) {   // yalnız yeni kare; tekrar beslenen eski kare ölçülmez
-                NoteCaptureLatency(freshTime);
-                freshTime = 0;
+
+        double now = HostSeconds();
+        // Durgun içerikte ilk yineleme 1,5 kare sonra: titreyen 60 Hz kaynağın geç gelen
+        // karesinden önce gereksiz bir yineleme araya girmesin. Sonrakiler kare aralığında.
+        const double repeatDue = lastEncAt + (lastWasRepeat ? period : 1.5 * period);
+        const bool budget = now >= tat - tau;
+        const bool repeat = !pendingFresh && last.bgra && now >= repeatDue;
+        if (last.bgra && budget && (pendingFresh || repeat)) {
+            const bool fresh = pendingFresh;
+            const double ref = fresh && freshTime > 0 ? static_cast<double>(freshTime) / 1e7 : now;
+            if (!havePhase) {
+                phase = ref;
+                havePhase = true;
             }
+            double stamp = phase + std::round((ref - phase) / period) * period;
+            if (lastStamp > 0 && stamp < lastStamp + period / 2) stamp = lastStamp + period;
+            if (fresh) {
+                // Evre yakalama anlarının ortalamasına kayar: yuvarlama payı iki yana eşit kalır.
+                phase += 0.05 * std::max(-period / 2, std::min(period / 2, ref - stamp));
+            }
+            frameStamp_[static_cast<unsigned>(frameIndex) % kFrameRing].store(
+                stamp, std::memory_order_relaxed);
+            tat = std::max(now, tat) + period;
+            if (fresh && freshTime != 0) NoteCaptureLatency(freshTime);
             const auto encAt = std::chrono::steady_clock::now();
             const bool encoded = encoder_.Encode(last.bgra, last.width, last.height, frameIndex, &loopErr);
             d.encMaxMs = std::max(d.encMaxMs, ms(std::chrono::steady_clock::now() - encAt));
-            ++(encoded ? d.ok : d.fail);
             if (!encoded) {
-                // Hata log'u tik başına değil, ~1 sn'de bir: kısırdöngüde log ve arayüz
+                ++d.fail;
+                // Hata log'u kare başına değil, ~1 sn'de bir: kısırdöngüde log ve arayüz
                 // şişiyordu (ölçüldü: yüzlerce "çerçeve yüzeyi yok" satırı).
                 if (running_.load() && settings_.onLog && ++errStreak % 60 == 1)
                     settings_.onLog("kare kodlanamadı: " + loopErr +
@@ -432,36 +488,64 @@ void MirrorSession::PaceBody() {
                                     " evNeed=" + std::to_string(encoder_.eventsNeed()) +
                                     " evHave=" + std::to_string(encoder_.eventsHave()));
             } else {
+                if (diag) {
+                    if (fresh) {
+                        ++d.fresh;
+                        const double e = std::abs(stamp - ref) * 1000.0;
+                        ++d.errN;
+                        d.errSumMs += e;
+                        d.errMaxMs = std::max(d.errMaxMs, e);
+                        if (prevFreshTime != 0) {
+                            const double g = static_cast<double>(freshTime - prevFreshTime) / 10000.0;
+                            ++(g < 12.0 ? d.cadShort : g <= 22.0 ? d.cadOk : d.cadLong);
+                            ++(std::abs(stamp - prevFreshStamp - period) < period / 4 ? d.step1
+                                                                                      : d.stepMore);
+                        }
+                        prevFreshTime = freshTime;
+                        prevFreshStamp = stamp;
+                    } else {
+                        ++d.repeats;
+                    }
+                }
                 ++frameIndex;
                 errStreak = 0;
+                lastStamp = stamp;
+                lastEncAt = now;
+                lastWasRepeat = !fresh;
+                if (fresh) {
+                    pendingFresh = false;
+                    freshTime = 0;
+                }
             }
         }
         // WGC hiç kare vermezse bu tek satır ayrımı verir: "arrived=0" → havuz geri
         // çağrısı hiç tetiklenmedi (oturum/izin), "arrived=N" → kare geliyor ama Latest
         // alamıyor. Session 0'da Start zaten 0x80070424 veriyor (ölçüldü), bu yüzden
         // ayrım gerçek oturumda gerekiyor.
-        if (lastSeq == 0 && ++idleTicks == 90 && settings_.onLog) {
+        if (lastSeq == 0 && !idleLogged && HostSeconds() - startedAt >= 1.5 && settings_.onLog) {
+            idleLogged = true;
             settings_.onLog("yakalama kare üretmedi: arrived=" +
                             std::to_string(capture_.framesArrived()) + " err=" +
                             (capture_.lastError().empty() ? "-" : capture_.lastError()) +
                             " " + capture_.diagnostics());
         }
-        nextTick += tick;
-        const auto remain = nextTick - std::chrono::steady_clock::now();
-        if (remain > remain.zero()) {
+        // Bir sonraki iş anı: bekleyen yeni kare için bütçe, yoksa yineleme zamanı. Yeni kare
+        // olayı beklemeyi erken bitirir; tavan 2 kare (kapanma ve teşhis satırı gecikmesin).
+        now = HostSeconds();
+        double wake = now + 2 * period;
+        if (pendingFresh && last.bgra) wake = std::min(wake, tat - tau);
+        else if (last.bgra) wake = std::min(wake, std::max(tat - tau, lastEncAt + (lastWasRepeat ? period : 1.5 * period)));
+        if (settings_.synthetic) wake = std::min(wake, tat - tau);
+        const double remain = wake - now;
+        if (remain > 0) {
             LARGE_INTEGER due {};   // göreli, 100 ns birim
-            due.QuadPart = -std::chrono::duration_cast<std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>>(remain).count();
-            if (tickTimer && SetWaitableTimer(tickTimer.get(), &due, 0, nullptr, nullptr, FALSE))
-                WaitForSingleObject(tickTimer.get(), INFINITE);
-            else
-                std::this_thread::sleep_until(nextTick);
-        }
-        if (std::chrono::steady_clock::now() - nextTick > tick) {
-            // yavaş kalındıysa en son noktaya sıçra (geri birikme olmasın)
-            const auto now = std::chrono::steady_clock::now();
-            ++d.resets;
-            d.lostMs += ms(now - nextTick);
-            nextTick = now;
+            due.QuadPart = -std::max<LONGLONG>(1, static_cast<LONGLONG>(remain * 1e7));
+            if (waitTimer && SetWaitableTimer(waitTimer.get(), &due, 0, nullptr, nullptr, FALSE)) {
+                const HANDLE hs[2] = { waitTimer.get(), frameEvt };
+                WaitForMultipleObjects(frameEvt ? 2 : 1, hs, FALSE, INFINITE);
+            } else {
+                std::this_thread::sleep_for(std::chrono::duration<double>(remain));
+            }
         }
     }
 }

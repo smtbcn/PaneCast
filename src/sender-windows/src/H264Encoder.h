@@ -64,6 +64,8 @@ public:
     // Ölçüm (notes §5 paritesinde): kare başına girdi→çıktı gecikmesi.
     double encodeP50Ms() const;
     double encodeP95Ms() const;
+    /// Son `n` karenin en uzun kodlama süresi (ms); teşhis satırı için.
+    double encodeMaxMs(size_t n) const;
     int produced() const;
     /// Beslenen kare sayısı (kuyruktakiler dahil): üretimle kıyaslanıp tıkanma yeri bulunur.
     int fedCount() const;
