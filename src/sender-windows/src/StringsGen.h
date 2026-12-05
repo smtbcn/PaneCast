@@ -364,7 +364,7 @@ inline constexpr TextPair kText[] = {
     {"Eşleşme reddi: %1$@ kapalı", "Pairing refused: %1$@ is offline"},
     {"Eşleşme reddi: %1$@ adresi bilinmiyor (yayın: %2$@)", "Pairing refused: the address of %1$@ is unknown (advertising: %2$@)"},
     {"Dil: %1$@", "Language: %1$@"},
-    {"Pencere artık görünür değil (ayrı Space'te tam ekran olabilir) — TV ekranı modu bu durumda donmaz", "The window is no longer visible (it may be full screen in another Space) — TV screen mode does not freeze in this case"},
+    {"Yayınlanan pencere görünmüyor (simge durumunda ya da başka bir masaüstünde); yayın sürüyor, pencere geri gelince görüntü güncellenir", "The cast window isn't visible (minimized or on another desktop); the stream continues and the picture updates when the window comes back"},
     {"Kaynak kare üretmiyor — yeniden deneniyor", "The source is not producing frames — retrying"},
     {"Pencere kapatıldı — yayın durduruldu", "The window was closed — the broadcast stopped"},
     {"var", "yes"},

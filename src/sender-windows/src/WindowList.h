@@ -23,6 +23,8 @@ struct WinItem {
     HWND hwnd = nullptr;
     std::string title;
     std::string process;
+    /// Sahip süreç: pencere kapanınca HWND'den okunamaz, aynı uygulamanın başka penceresi bununla bulunur.
+    DWORD pid = 0;
 };
 
 inline BOOL CALLBACK CollectWindowCb(HWND h, LPARAM lp) {
@@ -52,7 +54,7 @@ inline BOOL CALLBACK CollectWindowCb(HWND h, LPARAM lp) {
         if (QueryFullProcessImageNameW(pr, 0, buf, &len)) pname = Narrow(buf);
         CloseHandle(pr);
     }
-    out->push_back({h, Narrow(title), pname});
+    out->push_back({h, Narrow(title), pname, pid});
     return TRUE;
 }
 

@@ -266,6 +266,11 @@ struct UiState {
     /// yayınlar (ölçüldü: Başlat cmd.exe'yi yayınladı). Kimlik tutulur, sıra her
     /// tazelemede kimlikten yeniden bulunur.
     HWND selHwnd = nullptr;
+    /// Seçili pencerenin süreci, pencere listede görüldükçe yazılır: kapanan pencerenin HWND'si
+    /// artık süreç vermez, aynı uygulamanın ikiz penceresi bu kayıtla bulunur (Mac cur.pid).
+    DWORD selPid = 0;
+    /// Seçili pencerenin son görülen başlığı: listede yokken (gizli) kaynak çipi bunu gösterir.
+    std::string selTitle;
     std::string selTvHost;
     int profile = 0;              // 0 1080p60/12, 1 1080p30/8, 2 720p60/6
     bool listening = false;
@@ -283,6 +288,9 @@ struct UiState {
     /// Yayınlanan pencere kapandı: yayın sürer, TV son kareyi tutar (Mac'te yayın kesilir, burada
     /// kullanıcı kararıyla kesilmez); ipucu satırı bunu söyler, yeni Başlat/Durdur'a dek kalır.
     bool sourceClosed = false;
+    /// Yayınlanan pencere duruyor ama listede yok (simge durumunda, başka sanal masaüstünde ya da
+    /// gizli): kapandı sayılmaz, seçim korunur; pencere listeye dönünce kendiliğinden kalkar.
+    bool sourceHidden = false;
     /// Ana ekranın altındaki kısa uyarı şeridi: reddedilen Başlat gibi tek satırlık
     /// nedenler olaylar sayfasına gömülmesin (ölçülen kullanıcı hatası: "hiçbir hareket
     /// yok" — sebep olaylar sayfasındaydı, ana ekran suskun kalıyordu).
@@ -334,6 +342,10 @@ std::vector<NetJob> g_netJobs;
 /// Yayın kurulurken (Başlat el sıkışması ya da TV'nin `resume`u) true; g_mu altında.
 /// İkinci bir başlatma bu sürede reddedilir, Durdur ise g_castAbort ile kurulumu iptal eder.
 bool g_starting = false;
+/// Durdur yayını bırakırken true (g_mu altında): g.casting düşmüş ama g_mirror.Stop ve ekran
+/// bırakma henüz sıraya girmemiştir. Bu arada gelen TV resume'u yeni oturumu açarsa Durdur'un
+/// geri kalanı onu keserdi; resume bunu bekler.
+bool g_stopping = false;
 bool g_castAbort = false;
 /// Kurulmakta/sürmekte olan yayının TV adresi ve kurulum sayacı (g_mu altında): Unut hangi TV'nin
 /// kurulumunun bitmesini bekleyeceğini buradan bilir (seçili satır kurulum sürerken değişebilir).
@@ -1393,6 +1405,8 @@ void PaintBody(const Layout& L, float wd, float hd, const UiState& snap, bool st
         std::wstring v1 = snap.tvDisplayMode ? TT(TextKey::uiModeTvScreen)
                               : (snap.selWin >= 0 && snap.selWin < static_cast<int>(snap.wins.size())
                                      ? W(snap.wins[snap.selWin].title)
+                                 : (snap.casting && snap.sourceHidden && !snap.selTitle.empty())
+                                     ? W(snap.selTitle)
                                      : TT(TextKey::chipSourceNoWindow));
         std::wstring v2 = snap.selTv >= 0 && snap.selTv < static_cast<int>(snap.tvs.size())
                               ? W(Fmt(TextKey::chipTargetLine, g_themeEn(), {snap.tvs[snap.selTv].name, snap.tvs[snap.selTv].host}))
@@ -2112,34 +2126,46 @@ void WorkerBody() {
                         g.selWin = static_cast<int>(i);
                         break;
                     }
-                if (g.selWin < 0) {
-                    if (!g.casting && !g_starting) {
-                        g.selWin = 0;
-                        g.selHwnd = g.wins[0].hwnd;
-                    } else if (!g.tvDisplayMode && !g.sourceClosed) {
-                        // Faz #32: Ölü kaynak takibi (Mac followLostWindow 1:1 karşılığı)
-                        HWND lostHwnd = g.selHwnd;
-                        DWORD lostPid = 0;
-                        if (lostHwnd) GetWindowThreadProcessId(lostHwnd, &lostPid);
-                        HWND twin = nullptr;
-                        int twinIdx = -1;
-                        if (lostPid != 0) {
-                            for (size_t i = 0; i < g.wins.size(); ++i) {
-                                DWORD pid = 0;
-                                GetWindowThreadProcessId(g.wins[i].hwnd, &pid);
-                                if (pid == lostPid) {
-                                    twin = g.wins[i].hwnd;
-                                    twinIdx = static_cast<int>(i);
-                                    break;
-                                }
-                            }
+                if (g.selWin >= 0) {
+                    g.selPid = g.wins[g.selWin].pid;
+                    g.selTitle = g.wins[g.selWin].title;
+                    g.sourceHidden = false;          // pencere geri geldi
+                } else if (!g.casting && !g_starting) {
+                    g.selWin = 0;
+                    g.selHwnd = g.wins[0].hwnd;
+                    g.selPid = g.wins[0].pid;
+                } else if (!g.tvDisplayMode && !g.sourceClosed) {
+                    // Faz #32: Ölü kaynak takibi (Mac followLostWindow karşılığı). Pencere hâlâ
+                    // duruyorsa (simge durumu, başka sanal masaüstü, gizli) kapanmış sayılmaz:
+                    // aynı HWND geri gelince yakalama oradan sürer.
+                    HWND lostHwnd = g.selHwnd;
+                    DWORD alivePid = 0;
+                    if (lostHwnd && IsWindow(lostHwnd)) GetWindowThreadProcessId(lostHwnd, &alivePid);
+                    if (alivePid != 0 && (g.selPid == 0 || alivePid == g.selPid)) {
+                        if (!g.sourceHidden) {
+                            g.sourceHidden = true;
+                            lostEvent = S(T(TextKey::statusWindowNotVisible, g.en));
+                            lostLevel = 1;
                         }
-                        if (twin) {
-                            lostEvent = "izlenen pencere listeden düştü → aynı uygulamanın penceresine geçildi: " + g.wins[twinIdx].title;
+                    } else {
+                        // Kapandı: HWND artık süreç vermez, kayıtlı süreçle aynı uygulamanın en
+                        // büyük penceresi aranır (Mac: shown.filter(pid).max(alan)).
+                        int twinIdx = -1;
+                        long long bestArea = -1;
+                        for (size_t i = 0; g.selPid != 0 && i < g.wins.size(); ++i) {
+                            if (g.wins[i].pid != g.selPid) continue;
+                            RECT r {};
+                            GetWindowRect(g.wins[i].hwnd, &r);
+                            const long long a = 1LL * (r.right - r.left) * (r.bottom - r.top);
+                            if (a > bestArea) { bestArea = a; twinIdx = static_cast<int>(i); }
+                        }
+                        g.sourceHidden = false;
+                        if (twinIdx >= 0) {
+                            lostEvent = "izlenen pencere kapandı → aynı uygulamanın penceresine geçildi: " + g.wins[twinIdx].title;
                             lostLevel = 3;
                             g.selWin = twinIdx;
-                            g.selHwnd = twin;
-                            twinSwitch = twin;
+                            g.selHwnd = g.wins[twinIdx].hwnd;
+                            twinSwitch = g.selHwnd;
                         } else {
                             g.selHwnd = nullptr;
                             g.sourceClosed = true;
@@ -2177,8 +2203,10 @@ void WorkerBody() {
                 snprintf(b, sizeof(b), "%.0f fps · %.1f Mbps · p50 %.1f ms", t.fps, t.mbps,
                          t.latency);
                 g.hint = std::string(b) + (g.codec.empty() ? "" : " · " + g.codec);
-                g.audioWarn = audioProb != AppAudioTap::Problem::None || g.sourceClosed;
+                g.audioWarn = audioProb != AppAudioTap::Problem::None || g.sourceClosed ||
+                              g.sourceHidden;
                 if (g.sourceClosed) g.hint = S(T(TextKey::statusSourceClosedHold, g.en));
+                else if (g.sourceHidden) g.hint = S(T(TextKey::statusWindowNotVisible, g.en));
                 else if (g.audioWarn)
                     g.hint = S(T(audioProb == AppAudioTap::Problem::Shell ? TextKey::audioShell
                                  : audioProb == AppAudioTap::Problem::MixerMuted
@@ -2188,11 +2216,22 @@ void WorkerBody() {
             } else {
                 g.audioWarn = false;
                 g.sourceClosed = false;
+                g.sourceHidden = false;
                 g.hint = S(T(g.selWin >= 0 ? TextKey::hintPickWindow : TextKey::hintPickWindow,
                              g.en));
             }
         }
-        if (twinSwitch) g_mirror.SwitchTarget(twinSwitch);
+        // İkize geçilemezse eski (kapanmış) kaynak yayında kalır: son kare tutulur, kapandı denir.
+        if (twinSwitch && !g_mirror.SwitchTarget(twinSwitch)) {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (g.selHwnd == twinSwitch) {
+                g.selHwnd = nullptr;
+                g.selWin = -1;
+                g.sourceClosed = true;
+            }
+            lostEvent = S(T(TextKey::statusSourceClosedHold, g.en));
+            lostLevel = 2;
+        }
         if (!lostEvent.empty()) AddEvent(lostEvent, lostLevel);
         if (g_hwnd) PostMessageW(g_hwnd, kRefresh, 0, 0);
         for (int i = 0; i < 10 && !g_quit.load(); ++i) Sleep(100);
@@ -2388,6 +2427,7 @@ void CastHandshake(MirrorSettings m, TvReply tv, std::string winTitle, bool en) 
         if (ok) {
             g.casting = true;
             g.sourceClosed = false;
+            g.sourceHidden = false;
             SetWindowDisplayAffinity(g_hwnd, (g.tvDisplayMode && (!g_vdispPresent || g_vdispFallback.load())) ? kWdaExcludeFromCapture : WDA_NONE);
             g.castInfo = std::to_string(m.boxWidth) + "x" + std::to_string(m.boxHeight) + " · " +
                          std::to_string(m.fps) + " fps · " + g_mirror.codecName();
@@ -2596,10 +2636,11 @@ void StartCast() {
     bool en = false;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (g_quit.load() || g_starting || g.casting) return;
+        if (g_quit.load() || g_starting || g.casting || g_stopping) return;
         if (g.selWin < 0 && !g.wins.empty()) {
             g.selWin = 0;
             g.selHwnd = g.wins[0].hwnd;
+            g.selPid = g.wins[0].pid;
         }
         if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size())) {
             target = g.wins[g.selWin].hwnd;
@@ -2630,7 +2671,7 @@ void StartCast() {
     }
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        if (g_starting || g.casting) return;
+        if (g_starting || g.casting || g_stopping) return;
         g_starting = true;
         g_castAbort = false;
         g_castHost = tv.host;
@@ -2671,7 +2712,9 @@ void StopCast() {
         }
         if (!g.casting) return;
         g.casting = false;
+        g_stopping = true;
         g.sourceClosed = false;
+        g.sourceHidden = false;
         SetWindowDisplayAffinity(g_hwnd, WDA_NONE);
         tvSession = std::move(g_tvSession);
     }
@@ -2683,7 +2726,11 @@ void StopCast() {
     if (g_fwdReader.joinable()) g_fwdReader.join();
     g_fwd.reset();
     g_mirror.Stop();
-    ReleaseTvScreenAsync();
+    ReleaseTvScreenAsync();   // g_vdispReleasing burada artar: sonraki açılış kapanmayı bekler
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_stopping = false;
+    }
     if (tvSession) tvSession->NotifyStopped("sender_stop");
     // AddEvent kendi kilidini alır: kilit ALTINDA çağrılırsa std::system_error
     // "resource deadlock would occur" fırlayıp süreci düşürüyordu (ölçüldü 0.2.14 —
@@ -2700,10 +2747,19 @@ void OnTvResume(const std::shared_ptr<TvSession>& s) {
     HMONITOR monitor = nullptr;
     int profile = 0;
     bool busy = false;
+    // Durdur bırakmayı bitirirken gelen istek bunu bekler (en çok ~5 sn): hemen başlasaydı
+    // g_mirror.Start "yayın zaten sürüyor" ile düşer ya da Durdur'un Stop'u yeni oturumu keserdi.
+    for (int i = 0; i < 250 && !g_quit.load(); ++i) {
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            if (!g_stopping) break;
+        }
+        Sleep(20);
+    }
     {
         std::lock_guard<std::mutex> lk(g_mu);
         en = g.en;
-        busy = g_quit.load() || g_starting || g.casting;
+        busy = g_quit.load() || g_starting || g.casting || g_stopping;
         if (!busy) {
             tvMode = g.tvDisplayMode;
             monitor = g.selMonitor;
@@ -2721,6 +2777,7 @@ void OnTvResume(const std::shared_ptr<TvSession>& s) {
             }
             if (g.selWin >= 0 && g.selWin < static_cast<int>(g.wins.size())) {
                 target = g.wins[g.selWin].hwnd;
+                g.selPid = g.wins[g.selWin].pid;
                 targetTitle = g.wins[g.selWin].title;
             }
             profile = g.profile;
@@ -2792,6 +2849,7 @@ void OnTvResume(const std::shared_ptr<TvSession>& s) {
     if (ok && !aborted) {
         g.casting = true;
         g.sourceClosed = false;
+        g.sourceHidden = false;
         SetWindowDisplayAffinity(g_hwnd, (g.tvDisplayMode && (!g_vdispPresent || g_vdispFallback.load())) ? kWdaExcludeFromCapture : WDA_NONE);
         g.castInfo = std::to_string(si.width) + "x" + std::to_string(si.height) + " · " +
                      std::to_string(m.fps) + " fps · " + g_mirror.codecName();
@@ -3330,12 +3388,24 @@ void OnClick(LPARAM lp) {
                     std::lock_guard<std::mutex> lk(g_mu);
                     prev = g.selHwnd;
                     wasCasting = g.casting;
-                    if (h.hwnd && g.selHwnd == h.hwnd) { g.selHwnd = nullptr; g.selWin = -1; }
-                    else if (h.hwnd) { g.selHwnd = h.hwnd; g.selWin = h.index; }
+                    // Yayın sürerken yayınlanan satıra tıklamak seçimi kaldırmaz: seçimsiz kalan
+                    // yayın bir sonraki turda kaynağı kaybolmuş sayılırdı.
+                    if (h.hwnd && g.selHwnd == h.hwnd) {
+                        if (!g.casting) { g.selHwnd = nullptr; g.selWin = -1; }
+                    } else if (h.hwnd) {
+                        g.selHwnd = h.hwnd;
+                        g.selWin = h.index;
+                        g.selPid = 0;
+                        GetWindowThreadProcessId(h.hwnd, &g.selPid);
+                    }
                 }
                 if (wasCasting && h.hwnd && h.hwnd != prev) {
                     if (g_mirror.SwitchTarget(h.hwnd)) {
-                        { std::lock_guard<std::mutex> lk(g_mu); g.sourceClosed = false; }
+                        {
+                            std::lock_guard<std::mutex> lk(g_mu);
+                            g.sourceClosed = false;
+                            g.sourceHidden = false;
+                        }
                         AddEvent(Fmt(TextKey::chipSource, g.en, {}) + ": " + std::to_string(reinterpret_cast<uintptr_t>(h.hwnd)), 3);
                     }
                 }
@@ -3770,6 +3840,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                         g.selWin = best;
                         g.selHwnd = g.wins[best].hwnd;
+                        g.selPid = g.wins[best].pid;
                         g.selTv = 0;
                         g.selTvHost = g.tvs[0].host;
                         ready = true;

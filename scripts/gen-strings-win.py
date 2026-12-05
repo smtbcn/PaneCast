@@ -82,6 +82,13 @@ WIN_WORDING: dict[str, tuple[str, str]] = {
         "%1$@:%2$@ · TV eşleşmiş sayıyor, bu bilgisayarda anahtar yok · çift tıkla: PIN",
         "%1$@:%2$@ · the TV counts itself paired, this computer has no key · "
         "double-click: PIN"),
+    # Mac metni "ayrı Space" ve TV ekranı modundan söz ediyor; Windows'ta pencere simge durumunda,
+    # başka bir sanal masaüstünde ya da gizliyken yayın kesilmez, aynı pencere dönünce sürer.
+    "statusWindowNotVisible": (
+        "Yayınlanan pencere görünmüyor (simge durumunda ya da başka bir masaüstünde); yayın "
+        "sürüyor, pencere geri gelince görüntü güncellenir",
+        "The cast window isn't visible (minimized or on another desktop); the stream continues "
+        "and the picture updates when the window comes back"),
     "tvPanelBody": (
         "Yayın başlayınca bilgisayara TV için ayrı bir ekran (1920x1080) eklenir. Pencerelerini "
         "bu ekrana taşıdığında TV'de görünür; ana ekranın olduğu gibi kalır. Yayın bitince ekran "

@@ -18,17 +18,37 @@ constexpr DWORD kDeregisterWaitMs = 2000;
 constexpr size_t kMaxBrowsed = 16;
 constexpr wchar_t kTvService[] = L"_atvm._tcp.local";
 
+// Geri çağrı bağlamları yığında ve iki sahipli (çağıran + DNS geri çağrısı): son bırakan siler.
+// İptal, geri çağrıyı ERROR_CANCELLED ile çağırıyor (ölçüldü 05.12.2026: Cancel dönmeden, aynı
+// iş parçacığında); yine de bağlamın ömrü bir bekleme süresine bağlanmaz. Geç ya da hiç gelmeyen
+// geri çağrı serbest kalmış belleğe yazamaz; en kötü durumda küçük bir bağlam sızar.
 struct BrowseCtx {
+    std::atomic<int> refs {2};
+    std::atomic<bool> finished {false};
     std::mutex mu;
     std::vector<std::wstring> instances;
 };
 
 struct ResolveCtx {
+    std::atomic<int> refs {2};
+    std::atomic<bool> finished {false};
+    std::wstring name;   // istek sürdükçe QueryName bu belleği gösterir
     HANDLE done = nullptr;
+    std::mutex mu;
     std::string host;
 };
 
-VOID WINAPI OnBrowse(DWORD, PVOID ctx, PDNS_RECORD rec) {
+void Release(BrowseCtx* c) {
+    if (c->refs.fetch_sub(1) == 1) delete c;
+}
+
+void Release(ResolveCtx* c) {
+    if (c->refs.fetch_sub(1) != 1) return;
+    if (c->done != nullptr) CloseHandle(c->done);
+    delete c;
+}
+
+VOID WINAPI OnBrowse(DWORD status, PVOID ctx, PDNS_RECORD rec) {
     auto* c = static_cast<BrowseCtx*>(ctx);
     for (PDNS_RECORD r = rec; r != nullptr; r = r->pNext) {
         const auto* w = reinterpret_cast<const DNS_RECORDW*>(r);
@@ -39,6 +59,8 @@ VOID WINAPI OnBrowse(DWORD, PVOID ctx, PDNS_RECORD rec) {
             c->instances.emplace_back(w->Data.PTR.pNameHost);
     }
     if (rec != nullptr) DnsRecordListFree(rec, DnsFreeRecordList);
+    // Tarama yalnız iptalle biter: son geri çağrı ERROR_CANCELLED taşır (ölçüldü).
+    if (status == ERROR_CANCELLED && !c->finished.exchange(true)) Release(c);
 }
 
 VOID WINAPI OnResolve(DWORD status, PVOID ctx, PDNS_SERVICE_INSTANCE inst) {
@@ -48,65 +70,86 @@ VOID WINAPI OnResolve(DWORD status, PVOID ctx, PDNS_SERVICE_INSTANCE inst) {
             in_addr a {};
             a.S_un.S_addr = *inst->ip4Address;
             char buf[INET_ADDRSTRLEN] = {};
-            if (inet_ntop(AF_INET, &a, buf, sizeof(buf)) != nullptr) c->host = buf;
+            if (inet_ntop(AF_INET, &a, buf, sizeof(buf)) != nullptr) {
+                std::lock_guard<std::mutex> lk(c->mu);
+                c->host = buf;
+            }
         }
         DnsServiceFreeInstance(inst);
     }
+    // Çözme tek geri çağrıyla biter (başarı, hata ya da iptal).
+    if (c->finished.exchange(true)) return;
     SetEvent(c->done);
+    Release(c);
 }
 }  // namespace
 
 std::vector<BrowsedTv> BrowseTvs(double seconds, const std::atomic<bool>& quit) {
     std::vector<BrowsedTv> found;
-    BrowseCtx bc;
+    auto* bc = new BrowseCtx();
     DNS_SERVICE_BROWSE_REQUEST br = {};
     br.Version = DNS_QUERY_REQUEST_VERSION1;
     br.QueryName = kTvService;
     br.pBrowseCallback = OnBrowse;
-    br.pQueryContext = &bc;
+    br.pQueryContext = bc;
     DNS_SERVICE_CANCEL bcancel = {};
-    if (DnsServiceBrowse(&br, &bcancel) != DNS_REQUEST_PENDING) return found;
+    if (DnsServiceBrowse(&br, &bcancel) != DNS_REQUEST_PENDING) {
+        if (!bc->finished.exchange(true)) Release(bc);   // istek açılmadı: geri çağrının payı
+        Release(bc);
+        return found;
+    }
     for (int i = 0, n = static_cast<int>(seconds * 10); i < n && !quit.load(); ++i) Sleep(100);
     DnsServiceBrowseCancel(&bcancel);
-    // İptalden sonra gecikmiş bir geri çağrı bc'ye yazmasın: kısa bekleme, sonra kopya alınır.
-    Sleep(200);
     std::vector<std::wstring> names;
-    { std::lock_guard<std::mutex> lk(bc.mu); names = bc.instances; }
+    {
+        std::lock_guard<std::mutex> lk(bc->mu);
+        names = bc->instances;
+    }
+    Release(bc);
+    if (quit.load()) return found;
     if (names.size() > kMaxBrowsed) names.resize(kMaxBrowsed);
 
-    std::vector<ResolveCtx> rc(names.size());
+    std::vector<ResolveCtx*> rc;
     std::vector<DNS_SERVICE_CANCEL> rcancel(names.size());
-    std::vector<bool> pending(names.size(), false);
     for (size_t i = 0; i < names.size(); ++i) {
-        rc[i].done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        auto* c = new ResolveCtx();
+        c->name = names[i];
+        c->done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         DNS_SERVICE_RESOLVE_REQUEST rr = {};
         rr.Version = DNS_QUERY_REQUEST_VERSION1;
-        rr.QueryName = const_cast<PWSTR>(names[i].c_str());
+        rr.QueryName = const_cast<PWSTR>(c->name.c_str());
         rr.pResolveCompletionCallback = OnResolve;
-        rr.pQueryContext = &rc[i];
-        pending[i] = DnsServiceResolve(&rr, &rcancel[i]) == DNS_REQUEST_PENDING;
-    }
-    const ULONGLONG until = GetTickCount64() + 2000;
-    for (size_t i = 0; i < names.size(); ++i) {
-        if (!pending[i]) continue;
-        while (!quit.load() && GetTickCount64() < until &&
-               WaitForSingleObject(rc[i].done, 100) == WAIT_TIMEOUT) {}
-        if (WaitForSingleObject(rc[i].done, 0) != WAIT_OBJECT_0) {
-            DnsServiceResolveCancel(&rcancel[i]);
-            WaitForSingleObject(rc[i].done, 500);
+        rr.pQueryContext = c;
+        if (c->done == nullptr || DnsServiceResolve(&rr, &rcancel[i]) != DNS_REQUEST_PENDING) {
+            if (!c->finished.exchange(true)) Release(c);   // istek açılmadı: geri çağrının payı
         }
+        rc.push_back(c);
     }
-    for (size_t i = 0; i < names.size(); ++i) {
-        if (rc[i].done != nullptr) CloseHandle(rc[i].done);
-        if (rc[i].host.empty()) continue;
+    // Hepsi birlikte en çok 2 sn beklenir; kapanış beklemeyi 100 ms içinde keser.
+    const ULONGLONG until = GetTickCount64() + 2000;
+    for (ResolveCtx* c : rc) {
+        while (!c->finished.load() && !quit.load() && GetTickCount64() < until)
+            WaitForSingleObject(c->done, 100);
+    }
+    // Bitmeyenler topluca iptal edilir; beklenmez (bağlam geri çağrıyla yaşar).
+    for (size_t i = 0; i < rc.size(); ++i)
+        if (!rc[i]->finished.load()) DnsServiceResolveCancel(&rcancel[i]);
+    for (size_t i = 0; i < rc.size(); ++i) {
+        std::string host;
+        {
+            std::lock_guard<std::mutex> lk(rc[i]->mu);
+            host = rc[i]->host;
+        }
+        Release(rc[i]);
+        if (host.empty() || quit.load()) continue;
         std::string label;
         for (wchar_t ch : names[i]) {
             if (ch == L'.') break;
             label.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
         }
         const bool dup = std::any_of(found.begin(), found.end(),
-                                     [&](const BrowsedTv& f) { return f.host == rc[i].host; });
-        if (!dup) found.push_back({label, rc[i].host});
+                                     [&](const BrowsedTv& f) { return f.host == host; });
+        if (!dup) found.push_back({label, host});
     }
     return found;
 }
