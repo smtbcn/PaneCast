@@ -204,8 +204,13 @@ struct Shared {
         double cur = hold.load();
         while (cur < until && !hold.compare_exchange_weak(cur, until)) {}
     }
-    /// Oturumun sesi yakalamaya giriyor mu (kısılacak küme).
-    bool Captured(DWORD pid) {
+    /// Oturumun sesi yakalamaya giriyor mu (kısılacak küme). Sistem sesleri oturumu (bildirim,
+    /// aygıt takıldı sesi) pencere yayınında hiçbir ağaca ait sayılmaz; EXCLUDE kipinde ise
+    /// yakalamaya girer: sanal ekran açılırken Explorer'ın çaldığı "aygıt bağlandı" sesi
+    /// kısılmadan karışıyor, koruma tetikleniyor ve yerel kısma bütün yayın için bırakılıyordu
+    /// (ölçüldü 05.12.2026: ses hem PC'den hem TV'den).
+    bool Captured(DWORD pid, bool systemSounds) {
+        if (systemSounds) return exclude;
         std::lock_guard<std::mutex> lk(treeMu);
         return (tree.count(pid) != 0) != exclude;
     }
@@ -281,7 +286,8 @@ public:
             if (SUCCEEDED(created->QueryInterface(__uuidof(IAudioSessionControl2),
                                                   reinterpret_cast<void**>(&c2))) && c2) {
                 DWORD pid = 0;
-                if (SUCCEEDED(c2->GetProcessId(&pid))) hold = sh_->Captured(pid);
+                if (SUCCEEDED(c2->GetProcessId(&pid)))
+                    hold = sh_->Captured(pid, c2->IsSystemSoundsSession() == S_OK);
                 c2->Release();
             }
         }
@@ -571,6 +577,7 @@ struct Tracked {
     bool duckFailed = false;        // kısma yazılamadı: yeniden denenmez (koruma devreye girer)
     bool muted = false;             // kullanıcı karıştırıcıdan susturmuş
     bool active = false;            // oturumda akış çalışıyor
+    bool systemSounds = false;      // sistem sesleri oturumu (yalnız EXCLUDE kipinde izlenir)
     float user = 1.f;               // kullanıcının düzeyi
     float set = kDuck;              // bizim uyguladığımız (user * kDuck)
     bool seen = false;
@@ -697,6 +704,7 @@ private:
         Tracked t;
         t.key = s.instance;
         t.pid = s.pid;
+        t.systemSounds = s.systemSounds;
         t.seen = true;
         if (FAILED(s.sc->QueryInterface(__uuidof(ISimpleAudioVolume),
                                         reinterpret_cast<void**>(&t.vol))) || !t.vol)
@@ -718,7 +726,9 @@ private:
             t.ev = nullptr;
         }
         if (sh_->ducking.load()) {
-            if (Duck(t)) Note("ses: oturum pid=" + std::to_string(s.pid) + " bu bilgisayarda kısıldı");
+            if (Duck(t))
+                Note("ses: oturum pid=" + std::to_string(s.pid) +
+                     (s.systemSounds ? " (sistem sesleri)" : "") + " bu bilgisayarda kısıldı");
         } else if (leftover) {
             const HRESULT hr = Write(t, t.user);
             if (FAILED(hr))
@@ -737,18 +747,19 @@ private:
         }
         treePids_ = static_cast<int>(tree.size());
         const bool exclude = sh_->exclude;
-        auto captured = [&](DWORD pid) { return (tree.count(pid) > 0) != exclude; };
+        // Shared::Captured ile aynı kural (ağaç burada kilitsiz, yerel kopyadan okunur).
+        auto captured = [&](const SessionRef& s) {
+            return s.systemSounds ? exclude : (tree.count(s.pid) > 0) != exclude;
+        };
         // Yakalanan küme dışında kısık görünen oturum (çöken önceki koşum, ağaçtan çıkan süreç)
         // kullanıcının uygulamasıdır: açılır.
-        const int freed = UnduckAll(eps_, nullptr, [&](const SessionRef& s) {
-            return !s.systemSounds && captured(s.pid);
-        });
+        const int freed = UnduckAll(eps_, nullptr, captured);
         if (freed > 0)
             Note("ses: kısık kalmış " + std::to_string(freed) + " oturum geri açıldı");
         for (Tracked& t : tracked_) t.seen = false;
         sessions_ = 0;
         ForEachSession(eps_, [&](const SessionRef& s) {
-            if (s.systemSounds || !captured(s.pid)) return;
+            if (!captured(s)) return;
             ++sessions_;
             for (Tracked& t : tracked_) {
                 if (t.key == s.instance) {
@@ -773,7 +784,7 @@ private:
     /// Oturumların gerçek düzeyini/susturmasını okur: olay kaçsa da (ya da kaydı başarısızsa da)
     /// kullanıcı değişiklikleri en geç bir saniyede yakalanır.
     void ReconcileAll() {
-        bool anyMuted = false;
+        int playing = 0, playingMuted = 0;
         for (Tracked& t : tracked_) {
             float cur = 0.f;
             if (FAILED(t.vol->GetMasterVolume(&cur))) continue;   // oturum ölmüş: tarama temizler
@@ -783,7 +794,10 @@ private:
             AudioSessionState st = AudioSessionStateInactive;
             t.sc->GetState(&st);
             t.active = (st == AudioSessionStateActive);
-            if (t.muted && t.active) anyMuted = true;
+            if (t.active && !t.systemSounds) {
+                ++playing;
+                if (t.muted) ++playingMuted;
+            }
             if (sh_->ducking.load() && !t.ducked && !t.duckFailed) {
                 Duck(t);
                 continue;
@@ -811,6 +825,10 @@ private:
                 Write(t, t.user);
             }
         }
+        // Pencere yayınında tek uygulama var: o susturulmuşsa TV sessiz kalır. Ekran yayınında
+        // susturulmuş bir uygulama ötekilerin sesini kesmez; uyarı ancak çalan hepsi susturulmuşsa.
+        const bool anyMuted = sh_->exclude ? (playing > 0 && playingMuted == playing)
+                                           : playingMuted > 0;
         if (anyMuted && !mixerMuted_ && !mutedLogged_) {
             mutedLogged_ = true;
             Note("ses: uygulama ses karıştırıcıda susturulmuş; TV'ye ses gitmez");

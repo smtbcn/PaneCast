@@ -71,7 +71,8 @@ public:
     /// karşılığı). Windows oturumu susturunca yakalama da susar; bu yüzden oturum düzeyi -100 dB'e
     /// kısılır ve yakalama aynı oranda geri büyütülür (AppAudioTap.cpp kDuck). Yayın bitince düzey
     /// geri gelir. `excludeRoot`: yakalanan küme rootPid ağacının DIŞIDIR (EXCLUDE kipi; ekran
-    /// yayınında rootPid = bizim süreç → bütün uygulamalar bizim hariç); kısma da o kümeye uygulanır.
+    /// yayınında rootPid = bizim süreç → bütün uygulamalar bizim hariç); kısma da o kümeye, sistem
+    /// sesleri oturumu dahil, uygulanır.
     bool Start(DWORD rootPid, PcmFn onPcm, LogFn log, std::string* err, bool muteLocal,
                bool excludeRoot = false);
 
